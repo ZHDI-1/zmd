@@ -1,0 +1,120 @@
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+
+macro_rules! choices {
+    ($name:ident, $first:ident $(, $other:ident)*) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize, ValueEnum)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name { #[default] $first, $($other),* }
+    };
+}
+
+choices!(Osc66, Auto, On, Off);
+choices!(Alignment, Center, Left, Full);
+choices!(Separators, Always, Adaptive, HeaderOnly);
+choices!(TableStyle, Auto, Grid, Cards);
+choices!(Frontmatter, Open, Closed, Hidden);
+choices!(Icons, Unicode, Nerd, Ascii);
+choices!(CodeWidth, Measure, Full);
+choices!(
+    Theme,
+    Auto,
+    GruvboxLight,
+    GruvboxDark,
+    CatppuccinLatte,
+    CatppuccinMocha,
+    Paper,
+    Sepia,
+    Terminal
+);
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub measure: usize,
+    pub alignment: Alignment,
+    pub org_indent: bool,
+    pub indent_width: usize,
+    pub pangu: bool,
+    pub mouse_capture: bool,
+    pub scrolloff: usize,
+    pub osc66: Osc66,
+    pub osc66_levels: u8,
+    pub osc8: bool,
+    pub probe_timeout_ms: u64,
+    pub code_width: CodeWidth,
+    pub code_wrap: bool,
+    pub line_numbers: bool,
+    pub highlight_line_limit: usize,
+    pub tab_width: usize,
+    pub table_row_sep: Separators,
+    pub table_style: TableStyle,
+    pub max_table_width: usize,
+    pub zebra: bool,
+    pub frontmatter: Frontmatter,
+    pub icons: Icons,
+    pub live_reload: bool,
+    pub theme: Theme,
+    pub keys: BTreeMap<String, String>,
+    pub tmux_hook: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            measure: 96,
+            alignment: Alignment::Center,
+            org_indent: true,
+            indent_width: 2,
+            pangu: true,
+            mouse_capture: false,
+            scrolloff: 5,
+            osc66: Osc66::Auto,
+            osc66_levels: 6,
+            osc8: true,
+            probe_timeout_ms: 300,
+            code_width: CodeWidth::Measure,
+            code_wrap: false,
+            line_numbers: false,
+            highlight_line_limit: 2048,
+            tab_width: 4,
+            table_row_sep: Separators::Always,
+            table_style: TableStyle::Auto,
+            max_table_width: 240,
+            zebra: true,
+            frontmatter: Frontmatter::Open,
+            icons: Icons::Unicode,
+            live_reload: true,
+            theme: Theme::Auto,
+            keys: BTreeMap::new(),
+            tmux_hook: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(explicit: Option<&Path>) -> Result<Self, Box<dyn std::error::Error>> {
+        let default = dirs::config_dir().map(|p| p.join("zmd/config.toml"));
+        let Some(path) = explicit.or(default.as_deref()) else {
+            return Ok(Self::default());
+        };
+        let source = match fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if explicit.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        };
+        let mut config: Self =
+            toml::from_str(&source).map_err(|error| format!("{}: {error}", path.display()))?;
+        config.measure = config.measure.clamp(1, 4096);
+        config.indent_width = config.indent_width.clamp(1, 16);
+        config.tab_width = config.tab_width.clamp(1, 16);
+        config.max_table_width = config.max_table_width.clamp(1, 4096);
+        config.osc66_levels = config.osc66_levels.min(6);
+        config.probe_timeout_ms = config.probe_timeout_ms.clamp(20, 3000);
+        Ok(config)
+    }
+}
