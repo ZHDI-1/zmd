@@ -21,7 +21,7 @@ choices!(ReadingStyle, Clean, Classic);
 choices!(ListSpacing, Structural, Source, Wrapped);
 choices!(RuleStyle, Tapered, Diamond, Dot);
 choices!(Frontmatter, Open, Closed, Hidden);
-choices!(Icons, Unicode, Nerd, Ascii);
+choices!(Icons, Nerd, Unicode, Ascii);
 choices!(CodeWidth, Measure, Full);
 choices!(CodeLinks, Reader, Editor);
 choices!(
@@ -125,7 +125,7 @@ impl Default for Config {
             card_style: CardStyle::Rule,
             zebra: true,
             frontmatter: Frontmatter::Open,
-            icons: Icons::Unicode,
+            icons: Icons::Nerd,
             live_reload: true,
             theme: Theme::Auto,
             keys: BTreeMap::new(),

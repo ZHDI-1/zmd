@@ -15,7 +15,7 @@
                         ▎   ● Quoted list with enough words to show hanging indentation. 用一小段不加空格的中文测试引
                         ▎     文里的列表换行和左边线。
 
-                        ┃ ★ 阅读提示 Tip
+                        ┃ 󰌶 阅读提示 Tip
                         ┃   选择 Unicode 和 Markdown，复制看不见的盘古空隙时会保留原文。
 
                         ▪ 表格 Table
