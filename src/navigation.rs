@@ -1,12 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
+    ops::RangeInclusive,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, mpsc},
-    time::{Duration, Instant},
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -15,10 +19,60 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::Theme,
+    config::{CodeLinks, Config, Theme},
     document::{Anchor, Document, FoldState, HeadingKey},
     text::Target,
 };
+
+pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn read_regular_file(path: &Path, max_bytes: usize) -> io::Result<String> {
+    String::from_utf8(read_regular_bytes(path, max_bytes)?).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 at byte {}", error.utf8_error().valid_up_to()),
+        )
+    })
+}
+
+fn read_regular_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+    let file = options.open(path).map_err(|error| {
+        // Unix sockets cannot be opened for reading. Diagnose the type on open failure too.
+        if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+            not_regular()
+        } else {
+            error
+        }
+    })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum supported size",
+        )
+    };
+    if metadata.len() > max_bytes as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 fn normalized(ch: char) -> char {
     match ch {
@@ -88,12 +142,16 @@ impl Search {
     }
 
     pub fn ranges(&self, input: &str) -> Vec<std::ops::Range<usize>> {
-        if input.is_ascii() {
-            return self
-                .expression
-                .find_iter(input)
-                .map(|item| item.range())
-                .collect();
+        self.with_ranges(input, |ranges| ranges.collect())
+    }
+
+    pub(crate) fn with_ranges<T>(
+        &self,
+        input: &str,
+        visit: impl FnOnce(&mut dyn Iterator<Item = std::ops::Range<usize>>) -> T,
+    ) -> T {
+        if input.is_ascii() || input.chars().all(|ch| normalized(ch) == ch) {
+            return visit(&mut self.expression.find_iter(input).map(|item| item.range()));
         }
         let mut normalized_input = String::with_capacity(input.len());
         let mut bytes = Vec::with_capacity(input.len() + 1);
@@ -103,10 +161,12 @@ impl Search {
             bytes.extend(std::iter::repeat_n(i, n.len_utf8()));
         }
         bytes.push(input.len());
-        self.expression
-            .find_iter(&normalized_input)
-            .map(|item| bytes[item.start()]..bytes[item.end()])
-            .collect()
+        visit(
+            &mut self
+                .expression
+                .find_iter(&normalized_input)
+                .map(|item| bytes[item.start()]..bytes[item.end()]),
+        )
     }
 
     pub fn hits(&self, source: &str) -> Vec<Hit> {
@@ -140,13 +200,15 @@ pub fn fuzzy(query: &str, item: &str) -> Option<usize> {
     Some(gap)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Position {
     pub anchor: Anchor,
     pub folds: Vec<(HeadingKey, bool)>,
     pub marks: BTreeMap<char, Anchor>,
     pub theme: Option<Theme>,
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 impl Position {
@@ -204,7 +266,7 @@ impl Positions {
     }
 
     fn read(path: &Path) -> Option<HashMap<String, Position>> {
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
+        serde_json::from_slice(&read_regular_bytes(path, MAX_DOCUMENT_BYTES).ok()?).ok()
     }
 
     pub fn get(&self, path: &Path) -> Position {
@@ -216,7 +278,10 @@ impl Positions {
             .unwrap_or_default()
     }
 
-    pub fn record(&mut self, path: &Path, position: Position) {
+    pub fn record(&mut self, path: &Path, mut position: Position) {
+        position.updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
         self.pending.insert(document_key(path), position);
     }
 
@@ -247,15 +312,65 @@ impl Positions {
                 return Err(error);
             }
         }
-        let mut merged = Self::read(path).unwrap_or_default();
-        merged.extend(self.pending.clone());
+        let mut merged: HashMap<String, Position> =
+            match read_regular_bytes(path, MAX_DOCUMENT_BYTES) {
+                Ok(data) => match serde_json::from_slice(&data) {
+                    Ok(positions) => positions,
+                    Err(_) => {
+                        let mut backup_path = path.as_os_str().to_os_string();
+                        backup_path.push(".corrupt");
+                        let backup_path = Path::new(&backup_path);
+                        match fs::symlink_metadata(backup_path) {
+                            Ok(_) => (),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                Self::write_atomic(backup_path, directory, |file| {
+                                    file.write_all(&data)
+                                })?;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        HashMap::new()
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => HashMap::new(),
+                Err(error) => return Err(error),
+            };
+        for (key, pending) in &self.pending {
+            if merged
+                .get(key)
+                .is_none_or(|saved| saved.updated_at <= pending.updated_at)
+            {
+                merged.insert(key.clone(), pending.clone());
+            }
+        }
+        const MAX_POSITIONS: usize = 2000;
+        if merged.len() > MAX_POSITIONS {
+            let mut entries: Vec<_> = merged.into_iter().collect();
+            entries.select_nth_unstable_by(MAX_POSITIONS, |a, b| {
+                b.1.updated_at
+                    .cmp(&a.1.updated_at)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            merged = entries.into_iter().take(MAX_POSITIONS).collect();
+        }
+        Self::write_atomic(path, directory, |file| {
+            serde_json::to_writer(&mut *file, &merged)?;
+            file.write_all(b"\n")
+        })
+    }
+
+    fn write_atomic(
+        path: &Path,
+        directory: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
         let output = directory.join(format!(".positions-{}.tmp", std::process::id()));
         let result = (|| {
             let mut file = fs::File::create(&output)?;
-            serde_json::to_writer(&mut file, &merged)?;
-            file.write_all(b"\n")?;
+            write(&mut file)?;
             file.sync_all()?;
-            fs::rename(&output, path)
+            fs::rename(&output, path)?;
+            fs::File::open(directory)?.sync_all()
         })();
         if result.is_err() {
             let _ = fs::remove_file(output);
@@ -265,52 +380,113 @@ impl Positions {
 }
 
 pub struct LiveReload {
-    _watcher: RecommendedWatcher,
-    path: PathBuf,
-    events: mpsc::Receiver<notify::Result<notify::Event>>,
-    deadline: Option<Instant>,
+    watcher: RecommendedWatcher,
+    requested: PathBuf,
+    requested_directory: PathBuf,
+    target: Arc<RwLock<Option<PathBuf>>>,
+    target_directory: Option<PathBuf>,
+    canonical: Option<PathBuf>,
+    dirty: Arc<AtomicBool>,
+    debounce: Option<(Instant, Instant)>,
+    next_target_check: Instant,
     hash: [u8; 32],
 }
 
 impl LiveReload {
     pub fn new(path: &Path, source: &str) -> notify::Result<Self> {
-        let (send, events) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = send.send(event);
+        let requested = std::path::absolute(path).map_err(notify::Error::io)?;
+        let requested_directory = canonical_path(requested.parent().unwrap_or(Path::new(".")));
+        let watched_name = requested_directory.join(requested.file_name().unwrap_or_default());
+        let canonical = requested.canonicalize().ok();
+        let target = Arc::new(RwLock::new(canonical.clone()));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let watch_target = Arc::clone(&target);
+        let watch_dirty = Arc::clone(&dirty);
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if event.as_ref().is_err()
+                || event.is_ok_and(|event| {
+                    !matches!(event.kind, EventKind::Access(_))
+                        && (event.need_rescan()
+                            || event.paths.iter().any(|path| {
+                                path == &watched_name
+                                    || watch_target.read().unwrap().as_ref() == Some(path)
+                            }))
+                })
+            {
+                watch_dirty.store(true, Ordering::Release);
+            }
         })?;
-        let path = canonical_path(path);
-        let directory = path.parent().unwrap_or(Path::new("."));
-        watcher.watch(directory, RecursiveMode::NonRecursive)?;
-        Ok(Self {
-            _watcher: watcher,
-            path,
-            events,
-            deadline: None,
+        let mut reload = Self {
+            watcher,
+            requested,
+            requested_directory,
+            target,
+            target_directory: None,
+            canonical,
+            dirty,
+            debounce: None,
+            next_target_check: Instant::now(),
             hash: Sha256::digest(source).into(),
-        })
+        };
+        reload
+            .watcher
+            .watch(&reload.requested_directory, RecursiveMode::NonRecursive)?;
+        let resolved = reload.canonical.clone();
+        reload.watch_target(resolved.as_deref())?;
+        Ok(reload)
+    }
+
+    pub fn canonical(&self) -> Option<&Path> {
+        self.canonical.as_deref()
+    }
+
+    fn watch_target(&mut self, resolved: Option<&Path>) -> notify::Result<()> {
+        let directory = resolved
+            .and_then(Path::parent)
+            .filter(|dir| *dir != self.requested_directory);
+        if directory == self.target_directory.as_deref() {
+            return Ok(());
+        }
+        if let Some(directory) = directory {
+            self.watcher.watch(directory, RecursiveMode::NonRecursive)?;
+        }
+        if let Some(old) = self.target_directory.take() {
+            let _ = self.watcher.unwatch(&old);
+        }
+        self.target_directory = directory.map(Path::to_path_buf);
+        Ok(())
     }
 
     pub fn changed(&mut self, now: Instant) -> io::Result<Option<String>> {
-        for event in self.events.try_iter() {
-            if event.is_ok_and(|event| {
-                !matches!(event.kind, EventKind::Access(_))
-                    && (event.need_rescan() || event.paths.iter().any(|path| path == &self.path))
-            }) {
-                self.deadline = Some(now + Duration::from_millis(120));
-            }
+        const QUIET: Duration = Duration::from_millis(100);
+        const MAX_WAIT: Duration = Duration::from_millis(350);
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            let (_, ceiling) = self.debounce.unwrap_or((now, now + MAX_WAIT));
+            self.debounce = Some(((now + QUIET).min(ceiling), ceiling));
         }
-        if self.deadline.is_none_or(|time| now < time) {
+        let due = self.debounce.is_some_and(|(deadline, _)| now >= deadline);
+        if !due && now < self.next_target_check {
             return Ok(None);
         }
-        self.deadline = None;
-        let source = match fs::read_to_string(&self.path) {
+        self.next_target_check = now + MAX_WAIT;
+        let resolved = self.requested.canonicalize().ok();
+        let retargeted = *self.target.read().unwrap() != resolved;
+        if retargeted {
+            self.target.write().unwrap().clone_from(&resolved);
+        }
+        let watch_result = self.watch_target(resolved.as_deref());
+        if !due && !retargeted {
+            return watch_result.map(|()| None).map_err(io::Error::other);
+        }
+        self.debounce = None;
+        let source = match read_regular_file(&self.requested, MAX_DOCUMENT_BYTES) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.deadline = Some(now + Duration::from_millis(350));
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
+        self.canonical = resolved;
         Ok(self.accept(source))
     }
 
@@ -366,11 +542,14 @@ fn unescape(raw: &str) -> String {
     String::from_utf8_lossy(&data).into_owned()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Anchor(String),
     Document(PathBuf, Option<String>),
+    Source(PathBuf, Option<RangeInclusive<usize>>),
     Editor(PathBuf, usize),
+    Directory(PathBuf),
+    Ambiguous(Vec<PathBuf>, Option<String>),
     External(String),
     File(PathBuf),
     Footnote(String),
@@ -380,95 +559,496 @@ pub enum Destination {
 static SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
 static LINE_FRAGMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^L?(\d+)(?:-L?\d+)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^L?([0-9]+)(?:-L?([0-9]+))?$").unwrap());
+
+pub fn parse_line_range(fragment: &str) -> Option<RangeInclusive<usize>> {
+    let fragment = fragment.strip_prefix(['#', ':']).unwrap_or(fragment);
+    let captures = LINE_FRAGMENT.captures(fragment)?;
+    let start: usize = captures[1].parse().ok()?;
+    let end = captures
+        .get(2)
+        .map_or(Some(start), |m| m.as_str().parse().ok())?;
+    (start > 0 && end >= start).then_some(start..=end)
+}
+
+pub(crate) fn editor_target_range(
+    raw: &str,
+    resolved_path: &Path,
+) -> Option<RangeInclusive<usize>> {
+    let (path, fragment) = raw
+        .split_once('#')
+        .map_or((raw, None), |(path, fragment)| (path, Some(fragment)));
+    fragment
+        .and_then(|fragment| parse_line_range(&unescape(fragment)))
+        .or_else(|| {
+            let path = unescape(path.split('?').next()?);
+            let (base, line) = path.rsplit_once(':')?;
+            (Path::new(base).file_name() == resolved_path.file_name())
+                .then(|| parse_line_range(line))
+                .flatten()
+        })
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn known_text(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "rs" | "py"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "go"
+            | "zig"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "toml"
+            | "json"
+            | "jsonc"
+            | "yaml"
+            | "yml"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "proto"
+            | "nix"
+            | "tf"
+            | "hcl"
+            | "graphql"
+            | "gql"
+            | "rb"
+            | "kt"
+            | "java"
+            | "lua"
+            | "vim"
+            | "css"
+            | "scss"
+            | "html"
+            | "xml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "txt"
+            | "log"
+            | "diff"
+            | "patch"
+    ) || path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            ["Dockerfile", "Containerfile", "Makefile", "Justfile"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        })
+}
+
+fn known_asset(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "exe"
+            | "so"
+            | "o"
+            | "bin"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "epub"
+            | "wasm"
+            | "dylib"
+    )
+}
+
+const SMALL_TEXT_LIMIT: usize = 256 * 1024;
+
+fn small_text(path: &Path) -> Option<String> {
+    let source = read_regular_file(path, SMALL_TEXT_LIMIT).ok()?;
+    (!source.bytes().any(|b| matches!(b, 0..=8 | 14..=31))).then_some(source)
+}
+
+pub fn external_url(raw: &str) -> bool {
+    if raw.contains(|ch: char| {
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '\\' | '<' | '>' | '"' | '`')
+    }) || raw.bytes().enumerate().any(|(index, byte)| {
+        byte == b'%'
+            && !raw
+                .as_bytes()
+                .get(index + 1..index + 3)
+                .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return false;
+    }
+    let Some((scheme, rest)) = raw.split_once(':') else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" | "ftp" => {
+            let Some(rest) = rest.strip_prefix("//") else {
+                return false;
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let host = if let Some((user_info, host)) = authority.split_once('@') {
+                if user_info.is_empty() || host.contains('@') {
+                    return false;
+                }
+                host
+            } else {
+                authority
+            };
+            let (host, port) = if let Some(ipv6) = host.strip_prefix('[') {
+                let Some((address, suffix)) = ipv6.split_once(']') else {
+                    return false;
+                };
+                if address.parse::<std::net::Ipv6Addr>().is_err() {
+                    return false;
+                }
+                (address, suffix)
+            } else {
+                let host_end = host.find(':').unwrap_or(host.len());
+                let name = &host[..host_end];
+                if !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                {
+                    return false;
+                }
+                (&host[..host_end], &host[host_end..])
+            };
+            !host.is_empty()
+                && (port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|port| port.parse::<u16>().is_ok()))
+        }
+        "mailto" => {
+            let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+            !rest.contains('#')
+                && if address.is_empty() {
+                    !query.is_empty()
+                } else {
+                    address.split(',').all(|item| {
+                        item.rsplit_once('@').is_some_and(|(user, host)| {
+                            !user.is_empty() && !host.is_empty() && !host.contains('/')
+                        })
+                    })
+                }
+        }
+        _ => false,
+    }
+}
 
 pub fn destination(
     target: &Target,
     location: Option<&Path>,
     wiki_files: &[PathBuf],
 ) -> Destination {
+    destination_with_mode(target, location, None, wiki_files, CodeLinks::Editor)
+}
+
+pub fn destination_with_mode(
+    target: &Target,
+    current: Option<&Path>,
+    root: Option<&Path>,
+    files: &[PathBuf],
+    code_links: CodeLinks,
+) -> Destination {
     let raw = target.label();
     if matches!(target, Target::Footnote(_)) {
         return Destination::Footnote(raw.to_owned());
     }
-    let directory = location
+    let directory = current
         .and_then(Path::parent)
+        .or(root)
         .map(Path::to_path_buf)
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    if let Some((name, suffix)) = raw.rsplit_once(':')
-        && !name.is_empty()
-        && !name.contains([':', '#'])
-        && let Ok(line) = suffix.parse::<usize>()
-        && Path::new(name).extension().is_some()
+    let raw = if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
     {
-        return Destination::Editor(directory.join(unescape(name)), line.max(1));
-    }
-    if SCHEME.is_match(raw) {
-        return if ["http:", "https:", "mailto:", "ftp:", "file:"]
-            .iter()
-            .any(|prefix| {
-                raw.get(..prefix.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-            }) {
-            Destination::External(raw.into())
+        let rest = &raw[7..];
+        if rest.starts_with('/') {
+            rest
+        } else if let Some((authority, path)) = rest.split_once('/')
+            && authority.eq_ignore_ascii_case("localhost")
+        {
+            &rest[rest.len() - path.len() - 1..]
         } else {
-            Destination::Unsupported
-        };
-    }
+            return Destination::Unsupported;
+        }
+    } else if external_url(raw) {
+        return Destination::External(raw.to_owned());
+    } else {
+        raw
+    };
     let (name, fragment) = raw.split_once('#').map_or((raw, None), |(name, fragment)| {
         (name, Some(unescape(fragment)))
     });
+    let name = name.split('?').next().unwrap_or_default();
+    let fragment = fragment.filter(|fragment| !fragment.is_empty());
     if name.is_empty() {
         return fragment.map_or(Destination::Unsupported, Destination::Anchor);
     }
-    let mut path = directory.join(unescape(name));
-    if matches!(target, Target::Wiki(_)) {
-        if path.extension().is_none() {
-            path.set_extension("md");
-        }
-        if !path.exists()
-            && let Some(found) = wiki_files
-                .iter()
-                .find(|file| file.file_stem() == path.file_stem())
-        {
-            path.clone_from(found);
-        }
+    let wiki = matches!(target, Target::Wiki(_) | Target::Embed(_));
+    let has_scheme = SCHEME.is_match(name);
+    let decoded = unescape(name);
+    let mut name = decoded.as_str();
+    let mut range = fragment.as_deref().and_then(parse_line_range);
+    let literal = directory.join(name);
+    let source_suffix = name.rsplit_once(':').and_then(|(base, suffix)| {
+        let lines = parse_line_range(suffix)?;
+        (!base.is_empty()
+            && !markdown_path(Path::new(base))
+            && (known_text(Path::new(base)) || directory.join(base).is_file()))
+        .then_some((base, lines))
+    });
+    if has_scheme && source_suffix.is_none() && !wiki {
+        return Destination::Unsupported;
     }
-    if markdown_path(&path) || matches!(target, Target::Wiki(_)) {
-        return Destination::Document(path, fragment);
-    }
-    if let Some(line) = fragment
-        .as_deref()
-        .and_then(|text| LINE_FRAGMENT.captures(text))
-        .and_then(|capture| capture[1].parse::<usize>().ok())
+    if let Some((base, lines)) = source_suffix
+        && !literal.exists()
     {
-        return Destination::Editor(path, line.max(1));
+        name = base;
+        range = range.or(Some(lines));
     }
-    Destination::File(path)
+    if name.starts_with('-') && !literal.exists() && !wiki {
+        return Destination::Unsupported;
+    }
+    if name.contains('\0') {
+        return Destination::Unsupported;
+    }
+
+    let mut qualified = PathBuf::from(name);
+    let mut path = directory.join(&qualified);
+    if wiki {
+        if !markdown_path(&qualified) && !known_asset(&qualified) && !known_text(&qualified) {
+            qualified.as_mut_os_string().push(".md");
+            path = directory.join(&qualified);
+        }
+        if !path.exists() {
+            let workspace = root.map(|root| root.join(&qualified));
+            if let Some(workspace) = workspace.filter(|path| path.exists()) {
+                path = workspace;
+            } else {
+                let mut candidates: Vec<_> = files
+                    .iter()
+                    .filter(|file| file.ends_with(&qualified))
+                    .cloned()
+                    .collect();
+                if candidates.is_empty()
+                    && !name.contains('/')
+                    && let Some(stem) = qualified.file_stem().and_then(|stem| stem.to_str())
+                {
+                    let stem = stem.to_lowercase();
+                    candidates.extend(
+                        files
+                            .iter()
+                            .filter(|file| {
+                                file.file_stem()
+                                    .and_then(|item| item.to_str())
+                                    .is_some_and(|item| item.to_lowercase() == stem)
+                            })
+                            .cloned(),
+                    );
+                }
+                candidates.sort();
+                candidates.dedup();
+                match candidates.len() {
+                    0 => (),
+                    1 => path = candidates.pop().unwrap(),
+                    _ => return Destination::Ambiguous(candidates, fragment),
+                }
+            }
+        }
+    }
+    if path.is_dir() {
+        Destination::Directory(path)
+    } else if markdown_path(&path) {
+        Destination::Document(path, fragment)
+    } else if known_text(&path) || (!known_asset(&path) && small_text(&path).is_some()) {
+        match code_links {
+            CodeLinks::Reader => Destination::Source(path, range),
+            CodeLinks::Editor => {
+                Destination::Editor(path, range.as_ref().map_or(1, |r| *r.start()))
+            }
+        }
+    } else {
+        Destination::File(path)
+    }
 }
 
 pub fn anchor_line(doc: &Document, fragment: &str) -> Option<usize> {
     let stripped = fragment.trim_start_matches('#');
-    if let Some(line) = LINE_FRAGMENT
-        .captures(stripped)
-        .and_then(|cap| cap[1].parse().ok())
-    {
-        return Some(line);
-    }
-    let mut slug = comrak::Anchorizer::new();
-    let slugified = slug.anchorize(stripped.to_owned());
-    doc.sections
-        .iter()
-        .find(|section| {
-            section.slug == stripped
-                || section.slug == slugified
-                || doc.folds[section.fold]
-                    .key
-                    .title
-                    .eq_ignore_ascii_case(stripped)
+    let exact = |slug: &str| {
+        doc.sections
+            .iter()
+            .find(|section| section.slug == slug)
+            .map(|section| *doc.folds[section.fold].lines.start())
+    };
+    doc.anchors
+        .get(fragment)
+        .or_else(|| doc.anchors.get(stripped))
+        .or_else(|| doc.anchors.get(&format!("#{stripped}")))
+        .copied()
+        .or_else(|| exact(stripped))
+        .or_else(|| doc.github_slugs.get(stripped).copied())
+        .or_else(|| {
+            let slug = comrak::Anchorizer::new().anchorize(stripped.to_owned());
+            doc.sections.iter().find_map(|section| {
+                let fold = &doc.folds[section.fold];
+                (section.slug == slug || fold.key.title.eq_ignore_ascii_case(stripped))
+                    .then_some(*fold.lines.start())
+            })
         })
-        .map(|section| *doc.folds[section.fold].lines.start())
+        .or_else(|| {
+            parse_line_range(fragment)
+                .map(|lines| *lines.start())
+                .filter(|&line| line <= doc.line_count())
+        })
+}
+
+pub fn directory_readme(directory: &Path) -> Option<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            markdown_path(path)
+                && path.is_file()
+                && path
+                    .file_stem()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("README"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().next()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Backlink {
+    pub source_path: PathBuf,
+    pub line_number: usize,
+    pub snippet: String,
+}
+
+pub fn backlinks(target: &Path, files: &[PathBuf], root: Option<&Path>) -> Vec<Backlink> {
+    backlinks_with_config(target, files, root, &Config::default())
+}
+
+pub(crate) fn backlinks_with_config(
+    target: &Path,
+    files: &[PathBuf],
+    root: Option<&Path>,
+    config: &Config,
+) -> Vec<Backlink> {
+    let target = canonical_path(target);
+    let mut links = Vec::new();
+    let mut scanned = 0;
+    for path in files.iter().filter(|path| markdown_path(path)).take(4096) {
+        if scanned >= 8 * 1024 * 1024 || links.len() >= 1024 {
+            break;
+        }
+        let Some(source) = small_text(path) else {
+            continue;
+        };
+        scanned += source.len();
+        if canonical_path(path) == target {
+            continue;
+        }
+        let doc = Document::parse_with_config(source, config);
+        let mut lines = std::collections::BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, line, span) in doc.link_spans() {
+            if span.link_id.is_some_and(|id| !seen.insert(id)) {
+                continue;
+            }
+            let Some(link) = &span.target else {
+                continue;
+            };
+            let found =
+                match destination_with_mode(link, Some(path), root, files, CodeLinks::Reader) {
+                    Destination::Document(path, _)
+                    | Destination::Source(path, _)
+                    | Destination::Directory(path)
+                    | Destination::File(path) => canonical_path(&path) == target,
+                    _ => false,
+                };
+            if found {
+                lines.insert(line);
+            }
+        }
+        for line_number in lines.into_iter().take(1024 - links.len()) {
+            links.push(Backlink {
+                source_path: path.clone(),
+                line_number,
+                snippet: crate::text::clip(doc.source_range(line_number, line_number).trim(), 160)
+                    .into(),
+            });
+        }
+    }
+    links
+}
+
+fn escaped_vim_filename(path: &std::ffi::OsStr) -> String {
+    use std::fmt::Write as _;
+    let mut literal = String::from("\"");
+    for &byte in path.as_encoded_bytes() {
+        match byte {
+            b' '..=b'~' if !matches!(byte, b'\\' | b'"') => literal.push(char::from(byte)),
+            _ => {
+                let _ = write!(literal, "\\x{byte:02x}");
+            }
+        }
+    }
+    literal.push('"');
+    format!("fnameescape({literal})")
 }
 
 pub fn editor_command(setting: &str, path: &Path, line: usize) -> io::Result<Command> {
@@ -476,34 +1056,84 @@ pub fn editor_command(setting: &str, path: &Path, line: usize) -> io::Result<Com
         .filter(|words| !words.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid editor command"))?;
     let mut command = Command::new(&words[0]);
-    command.args(&words[1..]);
     let basename = Path::new(&words[0])
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let mut with_line = path.as_os_str().to_os_string();
     with_line.push(format!(":{line}"));
+    let args = &words[1..];
+    let separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    if basename == "nvim"
+        && let Some(remote) = args[..separator].iter().position(|arg| {
+            matches!(
+                arg.as_str(),
+                "--remote" | "--remote-silent" | "--remote-tab" | "--remote-tab-silent"
+            )
+        })
+    {
+        // Neovim treats arguments after --remote as filenames. Send :drop +line
+        // as one RPC so an already-open buffer and a new buffer take the same jump.
+        let tab = if args[remote].contains("-tab") {
+            "tab "
+        } else {
+            ""
+        };
+        let mut expression = format!(
+            "execute('{tab}drop +{line} ' . {}",
+            escaped_vim_filename(path.as_os_str())
+        );
+        for file in args[remote + 1..].iter().filter(|arg| *arg != "--") {
+            expression.push_str(" . ' ' . ");
+            expression.push_str(&escaped_vim_filename(file.as_ref()));
+        }
+        expression.push(')');
+        command
+            .args(&args[..remote])
+            .arg("--remote-expr")
+            .arg(expression);
+        return Ok(command);
+    }
+
     match basename {
         "hx" | "helix" => {
-            command.arg(with_line);
+            command.args(args).arg(with_line);
         }
         "zed" | "zeditor" => {
-            command.arg("--wait").arg(with_line);
+            command.args(args).arg("--wait").arg(with_line);
         }
         "code" | "code-insiders" | "codium" => {
-            command.arg("--wait").arg("--goto").arg(with_line);
+            command
+                .args(args)
+                .arg("--wait")
+                .arg("--goto")
+                .arg(with_line);
         }
         _ => {
-            command.arg(format!("+{line}")).arg(path);
+            command
+                .args(&args[..separator])
+                .arg(format!("+{line}"))
+                .arg("--")
+                .args(args.get(separator + 1..).unwrap_or_default())
+                .arg(path);
         }
     }
     Ok(command)
 }
 
 pub fn edit(path: &Path, line: usize) -> io::Result<()> {
-    let setting = env::var("VISUAL")
-        .ok()
+    edit_with_config(path, line, &Config::default())
+}
+
+pub fn edit_with_config(path: &Path, line: usize, config: &Config) -> io::Result<()> {
+    let setting = config
+        .editor
+        .clone()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "vi".into());
     let mut command = editor_command(&setting, path, line)?;
@@ -519,15 +1149,26 @@ pub fn edit(path: &Path, line: usize) -> io::Result<()> {
 }
 
 pub fn tmux_hook(args: &[String], path: &Path, line: usize) -> io::Result<bool> {
+    tmux_hook_range(args, path, line, line)
+}
+
+pub fn tmux_hook_range(
+    args: &[String],
+    path: &Path,
+    line: usize,
+    end_line: usize,
+) -> io::Result<bool> {
     let Some((program, args)) = args.split_first().filter(|_| env::var_os("TMUX").is_some()) else {
         return Ok(false);
     };
     let line = line.to_string();
+    let end_line = end_line.to_string();
     let pane = env::var("TMUX_PANE").unwrap_or_default();
     let status = Command::new(program)
         .args(args.iter().map(|arg| {
             arg.replace("{file}", &path.to_string_lossy())
                 .replace("{line}", &line)
+                .replace("{end_line}", &end_line)
                 .replace("{pane}", &pane)
         }))
         .stdin(Stdio::null())
@@ -538,5 +1179,150 @@ pub fn tmux_hook(args: &[String], path: &Path, line: usize) -> io::Result<bool> 
         Ok(true)
     } else {
         Err(io::Error::other(format!("tmux hook exited with {status}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_reader_rejects_special_files_and_invalid_input() {
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("document.md");
+        fs::write(&file, "é").unwrap();
+        assert_eq!(read_regular_file(&file, 2).unwrap(), "é");
+        assert_eq!(
+            read_regular_file(&file, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&file, b"\xff").unwrap();
+        let error = read_regular_file(&file, 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("UTF-8"));
+        assert_eq!(
+            read_regular_file(work.path(), 2).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let fifo = work.path().join("fifo.md");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read_regular_file(&fifo, 2)).unwrap());
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "not a regular file");
+    }
+
+    #[test]
+    fn live_reload_reattaches_and_bounds_debounce_under_continuous_writes() {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir().unwrap();
+        let a = work.path().join("a");
+        let b = work.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let old = a.join("doc.md");
+        let new = b.join("doc.md");
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new").unwrap();
+        let path = work.path().join("link.md");
+        symlink(&old, &path).unwrap();
+        let mut watch = LiveReload::new(&path, "old").unwrap();
+        let start = Instant::now();
+        assert!(watch.changed(start).unwrap().is_none());
+        fs::write(&old, "updated").unwrap();
+        for ms in [50, 100, 150, 200, 250, 300] {
+            watch.dirty.store(true, Ordering::Relaxed);
+            assert!(
+                watch
+                    .changed(start + Duration::from_millis(ms))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        watch.dirty.store(true, Ordering::Relaxed);
+        assert_eq!(
+            watch
+                .changed(start + Duration::from_millis(350))
+                .unwrap()
+                .as_deref(),
+            Some("updated")
+        );
+        let replacement = work.path().join("replacement");
+        symlink(&new, &replacement).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            watch
+                .changed(start + Duration::from_millis(700))
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            watch.canonical(),
+            Some(new.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(watch.target_directory, Some(b.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn position_merge_keeps_newer_records_and_limits_retention() {
+        let work = tempfile::tempdir().unwrap();
+        let document = work.path().join("document.md");
+        let path = work.path().join("positions.json");
+        let key = document_key(&document);
+        fs::write(
+            &path,
+            serde_json::json!({ &key: { "anchor": { "source": 1, "relative": 0 } } }).to_string(),
+        )
+        .unwrap();
+        let mut delayed = Positions::new(Some(path.clone()));
+        assert_eq!(delayed.get(&document).updated_at, 0);
+        let older = Position {
+            anchor: Anchor {
+                source: 3,
+                ..Anchor::default()
+            },
+            ..Position::default()
+        };
+        delayed.record(&document, older);
+        let timestamp = delayed.get(&document).updated_at;
+        assert!(timestamp > 0);
+        let mut newer = delayed.get(&document);
+        newer.anchor.source = 5;
+        newer.updated_at += 1;
+        let mut saved = HashMap::from([(key, newer)]);
+        for index in 0..2000 {
+            saved.insert(format!("older-{index}"), Position::default());
+        }
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        delayed.save().unwrap();
+        let merged = Positions::new(Some(path));
+        assert_eq!(merged.original.len(), 2000);
+        assert_eq!(merged.get(&document).anchor.source, 5);
+        assert_eq!(merged.get(&document).updated_at, timestamp + 1);
+    }
+
+    #[test]
+    fn corrupt_positions_are_backed_up_once_before_recovery() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("positions.json");
+        let backup = work.path().join("positions.json.corrupt");
+        let mut positions = Positions::new(Some(path.clone()));
+        positions.record(&work.path().join("document.md"), Position::default());
+        fs::write(&path, b"{\"broken\":").unwrap();
+        positions.save().unwrap();
+        assert_eq!(Positions::read(&path).unwrap().len(), 1);
+        assert_eq!(fs::read(&backup).unwrap(), b"{\"broken\":");
+        fs::write(&path, b"\xff").unwrap();
+        positions.save().unwrap();
+        assert_eq!(Positions::read(&path).unwrap().len(), 1);
+        assert_eq!(fs::read(&backup).unwrap(), b"{\"broken\":");
     }
 }

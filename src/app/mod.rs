@@ -1,9 +1,15 @@
+mod links;
+mod motion;
+mod search;
 mod ui;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs, io,
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,11 +19,14 @@ use crossterm::event::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    config::{Alignment, Config, Frontmatter, Separators, TableStyle, Theme},
-    document::{Anchor, Document, FoldId, FoldKind, FoldState, Kind},
+    config::{
+        Alignment, CardStyle, Config, Frontmatter, ListSpacing, Separators, TableBorder,
+        TableStyle, Theme,
+    },
+    document::{Anchor, Document, FoldId, FoldKind, FoldState, HeadingKey, Kind},
     layout::{self, Cursor, HighlightCache, LayoutOptions, Line, Selection},
-    navigation::{self, Destination, Hit, LiveReload, Position, Positions, Search},
-    terminal::{self, Capabilities, ClipMode, Terminal},
+    navigation::{self, LiveReload, MAX_DOCUMENT_BYTES, Position, Positions, read_regular_file},
+    terminal::{self, Capabilities, ClipMode, Clipboard, ClipboardResult, Terminal},
     text::Target,
     theme::{Palette, THEMES},
 };
@@ -27,6 +36,7 @@ enum View {
     Document,
     Zoom(usize),
     Raw(usize),
+    Footnote,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +44,9 @@ enum PromptKind {
     Search(bool),
     Toc,
     Files,
+    Links,
+    Backlinks,
+    Disambiguate,
 }
 
 struct Prompt {
@@ -41,8 +54,9 @@ struct Prompt {
     input: String,
     choice: usize,
     origin: Place,
-    previous_query: String,
-    previous_back: bool,
+    previous_query: search::Query,
+    temp_unfolded: Vec<(HeadingKey, Option<bool>)>,
+    entries: Vec<links::PickerEntry>,
 }
 
 enum Overlay {
@@ -59,20 +73,32 @@ enum Overlay {
     Help(usize),
 }
 
-#[derive(Clone, Default)]
-struct Query {
-    input: String,
-    pattern: Option<std::sync::Arc<Search>>,
-    hits: Vec<Hit>,
-    backward: bool,
-    index: Option<usize>,
-    visual_ranges: HashMap<usize, Vec<std::ops::Range<usize>>>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OverlayKind {
+    Prompt(PromptKind),
+    Hint,
+    Preview,
+    Help,
+}
+
+impl Overlay {
+    fn kind(&self) -> OverlayKind {
+        match self {
+            Self::Prompt(prompt) => OverlayKind::Prompt(prompt.kind),
+            Self::Hint { .. } => OverlayKind::Hint,
+            Self::Preview { .. } => OverlayKind::Preview,
+            Self::Help(_) => OverlayKind::Help,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct Location {
     path: Option<PathBuf>,
+    requested_path: Option<PathBuf>,
     anchor: Anchor,
+    highlight_lines: Option<RangeInclusive<usize>>,
+    is_source: bool,
 }
 
 #[derive(Clone)]
@@ -81,15 +107,33 @@ struct Place {
     cursor: Cursor,
     top: usize,
     wrapped_byte: Option<usize>,
+    pan: HashMap<usize, usize>,
+    source_blocks: HashSet<usize>,
+    revealed_spoilers: HashSet<usize>,
+    view: View,
+    footnote: Option<String>,
+    document_place: Option<Arc<Place>>,
+}
+
+struct FootnoteContext {
+    name: String,
+    parent: Document,
+    folds: FoldState,
 }
 
 struct TableYank {
     deadline: Instant,
     markdown: String,
     tsv: String,
+    csv: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingOperator {
+    Yank,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrefixKey {
     Go,
     Fold,
@@ -97,6 +141,8 @@ enum PrefixKey {
     Previous,
     Mark,
     Recall,
+    FindChar { forward: bool, till: bool },
+    TextObject { around: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,6 +151,7 @@ pub enum Action {
     Quit,
     Copy(String),
     Editor(PathBuf, usize, bool),
+    EditorRange(PathBuf, RangeInclusive<usize>),
     Open(String),
     OpenFile(PathBuf),
 }
@@ -117,18 +164,24 @@ pub struct App {
     pub cursor: Cursor,
     pub top: usize,
     pub path: Option<PathBuf>,
+    requested_path: Option<PathBuf>,
     stdin: Option<(String, Position)>,
     root: Option<PathBuf>,
-    files: Vec<PathBuf>,
+    files: OnceCell<Vec<PathBuf>>,
+    pub session_files: Vec<PathBuf>,
+    pub recent_files: Vec<PathBuf>,
     positions: Positions,
+    recorded_position: Option<Position>,
     marks: BTreeMap<char, Anchor>,
     watch: Option<LiveReload>,
-    previous: Vec<Location>,
-    next: Vec<Location>,
+    previous: Vec<Place>,
+    next: Vec<Place>,
     view: View,
-    document_place: Option<Place>,
+    document_place: Option<Arc<Place>>,
+    footnote: Option<FootnoteContext>,
     syntax: HighlightCache,
     source_blocks: HashSet<usize>,
+    revealed_spoilers: HashSet<usize>,
     pan: HashMap<usize, usize>,
     capabilities: Capabilities,
     theme: Theme,
@@ -139,12 +192,18 @@ pub struct App {
     sidebar: bool,
     focus: bool,
     status: String,
-    query: Query,
+    query: search::Query,
     visual: Option<(Cursor, bool)>,
+    operator: Option<PendingOperator>,
+    motion_count: Option<usize>,
+    last_char_search: Option<motion::CharSearch>,
     overlay: Option<Overlay>,
     prefix: Option<PrefixKey>,
     pending_y: Option<TableYank>,
-    table_zoom_at: Option<Instant>,
+    pending_reload: Option<String>,
+    clipboard: Option<Clipboard>,
+    next_clipboard: Option<String>,
+    pub last_yank: Option<String>,
     key_pending: Vec<String>,
 }
 
@@ -158,32 +217,60 @@ impl App {
         dimensions: (usize, usize),
         positions: Positions,
     ) -> Self {
+        let doc = Self::parse_input(source, path.as_deref(), None, &config);
+        Self::from_document(doc, path, root, config, capabilities, dimensions, positions)
+    }
+
+    pub fn from_document(
+        doc: Document,
+        path: Option<PathBuf>,
+        root: Option<PathBuf>,
+        config: Config,
+        capabilities: Capabilities,
+        dimensions: (usize, usize),
+        positions: Positions,
+    ) -> Self {
         let theme = config.theme;
-        let path = path.map(|path| navigation::canonical_path(&path));
+        let requested_path = path.map(|path| std::path::absolute(&path).unwrap_or(path));
+        let path = requested_path.as_deref().map(navigation::canonical_path);
+        let root = root
+            .map(|path| navigation::canonical_path(&path))
+            .or_else(|| {
+                path.as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| std::env::current_dir().ok());
         let stdin = path
             .is_none()
-            .then(|| (source.clone(), Position::default()));
-        let files = root.as_deref().map(navigation::files).unwrap_or_default();
+            .then(|| (doc.source.clone(), Position::default()));
+        let session_files = requested_path.iter().cloned().collect();
         let mut app = Self {
-            doc: Document::parse(source),
+            doc,
             config,
             folds: FoldState::default(),
             lines: Vec::new(),
             cursor: Cursor::default(),
             top: 0,
             path,
+            requested_path,
             stdin,
             root,
-            files,
+            files: OnceCell::new(),
+            session_files,
+            recent_files: Vec::new(),
             positions,
+            recorded_position: None,
             marks: BTreeMap::new(),
             watch: None,
             previous: Vec::new(),
             next: Vec::new(),
             view: View::Document,
             document_place: None,
+            footnote: None,
             syntax: HighlightCache::default(),
             source_blocks: HashSet::new(),
+            revealed_spoilers: HashSet::new(),
             pan: HashMap::new(),
             capabilities,
             theme,
@@ -194,12 +281,18 @@ impl App {
             sidebar: false,
             focus: false,
             status: String::new(),
-            query: Query::default(),
+            query: search::Query::default(),
             visual: None,
+            operator: None,
+            motion_count: None,
+            last_char_search: None,
             overlay: None,
             prefix: None,
             pending_y: None,
-            table_zoom_at: None,
+            pending_reload: None,
+            clipboard: None,
+            next_clipboard: None,
+            last_yank: None,
             key_pending: Vec::new(),
         };
         app.load_position();
@@ -208,6 +301,7 @@ impl App {
     }
 
     fn load_position(&mut self) {
+        self.recorded_position = None;
         let position = if let Some(path) = self.path.as_deref() {
             self.positions.get(path)
         } else {
@@ -233,13 +327,16 @@ impl App {
     pub fn override_theme(&mut self, theme: Theme) {
         self.theme_overridden = true;
         self.config.theme = theme;
-        self.set_theme(theme);
+        if self.theme != theme {
+            self.set_theme(theme);
+            self.status.clear();
+        }
     }
 
     fn watch(&mut self) {
         self.watch = None;
         if self.config.live_reload
-            && let Some(path) = &self.path
+            && let Some(path) = &self.requested_path
         {
             match LiveReload::new(path, &self.doc.source) {
                 Ok(watch) => self.watch = Some(watch),
@@ -254,17 +351,27 @@ impl App {
     }
 
     fn record(&mut self) {
-        let place = self
-            .document_place
-            .as_ref()
-            .map_or_else(|| self.location(), |place| place.location.clone());
+        let mut origin = self.document_place.as_deref();
+        while let Some(outer) = origin.and_then(|place| place.document_place.as_deref()) {
+            origin = Some(outer);
+        }
+        let place = origin.map_or_else(|| self.location(), |place| place.location.clone());
         let position = Position {
             anchor: place.anchor,
             folds: Vec::new(),
             marks: self.marks.clone(),
             theme: Some(self.theme),
+            updated_at: 0,
         }
-        .with_folds(&self.folds);
+        .with_folds(
+            self.footnote
+                .as_ref()
+                .map_or(&self.folds, |note| &note.folds),
+        );
+        if self.recorded_position.as_ref() == Some(&position) {
+            return;
+        }
+        self.recorded_position = Some(position.clone());
         if let Some(path) = &self.path {
             self.positions.record(path, position);
         } else if let Some((_, saved)) = &mut self.stdin {
@@ -292,7 +399,10 @@ impl App {
         let line = self.active_line();
         Location {
             path: self.path.clone(),
+            requested_path: self.requested_path.clone(),
             anchor: self.doc.anchor(line.source, line.section),
+            highlight_lines: self.doc.highlight_lines(),
+            is_source: self.doc.is_source,
         }
     }
 
@@ -306,6 +416,12 @@ impl App {
             cursor: self.cursor,
             top: self.top,
             wrapped_byte,
+            pan: self.pan.clone(),
+            source_blocks: self.source_blocks.clone(),
+            revealed_spoilers: self.revealed_spoilers.clone(),
+            view: self.view,
+            footnote: self.footnote.as_ref().map(|note| note.name.clone()),
+            document_place: self.document_place.clone(),
         }
     }
 
@@ -339,12 +455,30 @@ impl App {
         }
     }
 
-    fn rebuild(&mut self) {
-        self.lines = layout::build(
+    fn build_lines(&mut self, all_open: bool) -> Vec<Line> {
+        let open;
+        let mut config;
+        let (folds, config) = if all_open {
+            open = FoldState(
+                self.doc
+                    .folds
+                    .iter()
+                    .map(|fold| (fold.key.clone(), false))
+                    .collect(),
+            );
+            config = self.config.clone();
+            if config.frontmatter == Frontmatter::Closed {
+                config.frontmatter = Frontmatter::Open;
+            }
+            (&open, &config)
+        } else {
+            (&self.folds, &self.config)
+        };
+        layout::build(
             &self.doc,
-            &self.folds,
+            folds,
             LayoutOptions {
-                config: &self.config,
+                config,
                 width: if matches!(self.view, View::Raw(_)) {
                     self.width
                 } else {
@@ -363,9 +497,16 @@ impl App {
                 } else {
                     None
                 },
+                headless: false,
+                revealed_spoilers: Some(&self.revealed_spoilers),
             },
             &mut self.syntax,
-        );
+        )
+    }
+
+    fn rebuild(&mut self) {
+        self.lines = self.build_lines(false);
+        self.clamp_pan();
         self.cursor.row = self.cursor.row.min(self.lines.len() - 1);
         self.top = self.top.min(self.max_top());
         self.index_visual_search();
@@ -376,6 +517,7 @@ impl App {
         self.visual = None;
         self.rebuild();
         self.reposition_place(place.location.anchor.source, &place);
+        self.refresh_search();
     }
 
     fn reposition(&mut self, source: usize, offset: usize) {
@@ -389,6 +531,8 @@ impl App {
                 layout::CopyLine::Text { bytes, .. } if bytes.contains(&byte) || bytes.start == byte)
         })).unwrap_or_else(|| layout::closest(&self.lines, source));
         self.position_row(place.cursor.row.saturating_sub(place.top));
+        self.cursor.col = place.cursor.col;
+        self.fix_column();
     }
 
     fn position_row(&mut self, offset: usize) {
@@ -398,17 +542,56 @@ impl App {
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
+        let previous = (self.width, self.width_for_document(), self.sidebar_width());
+        let dimensions_changed = self.width != width.max(1) || self.height != height.max(1);
         self.width = width.max(1);
         self.height = height.max(1);
-        self.relayout();
+        let width_changed = if matches!(self.view, View::Raw(_)) {
+            self.width != previous.0
+        } else {
+            self.width_for_document() != previous.1 || self.sidebar_width() != previous.2
+        };
+        if width_changed {
+            self.relayout();
+        } else {
+            self.top = self.top.min(self.max_top());
+            self.ensure_visible();
+            self.update_search_scrollbar();
+        }
+        if let Some(overlay) = &self.overlay {
+            let kind = overlay.kind();
+            if (kind == OverlayKind::Hint && dimensions_changed)
+                || !ui::overlay_fits(self.width, self.height, kind)
+            {
+                let overlay = self.overlay.take().unwrap();
+                self.overlay_key(overlay, "Esc");
+            }
+        }
+        self.apply_pending_reload();
     }
 
     pub fn reload(&mut self, source: String) -> bool {
+        if self.gesture_active() {
+            self.pending_reload = (self.doc.source != source).then_some(source);
+            if self.pending_reload.is_some() {
+                self.status = "Reload pending".into();
+            } else if self.status == "Reload pending" {
+                self.status.clear();
+            }
+            return true;
+        }
         if self.doc.source == source {
             return false;
         }
-        let place = self.document_place.take().unwrap_or_else(|| self.place());
-        let old = std::mem::replace(&mut self.doc, Document::parse(source));
+        let place = self.place();
+        let doc = if self.doc.is_source
+            && let Some(path) = &self.path
+        {
+            Document::from_source_file(source, path, self.doc.highlight_lines())
+        } else {
+            Document::parse_with_config(source, &self.config)
+        };
+        let old = std::mem::replace(&mut self.doc, doc);
         let old_source_modes: HashSet<_> = self
             .source_blocks
             .iter()
@@ -434,9 +617,9 @@ impl App {
             })
             .collect();
         self.pan.clear();
+        self.revealed_spoilers.clear();
         self.view = View::Document;
         self.visual = None;
-        self.table_zoom_at = None;
         self.overlay = None;
         if let Some(watch) = &mut self.watch {
             watch.accept(self.doc.source.clone());
@@ -451,22 +634,52 @@ impl App {
     fn background(&mut self) -> (bool, Action) {
         let mut changed = false;
         if let Some(watch) = &mut self.watch {
-            match watch.changed(Instant::now()) {
-                Ok(Some(source)) => changed = self.reload(source),
+            let result = watch.changed(Instant::now());
+            if result.is_ok()
+                && let Some(path) = watch.canonical()
+                && self.path.as_deref() != Some(path)
+            {
+                self.path = Some(path.to_path_buf());
+                self.recorded_position = None;
+                changed = true;
+            }
+            match result {
+                Ok(Some(source)) => changed |= self.reload(source),
                 Err(error) => {
+                    self.pending_reload = None;
                     self.status = format!("Reload: {error}");
                     changed = true;
                 }
                 _ => (),
             }
         }
-        let now = Instant::now();
-        if self.table_zoom_at.is_some_and(|time| now >= time) {
-            self.table_zoom_at = None;
-            self.prefix = None;
-            self.open_view(false);
+        if let Some(result) =
+            self.clipboard
+                .as_ref()
+                .and_then(|clipboard| match clipboard.result.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(ClipboardResult::Unavailable)
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                })
+        {
+            self.clipboard = None;
+            if let Some(text) = self.next_clipboard.take() {
+                self.copy_locally(text);
+            } else {
+                match result {
+                    ClipboardResult::Copied(native) => self.status = format!("Copied ({native})"),
+                    ClipboardResult::TimedOut if self.status == "Sent via OSC 52" => {
+                        self.status = "Sent via OSC 52 · local clipboard timed out".into();
+                    }
+                    ClipboardResult::TimedOut => self.status = "Local clipboard timed out".into(),
+                    ClipboardResult::Unavailable => (),
+                }
+            }
             changed = true;
         }
+        let now = Instant::now();
         if self
             .pending_y
             .as_ref()
@@ -475,6 +688,27 @@ impl App {
             return (true, Action::Copy(self.pending_y.take().unwrap().markdown));
         }
         (changed, Action::None)
+    }
+
+    fn copy_locally(&mut self, text: String) {
+        if let Some(clipboard) = &self.clipboard {
+            clipboard.cancel();
+            self.next_clipboard = Some(text);
+        } else {
+            self.clipboard = Clipboard::start(text).ok();
+        }
+    }
+
+    fn gesture_active(&self) -> bool {
+        self.visual.is_some() || self.overlay.is_some() || self.view != View::Document
+    }
+
+    fn apply_pending_reload(&mut self) {
+        if !self.gesture_active()
+            && let Some(source) = self.pending_reload.take()
+        {
+            self.reload(source);
+        }
     }
 
     fn max_top(&self) -> usize {
@@ -507,7 +741,7 @@ impl App {
         let line = self.active_line();
         self.cursor.col = line
             .content_start()
-            .saturating_sub(line.x + line.prefix.iter().map(|g| g.width).sum::<usize>())
+            .saturating_sub(line.x + line.prefix.iter().map(|g| g.width()).sum::<usize>())
             .min(line.content_width().saturating_sub(1));
     }
 
@@ -515,13 +749,13 @@ impl App {
         let mut at = 0;
         let mut best = 0;
         for glyph in &self.active_line().content {
-            if at <= self.cursor.col && glyph.width > 0 {
+            if at <= self.cursor.col && glyph.width() > 0 {
                 best = at;
             }
             if at > self.cursor.col {
                 break;
             }
-            at += glyph.width;
+            at += glyph.width();
         }
         self.cursor.col = best;
     }
@@ -581,10 +815,10 @@ impl App {
         let mut edges = Vec::new();
         let mut col = 0;
         for glyph in &self.active_line().content {
-            if glyph.width > 0 {
+            if glyph.width() > 0 {
                 edges.push(col);
             }
-            col += glyph.width;
+            col += glyph.width();
         }
         if let Some(next) = if right {
             edges.into_iter().find(|&col| col > self.cursor.col)
@@ -609,32 +843,6 @@ impl App {
             }
         }
         self.query.index = None;
-    }
-
-    fn word_step(&mut self, forward: bool) {
-        let row = self.cursor.row;
-        let count = self.lines.len();
-        for step in 0..count {
-            let Some(i) = (if forward {
-                row.checked_add(step).filter(|&i| i < count)
-            } else {
-                row.checked_sub(step)
-            }) else {
-                break;
-            };
-            let words = layout::word_starts(&self.lines[i]);
-            let col = self.cursor.col;
-            let found = if forward {
-                words.into_iter().find(|&start| step > 0 || start > col)
-            } else {
-                words.into_iter().rfind(|&start| step > 0 || start < col)
-            };
-            if let Some(column) = found {
-                self.move_to(i);
-                self.cursor.col = column;
-                return;
-            }
-        }
     }
 
     fn paragraph(&mut self, forward: bool) {
@@ -666,12 +874,7 @@ impl App {
             .lines
             .iter()
             .filter(|line| line.block == Some(id))
-            .map(|line| {
-                line.content_width().saturating_sub(
-                    line.width
-                        .saturating_sub(line.prefix.iter().map(|g| g.width).sum::<usize>()),
-                )
-            })
+            .map(Line::horizontal_overflow)
             .max()
             .unwrap_or(0);
         let pan = self.pan.entry(id).or_default();
@@ -690,12 +893,29 @@ impl App {
         }
     }
 
+    fn clamp_pan(&mut self) {
+        if self.pan.is_empty() {
+            return;
+        }
+        let mut overflow = HashMap::<_, usize>::with_capacity(self.pan.len());
+        for line in &self.lines {
+            if let Some(id) = line.block.filter(|id| self.pan.contains_key(id)) {
+                let max = overflow.entry(id).or_default();
+                *max = (*max).max(line.horizontal_overflow());
+            }
+        }
+        self.pan.retain(|id, offset| {
+            *offset = (*offset).min(overflow.get(id).copied().unwrap_or(0));
+            *offset > 0
+        });
+    }
+
     fn can_pan(&self) -> bool {
         match self.current_kind() {
-            Some(Kind::Code { .. } | Kind::Diagram { .. } | Kind::Math { .. }) => {
+            Some(Kind::Code { .. } | Kind::SourceFile { .. } | Kind::Math { .. }) => {
                 !self.config.code_wrap || matches!(self.view, View::Raw(_))
             }
-            Some(Kind::Table(_)) => true,
+            Some(Kind::Table(_) | Kind::Diagram { .. }) => true,
             _ => false,
         }
     }
@@ -708,34 +928,44 @@ impl App {
         if self.view != View::Document {
             return;
         }
-        self.document_place = Some(self.place());
+        self.document_place = Some(Arc::new(self.place()));
         self.view = if raw { View::Raw(id) } else { View::Zoom(id) };
         self.visual = None;
         self.rebuild();
         self.reposition(source, 0);
+        self.refresh_search();
     }
 
     fn close_view(&mut self) {
+        if self.view == View::Footnote {
+            self.exit_footnote();
+            return;
+        }
         if let Some(place) = self.document_place.take() {
             self.view = View::Document;
             self.visual = None;
             self.rebuild();
             self.restore_place(&place);
+            self.refresh_search();
         }
     }
 
     fn restore_place(&mut self, place: &Place) {
-        if self
-            .lines
-            .get(place.cursor.row)
-            .is_some_and(|line| line.source == place.location.anchor.source)
-        {
+        self.pan.clone_from(&place.pan);
+        self.clamp_pan();
+        let source = self.doc.resolve(&place.location.anchor);
+        let same_row = self.lines.get(place.cursor.row).is_some_and(|line| {
+            line.source == source && place.wrapped_byte.is_none_or(|byte| {
+                matches!(&line.copy, layout::CopyLine::Text { bytes, .. } if bytes.start == byte)
+            })
+        });
+        if same_row {
             self.cursor = place.cursor;
             self.top = place.top.min(self.max_top());
             self.fix_column();
             self.ensure_visible();
         } else {
-            self.reposition_place(self.doc.resolve(&place.location.anchor), place);
+            self.reposition_place(source, place);
         }
     }
 
@@ -750,16 +980,42 @@ impl App {
         })
     }
 
+    fn fold_depth(&self, mut id: FoldId) -> usize {
+        let mut depth = 0;
+        while let Some(parent) = self.doc.folds[id].parent {
+            depth += 1;
+            id = parent;
+        }
+        depth
+    }
+
     fn fold_change(&mut self, action: &str) {
         let owner = self.active_line().fold;
         let active = self.source_line();
         let offset = self.cursor.row.saturating_sub(self.top);
+        let step_depth = match action {
+            "zm" => (0..self.doc.folds.len())
+                .filter(|&id| !self.fold_closed(id))
+                .map(|id| self.fold_depth(id))
+                .max(),
+            "zr" => (0..self.doc.folds.len())
+                .filter(|&id| self.fold_closed(id))
+                .map(|id| self.fold_depth(id))
+                .min(),
+            _ => None,
+        };
         let mut chosen = None;
         let mut changed = false;
         for (id, fold) in self.doc.folds.iter().enumerate() {
             let closed = match action {
                 "zM" => Some(true),
                 "zR" => Some(false),
+                "zm" if step_depth == Some(self.fold_depth(id)) && !self.fold_closed(id) => {
+                    Some(true)
+                }
+                "zr" if step_depth == Some(self.fold_depth(id)) && self.fold_closed(id) => {
+                    Some(false)
+                }
                 "1" | "2" | "3" | "4" | "5" | "6" => {
                     let depth = action.as_bytes()[0] - b'0';
                     match fold.kind {
@@ -824,311 +1080,92 @@ impl App {
         self.move_to(layout::closest(&self.lines, source));
     }
 
-    fn push_history(&mut self) {
-        self.previous.push(self.location());
-        self.next.clear();
-    }
-
-    fn history(&mut self, back: bool) {
-        let current = self.location();
-        let target = if back {
-            self.previous.pop()
-        } else {
-            self.next.pop()
-        };
-        if let Some(target) = target {
-            if self.path != target.path {
-                let result = if let Some(path) = target.path.as_deref() {
-                    self.open_document(path)
-                } else if let Some((source, _)) = &self.stdin {
-                    self.install_document(source.clone(), None);
-                    Ok(())
-                } else {
-                    Err(io::Error::other("standard input is no longer available"))
-                };
-                if let Err(error) = result {
-                    self.status = format!("History: {error}");
-                    if back {
-                        self.previous.push(target);
-                    } else {
-                        self.next.push(target);
-                    }
-                    return;
-                }
-            }
-            if back {
-                self.next.push(current);
-            } else {
-                self.previous.push(current);
-            }
-            self.jump_to_source(self.doc.resolve(&target.anchor), false);
-        }
-    }
-
-    fn open_document(&mut self, path: &Path) -> io::Result<()> {
-        let source = fs::read_to_string(path)?;
-        self.install_document(source, Some(navigation::canonical_path(path)));
-        Ok(())
-    }
-
-    fn install_document(&mut self, source: String, path: Option<PathBuf>) {
-        self.record();
-        self.path = path;
-        self.doc = Document::parse(source);
-        self.view = View::Document;
-        self.document_place = None;
-        self.source_blocks.clear();
-        self.pan.clear();
-        self.visual = None;
-        self.overlay = None;
-        self.cursor = Cursor::default();
-        self.top = 0;
-        self.load_position();
-        self.watch();
-        self.refresh_search();
-    }
-
-    fn section_jump(&mut self, forward: bool, same: bool) {
-        let active = self.active_line().section;
-        let source = self.source_line();
-        let mut sections: Vec<_> = self.doc.sections.iter().enumerate().collect();
-        if !forward {
-            sections.reverse();
-        }
-        let target = sections.into_iter().find_map(|(id, section)| {
+    fn section_target(
+        &self,
+        source: usize,
+        forward: bool,
+        same: bool,
+        count: usize,
+    ) -> Option<usize> {
+        let level = self
+            .active_line()
+            .section
+            .map(|id| self.doc.sections[id].level);
+        let candidates = self.doc.sections.iter().filter_map(|section| {
             let line = *self.doc.folds[section.fold].lines.start();
             let right_side = if forward {
                 line > source
             } else {
                 line < source
             };
-            let peer = active.is_none_or(|current| {
-                let current = &self.doc.sections[current];
-                section.level == current.level
-                    && id != self.active_line().section.unwrap_or(usize::MAX)
-            });
-            (right_side && (!same || peer)).then_some(line)
+            (right_side && (!same || level.is_none_or(|level| section.level == level)))
+                .then_some(line)
         });
-        if let Some(target) = target {
+        if forward {
+            candidates.take(count).last()
+        } else {
+            candidates.rev().take(count).last()
+        }
+    }
+
+    fn section_jump(&mut self, forward: bool, same: bool) {
+        if self.view == View::Document
+            && let Some(target) = self.section_target(self.source_line(), forward, same, 1)
+        {
             self.jump_to_source(target, true);
         }
     }
 
-    fn refresh_search(&mut self) {
-        self.query.index = None;
-        match Search::new(&self.query.input) {
-            Ok(pattern) => {
-                self.query.hits = pattern
-                    .as_ref()
-                    .map(|pattern| pattern.hits(&self.doc.source))
-                    .unwrap_or_default();
-                self.query.pattern = pattern.map(std::sync::Arc::new);
-            }
-            Err(error) => {
-                self.query.hits.clear();
-                self.query.pattern = None;
-                self.status = error
-                    .to_string()
-                    .lines()
-                    .last()
-                    .unwrap_or("Invalid regex")
-                    .into();
-            }
-        }
-        self.index_visual_search();
-    }
-
-    fn index_visual_search(&mut self) {
-        self.query.visual_ranges.clear();
-        let Some(pattern) = self.query.pattern.as_ref() else {
-            return;
-        };
-        for line in &self.lines {
-            if let layout::CopyLine::Text { logical, text, .. } = &line.copy {
-                self.query
-                    .visual_ranges
-                    .entry(*logical)
-                    .or_insert_with(|| pattern.ranges(text));
-            }
-        }
-    }
-
-    fn update_search(&mut self, input: String, backward: bool, origin: &Place) {
-        self.query.input = input;
-        self.query.backward = backward;
-        self.status.clear();
-        self.refresh_search();
-        if !self.query.hits.is_empty() {
-            let source = origin.location.anchor.source;
-            let split = self.query.hits.partition_point(|hit| hit.source < source);
-            let target = if backward {
-                (split + self.query.hits.len() - 1) % self.query.hits.len()
-            } else {
-                split % self.query.hits.len()
-            };
-            self.go_match(target);
-        } else {
-            self.restore_place(origin);
-        }
-    }
-
-    fn go_match(&mut self, index: usize) {
-        let source = self.query.hits[index].source;
-        let ordinal = index - self.query.hits.partition_point(|hit| hit.source < source);
-        self.jump_to_source(source, false);
-        let cursor = self.visual_match_positions(source).nth(ordinal);
-        if let Some(cursor) = cursor {
-            self.cursor = cursor;
-            self.follow();
-        }
-        self.query.index = Some(index);
-        self.status = format!("Match {} / {}", index + 1, self.query.hits.len());
-    }
-
-    fn visual_match_positions(&self, source: usize) -> impl Iterator<Item = Cursor> + '_ {
-        self.lines
-            .iter()
-            .enumerate()
-            .filter(move |(_, line)| line.source == source)
-            .flat_map(|(row, line)| {
-                self.search_columns(line, true)
-                    .into_iter()
-                    .map(move |match_| Cursor {
-                        row,
-                        col: match_.start,
-                    })
-            })
-    }
-
-    fn search_next(&mut self, reverse: bool) {
-        let count = self.query.hits.len();
-        if count == 0 {
-            self.status = "No search matches".into();
-            return;
-        }
-        let backward = self.query.backward ^ reverse;
-        let next = if let Some(index) = self.query.index {
-            if backward {
-                (index + count - 1) % count
-            } else {
-                (index + 1) % count
-            }
-        } else {
-            let source = self.source_line();
-            let first = self.query.hits.partition_point(|hit| hit.source < source);
-            let after = self.query.hits.partition_point(|hit| hit.source <= source);
-            let positions = self.visual_match_positions(source).take(after - first);
-            if backward {
-                positions
-                    .enumerate()
-                    .filter_map(|(i, pos)| (pos < self.cursor).then_some(first + i))
-                    .last()
-                    .unwrap_or((first + count - 1) % count)
-            } else {
-                positions
-                    .enumerate()
-                    .find_map(|(i, pos)| (pos > self.cursor).then_some(first + i))
-                    .unwrap_or(after % count)
-            }
-        };
-        self.go_match(next);
-    }
-
-    fn word_search(&mut self, backward: bool) {
-        let word = layout::word_at(self.active_line(), self.cursor.col);
-        if !word.is_empty() {
-            self.query.input = word;
-            self.query.backward = backward;
-            self.refresh_search();
-            self.search_next(false);
-        }
-    }
-
-    fn match_columns(&self, line: &Line) -> Vec<std::ops::Range<usize>> {
-        self.search_columns(line, false)
-    }
-
-    fn search_columns(&self, line: &Line, starts_only: bool) -> Vec<std::ops::Range<usize>> {
-        let Some(pattern) = &self.query.pattern else {
-            return Vec::new();
-        };
-        if let layout::CopyLine::Text { logical, bytes, .. } = &line.copy {
-            let Some(matches) = self.query.visual_ranges.get(logical) else {
-                return Vec::new();
-            };
-            let mut search = matches.partition_point(|range| range.end <= bytes.start);
-            let mut columns: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut x = 0;
-            let mut last = None;
-            for glyph in &line.content {
-                let start = x;
-                x += glyph.width;
-                let Some(copy) = &glyph.copy else { continue };
-                while matches
-                    .get(search)
-                    .is_some_and(|range| range.end <= copy.start)
-                {
-                    search += 1;
-                }
-                let Some(range) = matches.get(search) else {
-                    break;
-                };
-                if range.start < copy.end && (!starts_only || copy.contains(&range.start)) {
-                    if last == Some(search) {
-                        columns.last_mut().unwrap().end = x;
-                    } else {
-                        columns.push(start..x);
-                        last = Some(search);
-                    }
-                }
-            }
-            return columns;
-        }
-        let mut visible = String::new();
-        let mut map = Vec::new();
-        let mut x = 0;
-        for g in &line.content {
-            if g.copy.is_some() {
-                visible.push_str(&g.text);
-                map.extend(std::iter::repeat_n(x..x + g.width, g.text.len()));
-            }
-            x += g.width;
-        }
-        pattern
-            .ranges(&visible)
-            .into_iter()
-            .filter_map(|r| {
-                if r.is_empty() {
-                    return None;
-                }
-                Some(map.get(r.start)?.start..map.get(r.end - 1)?.end)
-            })
-            .collect()
-    }
-
     fn open_prompt(&mut self, kind: PromptKind) {
-        if kind == PromptKind::Files
-            && let Some(root) = &self.root
-        {
-            self.files = navigation::files(root);
-        }
-        if kind == PromptKind::Files && self.root.is_none() {
+        if !self.can_open_overlay(OverlayKind::Prompt(kind)) {
             return;
         }
-        let choice = if kind == PromptKind::Toc {
-            self.active_line().section.unwrap_or(0)
-        } else {
-            0
+        let entries = match kind {
+            PromptKind::Files => self.session_entries(),
+            PromptKind::Links => self.link_entries(),
+            PromptKind::Backlinks => self.backlink_entries(),
+            _ => Vec::new(),
         };
-        let origin = self.place();
+        self.open_picker(kind, entries);
+    }
+
+    fn open_picker(&mut self, kind: PromptKind, entries: Vec<links::PickerEntry>) {
+        if !self.can_open_overlay(OverlayKind::Prompt(kind)) {
+            return;
+        }
         self.overlay = Some(Overlay::Prompt(Prompt {
             kind,
             input: String::new(),
-            choice,
-            origin,
-            previous_query: self.query.input.clone(),
-            previous_back: self.query.backward,
+            choice: if kind == PromptKind::Toc {
+                self.active_line().section.unwrap_or(0)
+            } else {
+                0
+            },
+            origin: self.place(),
+            previous_query: if matches!(kind, PromptKind::Search(_)) {
+                self.query.clone()
+            } else {
+                search::Query::default()
+            },
+            temp_unfolded: Vec::new(),
+            entries,
         }));
+    }
+
+    fn can_open_overlay(&mut self, kind: OverlayKind) -> bool {
+        if ui::overlay_fits(self.width, self.height, kind) {
+            return true;
+        }
+        let name = match kind {
+            OverlayKind::Prompt(PromptKind::Search(_)) => "search",
+            OverlayKind::Prompt(PromptKind::Toc) => "outline",
+            OverlayKind::Prompt(_) => "picker",
+            OverlayKind::Hint => "hints",
+            OverlayKind::Preview => "preview",
+            OverlayKind::Help => "help",
+        };
+        self.status = format!("Too small for {name}");
+        false
     }
 
     fn toc_items(&self, query: &str) -> Vec<usize> {
@@ -1146,31 +1183,14 @@ impl App {
         matches.into_iter().map(|(_, id)| id).collect()
     }
 
-    fn file_items(&self, query: &str) -> Vec<usize> {
-        let mut matches: Vec<_> = self
-            .files
-            .iter()
-            .enumerate()
-            .filter_map(|(i, path)| {
-                let relative = self
-                    .root
-                    .as_ref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .unwrap_or(path);
-                navigation::fuzzy(query, &relative.to_string_lossy()).map(|score| (score, i))
-            })
-            .collect();
-        matches.sort_unstable();
-        matches.into_iter().map(|(_, id)| id).collect()
-    }
-
     fn prompt_key(&mut self, mut prompt: Prompt, key: &str) -> Action {
         match key {
             "Esc" | "Ctrl-c" => {
                 if matches!(prompt.kind, PromptKind::Search(_)) {
-                    self.query.input = prompt.previous_query;
-                    self.query.backward = prompt.previous_back;
-                    self.refresh_search();
+                    self.restore_search_folds(&mut prompt);
+                    self.query = prompt.previous_query;
+                    self.update_search_scrollbar();
+                    self.index_visual_search();
                     self.restore_place(&prompt.origin);
                     self.status.clear();
                 }
@@ -1183,8 +1203,8 @@ impl App {
                             self.query.backward = back;
                             self.search_next(false);
                         }
-                        if self.source_line() != prompt.origin.location.anchor.source {
-                            self.previous.push(prompt.origin.location);
+                        if self.cursor != prompt.origin.cursor {
+                            self.previous.push(prompt.origin);
                             self.next.clear();
                         }
                     }
@@ -1194,10 +1214,9 @@ impl App {
                             self.jump_to_source(*fold.lines.start(), true);
                         }
                     }
-                    PromptKind::Files => {
-                        if let Some(id) = self.file_items(&prompt.input).get(prompt.choice) {
-                            let path = self.files[*id].clone();
-                            self.follow_document(path, None);
+                    _ => {
+                        if let Some(entry) = prompt.filtered().get(prompt.choice) {
+                            self.pick(&entry.target);
                         }
                     }
                 }
@@ -1210,7 +1229,7 @@ impl App {
                 let count = if prompt.kind == PromptKind::Toc {
                     self.toc_items(&prompt.input).len()
                 } else {
-                    self.file_items(&prompt.input).len()
+                    prompt.filtered().len()
                 };
                 prompt.choice = (prompt.choice + 1).min(count.saturating_sub(1));
             }
@@ -1239,13 +1258,16 @@ impl App {
         if let PromptKind::Search(back) = prompt.kind
             && (self.query.input != prompt.input || self.query.backward != back)
         {
-            self.update_search(prompt.input.clone(), back, &prompt.origin);
+            self.update_search(&mut prompt, back);
         }
         self.overlay = Some(Overlay::Prompt(prompt));
         Action::None
     }
 
     fn hints(&mut self, link: bool) {
+        if !self.can_open_overlay(OverlayKind::Hint) {
+            return;
+        }
         let mut links = Vec::new();
         let mut copies = Vec::new();
         let mut blocks = HashSet::new();
@@ -1259,20 +1281,20 @@ impl App {
                     .unwrap_or(0);
                 let width = line
                     .width
-                    .saturating_sub(line.prefix.iter().map(|g| g.width).sum::<usize>());
+                    .saturating_sub(line.prefix.iter().map(|g| g.width()).sum::<usize>());
                 let mut col = 0;
                 let mut prior = None;
                 for glyph in &line.content {
                     if col >= pan
                         && col < pan + width
-                        && let Some(target) = &glyph.target
+                        && let Some(target) = glyph.target()
                         && prior != Some(target)
                         && links.len() < 26
                     {
                         links.push((row, col, target.clone()));
                     }
-                    prior = glyph.target.as_ref();
-                    col += glyph.width;
+                    prior = glyph.target();
+                    col += glyph.width();
                 }
             } else if let Some(id) = line.block
                 && self.doc.blocks[id].kind.snippet().is_some()
@@ -1294,78 +1316,6 @@ impl App {
         }
     }
 
-    fn current_target(&self) -> Option<Target> {
-        self.active_line().target(self.cursor.col).cloned()
-    }
-
-    fn preview(&mut self, target: Target) {
-        let (title, body) = match target {
-            Target::Footnote(label) => {
-                let title = format!("Footnote {label}");
-                let text = self
-                    .doc
-                    .footnotes
-                    .get(&label)
-                    .map(|note| note.text.clone())
-                    .unwrap_or_else(|| "Definition is missing".into());
-                (title, text)
-            }
-            other => ("Link".into(), other.label().into()),
-        };
-        self.overlay = Some(Overlay::Preview {
-            title,
-            body,
-            offset: 0,
-        });
-    }
-
-    fn follow_document(&mut self, path: PathBuf, fragment: Option<String>) {
-        let place = self.location();
-        match self.open_document(&path) {
-            Ok(()) => {
-                self.previous.push(place);
-                self.next.clear();
-                if let Some(anchor) = fragment {
-                    self.follow_anchor(&anchor, false);
-                }
-            }
-            Err(error) => self.status = format!("{}: {error}", path.display()),
-        }
-    }
-
-    fn follow_anchor(&mut self, anchor: &str, record: bool) {
-        if let Some(line) = navigation::anchor_line(&self.doc, anchor) {
-            self.jump_to_source(line, record);
-        } else {
-            self.status = format!("Anchor not found: {anchor}");
-        }
-    }
-
-    fn activate(&mut self, target: Target) -> Action {
-        let mut wiki_files = Vec::new();
-        if matches!(target, Target::Wiki(_))
-            && self.files.is_empty()
-            && let Some(dir) = self.path.as_deref().and_then(Path::parent)
-        {
-            wiki_files = navigation::files(dir);
-        }
-        let files = if self.files.is_empty() {
-            &wiki_files
-        } else {
-            &self.files
-        };
-        match navigation::destination(&target, self.path.as_deref(), files) {
-            Destination::Footnote(_) => self.preview(target),
-            Destination::Anchor(anchor) => self.follow_anchor(&anchor, true),
-            Destination::Document(path, anchor) => self.follow_document(path, anchor),
-            Destination::Editor(path, line) => return Action::Editor(path, line, true),
-            Destination::External(url) => return Action::Open(url),
-            Destination::File(path) => return Action::OpenFile(path),
-            Destination::Unsupported => self.status = "Unsupported link target".into(),
-        }
-        Action::None
-    }
-
     fn toggle_table_cards(&mut self) {
         self.config.table_style = if self.active_line().table_cards {
             TableStyle::Grid
@@ -1376,9 +1326,12 @@ impl App {
     }
 
     fn set_theme(&mut self, theme: Theme) {
+        let previous_light = self.palette.light;
         self.theme = theme;
         self.palette = Palette::new(theme, self.capabilities.light);
-        self.relayout();
+        if self.palette.light != previous_light {
+            self.relayout();
+        }
         self.status = self.palette.name.into();
     }
 
@@ -1433,9 +1386,12 @@ impl App {
                 offset,
             } => {
                 if matches!(key, "j" | "k" | "Down" | "Up") {
-                    let down = matches!(key, "j" | "Down");
-                    let offset = if down {
-                        (offset + 1).min(body.len())
+                    let last_page = ui::preview_rows(self, &body)
+                        .len()
+                        .saturating_sub(self.height.saturating_sub(4).max(1));
+                    let offset = offset.min(last_page);
+                    let offset = if matches!(key, "j" | "Down") {
+                        (offset + 1).min(last_page)
                     } else {
                         offset.saturating_sub(1)
                     };
@@ -1460,10 +1416,251 @@ impl App {
         }
     }
 
-    fn prefixed(&mut self, prefix: PrefixKey, key: &str) -> bool {
+    fn take_count(&mut self) -> usize {
+        self.motion_count.take().unwrap_or(1).max(1)
+    }
+
+    fn yank_selection(&mut self, selection: Selection) -> Action {
+        let (start, end) = (
+            selection.anchor.row.min(selection.end.row),
+            selection.anchor.row.max(selection.end.row),
+        );
+        if self.lines[start..=end]
+            .iter()
+            .any(|line| matches!(line.copy, layout::CopyLine::Table { .. }))
+        {
+            self.pending_y = Some(TableYank {
+                deadline: Instant::now() + Duration::from_millis(380),
+                markdown: layout::semantic_copy(&self.doc, &self.lines, selection, false),
+                tsv: layout::semantic_copy(&self.doc, &self.lines, selection, true),
+                csv: layout::semantic_copy_as(
+                    &self.doc,
+                    &self.lines,
+                    selection,
+                    layout::table::CopyFormat::Csv,
+                ),
+            });
+            self.status = "y · Markdown   yt · TSV   yc · CSV".into();
+            return Action::None;
+        }
+        Action::Copy(layout::semantic_copy(&self.doc, &self.lines, selection, false))
+    }
+
+    fn apply_motion(&mut self, key: &str, count: usize, for_operator: bool) -> Option<motion::MotionKind> {
+        use motion::MotionKind;
+        match key {
+            "j" | "Down" => {
+                self.move_by(count as isize);
+                Some(MotionKind::Linewise)
+            }
+            "k" | "Up" => {
+                self.move_by(-(count as isize));
+                Some(MotionKind::Linewise)
+            }
+            "h" | "Left" => {
+                for _ in 0..count {
+                    self.move_column(false);
+                }
+                Some(MotionKind::Exclusive)
+            }
+            "l" | "Right" => {
+                for _ in 0..count {
+                    self.move_column(true);
+                }
+                Some(MotionKind::Exclusive)
+            }
+            "0" => {
+                self.cursor.col = 0;
+                self.query.index = None;
+                Some(MotionKind::Exclusive)
+            }
+            "^" => {
+                self.cursor.col = motion::first_non_blank(self.active_line());
+                self.query.index = None;
+                Some(MotionKind::Exclusive)
+            }
+            "$" => {
+                if count > 1 {
+                    self.move_by((count - 1) as isize);
+                }
+                self.cursor.col = motion::line_end(self.active_line());
+                self.fix_column();
+                self.query.index = None;
+                Some(MotionKind::Inclusive)
+            }
+            "w" | "W" => {
+                let big = key == "W";
+                for step in 0..count {
+                    let op_last = for_operator && step + 1 == count;
+                    self.cursor = motion::step_word_forward(&self.lines, self.cursor, big, op_last);
+                }
+                self.query.index = None;
+                self.follow();
+                Some(MotionKind::Exclusive)
+            }
+            "b" | "B" => {
+                let big = key == "B";
+                for _ in 0..count {
+                    self.cursor = motion::step_word_backward(&self.lines, self.cursor, big);
+                }
+                self.query.index = None;
+                self.follow();
+                Some(MotionKind::Exclusive)
+            }
+            "e" | "E" => {
+                let big = key == "E";
+                for _ in 0..count {
+                    self.cursor = motion::step_word_end_forward(&self.lines, self.cursor, big);
+                }
+                self.query.index = None;
+                self.follow();
+                Some(MotionKind::Inclusive)
+            }
+            "{" => {
+                for _ in 0..count {
+                    self.paragraph(false);
+                }
+                Some(MotionKind::Linewise)
+            }
+            "}" => {
+                for _ in 0..count {
+                    self.paragraph(true);
+                }
+                Some(MotionKind::Linewise)
+            }
+            "G" => {
+                self.move_to(self.lines.len() - 1);
+                Some(MotionKind::Linewise)
+            }
+            "H" => {
+                self.screen_row(0);
+                Some(MotionKind::Linewise)
+            }
+            "M" => {
+                self.screen_row(1);
+                Some(MotionKind::Linewise)
+            }
+            "L" => {
+                self.screen_row(2);
+                Some(MotionKind::Linewise)
+            }
+            "%" => {
+                if let Some(target) = motion::matching_bracket(&self.lines, self.cursor) {
+                    self.cursor = target;
+                    self.query.index = None;
+                    self.follow();
+                    Some(MotionKind::Inclusive)
+                } else {
+                    None
+                }
+            }
+            ";" | "," => {
+                let mut search = self.last_char_search?;
+                if key == "," {
+                    search.forward = !search.forward;
+                }
+                let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
+                self.cursor.col = col;
+                self.query.index = None;
+                Some(if search.forward {
+                    MotionKind::Inclusive
+                } else {
+                    MotionKind::Exclusive
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_prefixed_motion(
+        &mut self,
+        prefix: PrefixKey,
+        key: &str,
+        count: usize,
+        operator: bool,
+    ) -> Option<motion::MotionKind> {
+        use motion::MotionKind;
         match (prefix, key) {
-            (PrefixKey::Go, "g") => self.move_to(0),
-            (PrefixKey::Fold, "a" | "c" | "o" | "C" | "O" | "M" | "R") => {
+            (PrefixKey::Go, "g") => {
+                self.move_to(0);
+                Some(MotionKind::Linewise)
+            }
+            (PrefixKey::Go, "e" | "E") => {
+                let big = key == "E";
+                for _ in 0..count {
+                    self.cursor = motion::step_word_end_backward(&self.lines, self.cursor, big);
+                }
+                self.query.index = None;
+                self.follow();
+                Some(MotionKind::Inclusive)
+            }
+            (PrefixKey::Go, "_") => {
+                if count > 1 {
+                    self.move_by((count - 1) as isize);
+                }
+                self.cursor.col = motion::last_non_blank(self.active_line());
+                self.query.index = None;
+                Some(MotionKind::Inclusive)
+            }
+            (PrefixKey::Next, "]" | "h") | (PrefixKey::Previous, "[" | "h") => {
+                let forward = prefix == PrefixKey::Next;
+                if operator {
+                    let line =
+                        self.section_target(self.source_line(), forward, key != "h", count)?;
+                    let visible = self
+                        .doc
+                        .folds
+                        .iter()
+                        .enumerate()
+                        .filter(|(id, fold)| {
+                            *fold.lines.start() < line
+                                && fold.lines.contains(&line)
+                                && self.fold_closed(*id)
+                        })
+                        .map(|(_, fold)| *fold.lines.start())
+                        .min()
+                        .unwrap_or(line);
+                    self.cursor.row = layout::closest(&self.lines, visible);
+                } else {
+                    for _ in 0..count {
+                        self.section_jump(forward, key != "h");
+                    }
+                }
+                Some(MotionKind::Linewise)
+            }
+            (PrefixKey::FindChar { forward, till }, key) => {
+                let ch = if key == "Space" {
+                    ' '
+                } else if key.chars().count() == 1 {
+                    key.chars().next()?
+                } else {
+                    return None;
+                };
+                let search = motion::CharSearch { ch, forward, till };
+                self.last_char_search = Some(search);
+                let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
+                self.cursor.col = col;
+                self.query.index = None;
+                Some(if forward {
+                    MotionKind::Inclusive
+                } else {
+                    MotionKind::Exclusive
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn prefixed(&mut self, prefix: PrefixKey, key: &str) -> bool {
+        let count = self.take_count();
+        if self
+            .apply_prefixed_motion(prefix, key, count, false)
+            .is_some()
+        {
+            return true;
+        }
+        match (prefix, key) {
+            (PrefixKey::Fold, "a" | "c" | "o" | "C" | "O" | "M" | "R" | "m" | "r") => {
                 if self.view != View::Document {
                     self.close_view();
                 }
@@ -1476,6 +1673,26 @@ impl App {
             (PrefixKey::Fold, "i") => {
                 self.config.org_indent = !self.config.org_indent;
                 self.relayout();
+                self.status = format!(
+                    "Org guides: {}",
+                    if self.config.org_indent { "on" } else { "off" }
+                );
+            }
+            (PrefixKey::Fold, "I") => {
+                self.config.section_indent = !self.config.section_indent;
+                self.relayout();
+                self.status = format!(
+                    "Section indent: {}",
+                    if self.config.section_indent { "on" } else { "off" }
+                );
+            }
+            (PrefixKey::Fold, "-") => {
+                self.config.section_rule = !self.config.section_rule;
+                self.relayout();
+                self.status = format!(
+                    "Section micro-rules: {}",
+                    if self.config.section_rule { "on" } else { "off" }
+                );
             }
             (PrefixKey::Fold, "p") => {
                 self.config.pangu = !self.config.pangu;
@@ -1490,13 +1707,35 @@ impl App {
                 self.relayout();
                 self.status = format!("Table separators: {:?}", self.config.table_row_sep);
             }
+            (PrefixKey::Fold, "B") => {
+                self.config.table_border = match self.config.table_border {
+                    TableBorder::Booktabs => TableBorder::Minimal,
+                    TableBorder::Minimal => TableBorder::Box,
+                    TableBorder::Box => TableBorder::Booktabs,
+                };
+                self.relayout();
+                self.status = format!("Table border: {:?}", self.config.table_border);
+            }
             (PrefixKey::Fold, "v") => {
                 self.toggle_table_cards();
             }
-            (PrefixKey::Next, "]") => self.section_jump(true, true),
-            (PrefixKey::Previous, "[") => self.section_jump(false, true),
-            (PrefixKey::Next, "h") => self.section_jump(true, false),
-            (PrefixKey::Previous, "h") => self.section_jump(false, false),
+            (PrefixKey::Fold, "K") => {
+                self.config.card_style = match self.config.card_style {
+                    CardStyle::Rule => CardStyle::Bands,
+                    CardStyle::Bands => CardStyle::Rule,
+                };
+                self.relayout();
+                self.status = format!("Card style: {:?}", self.config.card_style);
+            }
+            (PrefixKey::Fold, "L") => {
+                self.config.list_spacing = match self.config.list_spacing {
+                    ListSpacing::Structural => ListSpacing::Source,
+                    ListSpacing::Source => ListSpacing::Wrapped,
+                    ListSpacing::Wrapped => ListSpacing::Structural,
+                };
+                self.relayout();
+                self.status = format!("List spacing: {:?}", self.config.list_spacing);
+            }
             (PrefixKey::Mark, key) if alphabet_key(key).is_some() => {
                 self.marks
                     .insert(alphabet_key(key).unwrap(), self.location().anchor);
@@ -1515,6 +1754,8 @@ impl App {
     }
 
     fn enter_visual(&mut self, linewise: bool) {
+        self.operator = None;
+        self.motion_count = None;
         if let Some((_, current)) = self.visual
             && current == linewise
         {
@@ -1527,66 +1768,233 @@ impl App {
         }
     }
 
-    pub fn key(&mut self, key: &str) -> Action {
-        if let Some(yank) = &mut self.pending_y {
-            if key == "t" {
-                return Action::Copy(self.pending_y.take().unwrap().tsv);
+    fn operator_key(&mut self, key: &str) -> Action {
+        if matches!(key, "Esc" | "Ctrl-c") {
+            self.operator = None;
+            self.motion_count = None;
+            self.prefix = None;
+            return Action::None;
+        }
+        if let Some(prefix) = self.prefix.take() {
+            let count = self.take_count();
+            self.operator = None;
+            if let PrefixKey::TextObject { around } = prefix {
+                if let Some(selection) =
+                    motion::text_object(&self.lines, self.cursor, around, key, count)
+                {
+                    return self.yank_selection(selection);
+                }
+                return Action::None;
             }
+            let origin = self.cursor;
+            let origin_top = self.top;
+            if let Some(kind) = self.apply_prefixed_motion(prefix, key, count, true) {
+                let end = self.cursor;
+                self.cursor = origin;
+                self.top = origin_top;
+                if let Some(selection) =
+                    motion::selection_for_motion(&self.lines, origin, end, kind)
+                {
+                    return self.yank_selection(selection);
+                }
+            }
+            return Action::None;
+        }
+        if let Some(digit) = digit_key(key)
+            && (digit > 0 || self.motion_count.is_some())
+        {
+            let next = self
+                .motion_count
+                .unwrap_or(0)
+                .saturating_mul(10)
+                .saturating_add(digit)
+                .min(9999);
+            self.motion_count = Some(next);
+            return Action::None;
+        }
+        match key {
+            "y" => {
+                let count = self.take_count();
+                self.operator = None;
+                let end_row = (self.cursor.row + count - 1).min(self.lines.len() - 1);
+                let selection = Selection {
+                    anchor: Cursor {
+                        row: self.cursor.row,
+                        col: 0,
+                    },
+                    end: Cursor {
+                        row: end_row,
+                        col: 0,
+                    },
+                    linewise: true,
+                };
+                return self.yank_selection(selection);
+            }
+            "i" => {
+                self.prefix = Some(PrefixKey::TextObject { around: false });
+                return Action::None;
+            }
+            "a" => {
+                self.prefix = Some(PrefixKey::TextObject { around: true });
+                return Action::None;
+            }
+            "f" | "F" | "t" | "T" => {
+                self.prefix = Some(PrefixKey::FindChar {
+                    forward: matches!(key, "f" | "t"),
+                    till: matches!(key, "t" | "T"),
+                });
+                return Action::None;
+            }
+            "g" => {
+                self.prefix = Some(PrefixKey::Go);
+                return Action::None;
+            }
+            "]" => {
+                self.prefix = Some(PrefixKey::Next);
+                return Action::None;
+            }
+            "[" => {
+                self.prefix = Some(PrefixKey::Previous);
+                return Action::None;
+            }
+            _ => (),
+        }
+        let count = self.take_count();
+        self.operator = None;
+        let origin = self.cursor;
+        let origin_top = self.top;
+        if let Some(kind) = self.apply_motion(key, count, true) {
+            let end = self.cursor;
+            self.cursor = origin;
+            self.top = origin_top;
+            if let Some(selection) = motion::selection_for_motion(&self.lines, origin, end, kind) {
+                return self.yank_selection(selection);
+            }
+        }
+        Action::None
+    }
+
+    pub fn key(&mut self, key: &str) -> Action {
+        if self.overlay.is_none() && self.pending_y.is_none() && self.pending_reload.is_none() {
+            self.status.clear();
+        }
+        let action = self.handle_key(key);
+        if let Action::Copy(text) = &action
+            && !text.is_empty()
+        {
+            self.last_yank = Some(text.clone());
+        }
+        self.apply_pending_reload();
+        action
+    }
+
+    fn handle_key(&mut self, key: &str) -> Action {
+        if self.pending_y.is_some() && matches!(key, "t" | "c") {
+            let yank = self.pending_y.take().unwrap();
+            return Action::Copy(if key == "t" { yank.tsv } else { yank.csv });
+        }
+        if let Some(yank) = &mut self.pending_y {
             yank.deadline = Instant::now();
         }
         if let Some(overlay) = self.overlay.take() {
             return self.overlay_key(overlay, key);
         }
+        if self.operator.is_some() {
+            return self.operator_key(key);
+        }
         if let Some(prefix) = self.prefix.take() {
-            let table_zoom = self.table_zoom_at.take().is_some();
+            if let PrefixKey::TextObject { around } = prefix {
+                let count = self.take_count();
+                if let Some(sel) =
+                    motion::text_object(&self.lines, self.cursor, around, key, count)
+                {
+                    self.visual = Some((sel.anchor, sel.linewise));
+                    self.cursor = sel.end;
+                    self.follow();
+                }
+                return Action::None;
+            }
+            match (prefix, key) {
+                (PrefixKey::Go, "f") => return self.follow_at_cursor(),
+                (PrefixKey::Go, "x") => return self.open_at_cursor(),
+                (PrefixKey::Go, "y") => return self.yank_target(),
+                (PrefixKey::Go, "l") => {
+                    self.open_prompt(PromptKind::Links);
+                    return Action::None;
+                }
+                (PrefixKey::Go, "b") => {
+                    self.open_prompt(PromptKind::Backlinks);
+                    return Action::None;
+                }
+                (PrefixKey::Go, "s") => {
+                    self.toggle_spoiler(false);
+                    return Action::None;
+                }
+                (PrefixKey::Next | PrefixKey::Previous, "l") => {
+                    self.link_jump(prefix == PrefixKey::Next);
+                    return Action::None;
+                }
+                _ => (),
+            }
             if self.prefixed(prefix, key) {
                 return Action::None;
             }
-            if table_zoom && !matches!(key, "Esc" | "q" | "Ctrl-c") {
-                self.open_view(false);
-                if key == "Enter" {
-                    return Action::None;
-                }
-            }
         }
-        if self.view != View::Document && matches!(key, "Esc" | "q" | "R" | "Enter") {
+        if self.view != View::Document
+            && (matches!(key, "Esc" | "q")
+                || (matches!(self.view, View::Raw(_)) && matches!(key, "R" | "Enter")))
+        {
             self.close_view();
             return Action::None;
         }
         if let Some(selection) = self.selection() {
+            if let Some(digit) = digit_key(key)
+                && (digit > 0 || self.motion_count.is_some())
+            {
+                let next = self
+                    .motion_count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(9999);
+                self.motion_count = Some(next);
+                return Action::None;
+            }
             match key {
                 "y" => {
                     self.visual = None;
-                    let (start, end) = (
-                        selection.anchor.row.min(selection.end.row),
-                        selection.anchor.row.max(selection.end.row),
-                    );
-                    if self.lines[start..=end]
-                        .iter()
-                        .any(|line| matches!(line.copy, layout::CopyLine::Table { .. }))
-                    {
-                        self.pending_y = Some(TableYank {
-                            deadline: Instant::now() + Duration::from_millis(380),
-                            markdown: layout::semantic_copy(
-                                &self.doc,
-                                &self.lines,
-                                selection,
-                                false,
-                            ),
-                            tsv: layout::semantic_copy(&self.doc, &self.lines, selection, true),
-                        });
-                        self.status = "y · Markdown    yt · TSV".into();
-                        return Action::None;
-                    }
-                    return Action::Copy(layout::semantic_copy(
-                        &self.doc,
-                        &self.lines,
-                        selection,
-                        false,
-                    ));
+                    self.motion_count = None;
+                    return self.yank_selection(selection);
                 }
-                "t" if matches!(self.current_kind(), Some(Kind::Table(_))) => {
-                    self.toggle_table_cards();
+                "o" | "O" => {
+                    if let Some((anchor, linewise)) = self.visual {
+                        let current = self.cursor;
+                        self.visual = Some((current, linewise));
+                        self.cursor = anchor;
+                        self.follow();
+                    }
+                    self.motion_count = None;
+                    return Action::None;
+                }
+                "i" => {
+                    self.prefix = Some(PrefixKey::TextObject { around: false });
+                    return Action::None;
+                }
+                "a" => {
+                    self.prefix = Some(PrefixKey::TextObject { around: true });
+                    return Action::None;
+                }
+                "f" | "F" | "t" | "T" => {
+                    self.prefix = Some(PrefixKey::FindChar {
+                        forward: matches!(key, "f" | "t"),
+                        till: matches!(key, "t" | "T"),
+                    });
+                    return Action::None;
+                }
+                "e" | "E" | "w" | "W" | "b" | "B" | "^" | "$" | "0" | "j" | "k" | "Down" | "Up"
+                | "h" | "l" | "Left" | "Right" | "{" | "}" | "%" | ";" | "," => {
+                    let count = self.take_count();
+                    let _ = self.apply_motion(key, count, false);
                     return Action::None;
                 }
                 _ => (),
@@ -1596,8 +2004,14 @@ impl App {
             "q" | "Ctrl-c" => return Action::Quit,
             "Esc" => {
                 self.visual = None;
+                self.operator = None;
+                self.motion_count = None;
                 self.status.clear();
                 self.key_pending.clear();
+            }
+            "y" => {
+                self.operator = Some(PendingOperator::Yank);
+                self.motion_count = None;
             }
             "j" | "Down" => self.move_by(1),
             "k" | "Up" => self.move_by(-1),
@@ -1605,19 +2019,20 @@ impl App {
             "l" | "Right" if self.visual.is_none() && self.can_pan() => self.pan(true),
             "h" | "Left" => self.move_column(false),
             "l" | "Right" => self.move_column(true),
-            "w" => self.word_step(true),
-            "b" => self.word_step(false),
-            "0" => {
-                self.cursor.col = 0;
-                self.query.index = None;
+            "W" if matches!(self.current_kind(), Some(Kind::Code { .. } | Kind::SourceFile { .. })) => {
+                self.config.code_wrap = !self.config.code_wrap;
+                self.pan.clear();
+                self.relayout();
             }
-            "$" => {
-                self.cursor.col = self.active_line().content_width().saturating_sub(1);
-                self.fix_column();
-                self.query.index = None;
+            "w" | "W" | "b" | "B" | "E" | "0" | "^" | "$" | "{" | "}" | "%" | ";" | "," => {
+                let _ = self.apply_motion(key, 1, false);
             }
-            "{" => self.paragraph(false),
-            "}" => self.paragraph(true),
+            "F" => {
+                self.prefix = Some(PrefixKey::FindChar {
+                    forward: false,
+                    till: false,
+                });
+            }
             "Ctrl-d" => self.move_by((self.body_height() / 2).max(1) as isize),
             "Ctrl-u" => self.move_by(-((self.body_height() / 2).max(1) as isize)),
             "Ctrl-f" | "Space" | "PageDown" => self.move_by(self.body_height() as isize),
@@ -1630,21 +2045,14 @@ impl App {
             "g" => self.prefix = Some(PrefixKey::Go),
             "Home" => self.move_to(0),
             "G" => self.move_to(self.lines.len() - 1),
-            "z" => {
-                if self.view == View::Document
-                    && matches!(self.current_kind(), Some(Kind::Table(_)))
-                {
-                    self.table_zoom_at = Some(Instant::now() + Duration::from_millis(300));
-                }
-                self.prefix = Some(PrefixKey::Fold);
-            }
+            "z" => self.prefix = Some(PrefixKey::Fold),
             "Tab" => self.fold_change("za"),
             "1" | "2" | "3" | "4" | "5" | "6" => self.fold_change(key),
             "v" => self.enter_visual(false),
             "V" => self.enter_visual(true),
             "c" => self.hints(false),
             "Y" => return Action::Copy(self.raw_section()),
-            "R" if matches!(self.current_kind(), Some(Kind::Code { .. })) => self.open_view(true),
+            "R" if matches!(self.current_kind(), Some(Kind::Code { .. } | Kind::SourceFile { .. })) => self.open_view(true),
             "t" => self.open_prompt(PromptKind::Toc),
             "T" if matches!(self.current_kind(), Some(Kind::Table(_))) => {
                 self.toggle_table_cards();
@@ -1656,7 +2064,11 @@ impl App {
             "r" => self.open_prompt(PromptKind::Files),
             "/" => self.open_prompt(PromptKind::Search(false)),
             "?" => self.open_prompt(PromptKind::Search(true)),
-            "F1" => self.overlay = Some(Overlay::Help(0)),
+            "F1" => {
+                if self.can_open_overlay(OverlayKind::Help) {
+                    self.overlay = Some(Overlay::Help(0));
+                }
+            }
             "n" => self.search_next(false),
             "N" => self.search_next(true),
             "*" => self.word_search(false),
@@ -1672,28 +2084,20 @@ impl App {
             "[" => self.prefix = Some(PrefixKey::Previous),
             "m" => self.prefix = Some(PrefixKey::Mark),
             "'" => self.prefix = Some(PrefixKey::Recall),
-            "Ctrl-o" if self.view == View::Document => self.history(true),
-            "Ctrl-i" | "Alt-i" if self.view == View::Document => self.history(false),
+            "Ctrl-o" => self.history(true),
+            "Ctrl-i" | "Alt-i" => self.history(false),
             "f" => self.hints(true),
-            "K" => {
-                if let Some(target) = self.current_target() {
-                    self.preview(target);
-                } else {
-                    self.status = "No link or footnote on this line".into();
-                }
-            }
+            "K" => self.preview(),
             "Enter" => {
+                if self.toggle_spoiler(true) {
+                    return Action::None;
+                }
                 if let Some(target) = self.current_target() {
                     return self.activate(target);
                 }
-                if matches!(self.current_kind(), Some(Kind::Table(_))) {
+                if matches!(self.current_kind(), Some(Kind::Table(_) | Kind::Diagram { .. })) {
                     self.open_view(false);
                 }
-            }
-            "W" => {
-                self.config.code_wrap = !self.config.code_wrap;
-                self.pan.clear();
-                self.relayout();
             }
             "A" => {
                 self.config.alignment = match self.config.alignment {
@@ -1803,9 +2207,8 @@ impl App {
             MouseEventKind::ScrollRight if self.can_pan() => self.pan(true),
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.sidebar_width() > 0 && x < self.sidebar_width() {
-                    if let Some(id) = ui::sidebar_start(self).checked_add(y.saturating_sub(1))
-                        && let Some(section) = self.doc.sections.get(id)
-                    {
+                    if let Some(id) = ui::sidebar_section(self, y) {
+                        let section = &self.doc.sections[id];
                         self.jump_to_source(*self.doc.folds[section.fold].lines.start(), true);
                     }
                 } else {
@@ -1813,7 +2216,7 @@ impl App {
                         + y.saturating_sub(usize::from(!matches!(self.view, View::Raw(_))));
                     self.move_to(row);
                     let line = self.active_line();
-                    let prefix = line.prefix.iter().map(|g| g.width).sum::<usize>();
+                    let prefix = line.prefix.iter().map(|g| g.width()).sum::<usize>();
                     let pan = line
                         .block
                         .and_then(|id| self.pan.get(&id).copied())
@@ -1833,6 +2236,11 @@ impl App {
 fn alphabet_key(key: &str) -> Option<char> {
     (key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase())
         .then(|| char::from(key.as_bytes()[0]))
+}
+
+fn digit_key(key: &str) -> Option<usize> {
+    (key.len() == 1 && key.as_bytes()[0].is_ascii_digit())
+        .then(|| usize::from(key.as_bytes()[0] - b'0'))
 }
 
 fn event_key(event: KeyEvent) -> Option<String> {
@@ -1867,41 +2275,171 @@ fn event_key(event: KeyEvent) -> Option<String> {
     Some(key.into())
 }
 
+const INPUT_POLL: Duration = Duration::from_millis(20);
+const ESCAPE_WINDOW: Duration = Duration::from_millis(120);
+
+fn poll_event(timeout: Duration) -> io::Result<Option<Event>> {
+    match event::poll(timeout).and_then(|ready| ready.then(event::read).transpose()) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+        result => result,
+    }
+}
+
+fn poll_until(deadline: Instant) -> io::Result<Option<Event>> {
+    while terminal::pending_signal().is_none()
+        && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+    {
+        if let Some(input) = poll_event(remaining.min(INPUT_POLL))? {
+            return Ok(Some(input));
+        }
+    }
+    Ok(None)
+}
+
+fn escape_byte(event: &Event) -> Option<u8> {
+    if let Event::Key(key) = event
+        && key.kind == KeyEventKind::Press
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+        && let KeyCode::Char(ch) = key.code
+        && ch.is_ascii()
+    {
+        Some(ch as u8)
+    } else {
+        None
+    }
+}
+
+fn escape_navigation(prefix: u8, params: &[u8], end: u8) -> Option<KeyCode> {
+    if prefix == b'O' && !params.is_empty() {
+        return None;
+    }
+    let (param, modifier) = params
+        .iter()
+        .position(|&byte| byte == b';')
+        .map_or((params, None), |split| {
+            (&params[..split], Some(&params[split + 1..]))
+        });
+    if modifier
+        .is_some_and(|modifier| modifier.is_empty() || !modifier.iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    Some(match (param, end) {
+        (b"" | b"1", b'A') => KeyCode::Up,
+        (b"" | b"1", b'B') => KeyCode::Down,
+        (b"" | b"1", b'C') => KeyCode::Right,
+        (b"" | b"1", b'D') => KeyCode::Left,
+        (b"" | b"1", b'H') | (b"1", b'~') => KeyCode::Home,
+        (b"" | b"1", b'F') | (b"4", b'~') => KeyCode::End,
+        (b"5", b'~') => KeyCode::PageUp,
+        (b"6", b'~') => KeyCode::PageDown,
+        (b"", b'P') if prefix == b'O' => KeyCode::F(1),
+        _ => return None,
+    })
+}
+
+fn reassemble_escape(queued: &mut VecDeque<Event>) -> io::Result<Option<KeyCode>> {
+    let Some(next) = poll_until(Instant::now() + ESCAPE_WINDOW)? else {
+        return Ok(None);
+    };
+    let prefix = escape_byte(&next);
+    queued.push_back(next);
+    let Some(prefix @ (b'[' | b'O')) = prefix else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + ESCAPE_WINDOW;
+    let mut params = Vec::new();
+    while params.len() < 32 {
+        let Some(next) = poll_until(deadline)? else {
+            break;
+        };
+        let byte = escape_byte(&next);
+        queued.push_back(next);
+        match byte {
+            Some(end @ 0x40..=0x7e) => {
+                let code = escape_navigation(prefix, &params, end);
+                if code.is_some() {
+                    queued.clear();
+                }
+                return Ok(code);
+            }
+            Some(byte @ 0x20..=0x3f) if prefix == b'[' => params.push(byte),
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
 pub fn run(mut app: App, mut terminal: Terminal, input: &[u8]) -> io::Result<()> {
+    let result = event_loop(&mut app, &mut terminal, input);
+    let suspended = terminal.suspend();
+    if let Some(signal) = terminal::pending_signal() {
+        drop(app.clipboard.take());
+        terminal::reraise(signal);
+    }
+    result.and(suspended)?;
+    let saved = app.save();
+    if let Some(signal) = terminal::pending_signal() {
+        terminal::reraise(signal);
+    }
+    saved
+}
+
+fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Result<()> {
+    app.record();
     // Probe replies share the keyboard stream. Preserve printable input queued during startup.
     if let Ok(input) = std::str::from_utf8(input) {
         for ch in input.chars().filter(|c| !c.is_control()) {
             let action = app.mapped_key(&ch.to_string());
-            if dispatch(&mut app, &mut terminal, action)? {
-                terminal.suspend()?;
-                return app.save();
+            if terminal::pending_signal().is_some() || dispatch(app, terminal, action)? {
+                return Ok(());
             }
         }
     }
     let mut dirty = true;
-    loop {
+    let mut queued = VecDeque::new();
+    while terminal::pending_signal().is_none() {
         let (changed, background) = app.background();
-        if dispatch(&mut app, &mut terminal, background)? {
+        if dispatch(app, terminal, background)? {
             break;
         }
         if dirty || changed {
-            let (rows, cursor) = ui::frame(&app);
+            let (rows, cursor) = ui::frame(app);
             terminal.draw(rows, cursor)?;
             dirty = false;
         }
-        let timeout =
-            if app.watch.is_some() || app.pending_y.is_some() || app.table_zoom_at.is_some() {
-                Duration::from_millis(45)
-            } else {
-                Duration::from_secs(60)
-            };
-        if !event::poll(timeout)? {
+        let input = if let Some(input) = queued.pop_front() {
+            input
+        } else if let Some(mut input) = poll_event(INPUT_POLL)? {
+            // Crossterm exposes a bare Esc and an unmodified CSI-u Esc as the same event.
+            if input == Event::Key(KeyCode::Esc.into())
+                && let Some(code) = reassemble_escape(&mut queued)?
+            {
+                input = Event::Key(code.into());
+            }
+            input
+        } else {
             continue;
+        };
+        if terminal::pending_signal().is_some() {
+            break;
         }
         dirty = true;
-        let action = match event::read()? {
+        let action = match input {
             Event::Key(event) => event_key(event).map_or(Action::None, |key| app.mapped_key(&key)),
-            Event::Resize(w, h) => {
+            Event::Resize(mut w, mut h) => {
+                while let Some(next) = queued
+                    .pop_front()
+                    .map_or_else(|| poll_event(Duration::ZERO), |input| Ok(Some(input)))?
+                {
+                    match next {
+                        Event::Resize(width, height) => (w, h) = (width, height),
+                        next => {
+                            queued.push_front(next);
+                            break;
+                        }
+                    }
+                }
                 app.resize(usize::from(w), usize::from(h));
                 terminal.invalidate();
                 Action::None
@@ -1909,12 +2447,12 @@ pub fn run(mut app: App, mut terminal: Terminal, input: &[u8]) -> io::Result<()>
             Event::Mouse(event) => app.mouse(event.column.into(), event.row.into(), event.kind),
             _ => Action::None,
         };
-        if dispatch(&mut app, &mut terminal, action)? {
+        if dispatch(app, terminal, action)? {
             break;
         }
+        app.record();
     }
-    terminal.suspend()?;
-    app.save()
+    Ok(())
 }
 
 fn dispatch(app: &mut App, terminal: &mut Terminal, action: Action) -> io::Result<bool> {
@@ -1930,48 +2468,32 @@ fn dispatch(app: &mut App, terminal: &mut Terminal, action: Action) -> io::Resul
                 app.status = "Nothing to copy".into();
             } else {
                 let mode = ClipMode::detect();
-                let mut channels = Vec::new();
-                if let Some(output) = terminal::osc52(&text, mode) {
+                app.last_yank = Some(text.clone());
+                let sent = if let Some(output) = terminal::osc52(&text, mode) {
                     terminal.write(&output)?;
-                    channels.push(mode.label());
-                }
-                if let Some(native) = terminal::local_clipboard(&text) {
-                    channels.push(native);
-                }
-                app.status = if channels.is_empty() {
-                    format!("{} bytes exceed the OSC 52 limit", text.len())
+                    true
                 } else {
-                    format!("Copied {} bytes via {}", text.len(), channels.join(" + "))
+                    false
                 };
+                app.status = if sent {
+                    "Sent via OSC 52".into()
+                } else {
+                    format!("{} bytes exceed the OSC 52 limit", text.len())
+                };
+                if !terminal::over_ssh() {
+                    app.copy_locally(text);
+                }
             }
         }
-        Action::Editor(path, line, hook) => {
-            if hook {
-                match navigation::tmux_hook(&app.config.tmux_hook, &path, line) {
-                    Ok(true) => {
-                        app.status = format!("Opened {}:{line} in tmux", path.display());
-                        return Ok(false);
-                    }
-                    Err(error) => {
-                        app.status = error.to_string();
-                        return Ok(false);
-                    }
-                    Ok(false) => (),
-                }
-            }
-            terminal.suspend()?;
-            let result = navigation::edit(&path, line);
-            terminal.resume()?;
-            if let Err(error) = result {
-                app.status = format!("Editor: {error}");
-            }
-            if let Some(ref current) = app.path
-                && let Ok(source) = fs::read_to_string(current)
-            {
-                app.reload(source);
-            }
+        Action::Editor(path, line, hook) => edit(app, terminal, &path, line, line, hook)?,
+        Action::EditorRange(path, lines) => {
+            edit(app, terminal, &path, *lines.start(), *lines.end(), true)?;
         }
         Action::Open(url) => {
+            if !navigation::external_url(&url) {
+                app.status = "Unsupported link target".into();
+                return Ok(false);
+            }
             app.status = terminal::open_url(url.as_ref())
                 .map_or_else(|error| format!("Open: {error}"), |()| "Opened link".into());
         }
@@ -1984,12 +2506,89 @@ fn dispatch(app: &mut App, terminal: &mut Terminal, action: Action) -> io::Resul
     Ok(false)
 }
 
+fn edit(
+    app: &mut App,
+    terminal: &mut Terminal,
+    path: &Path,
+    line: usize,
+    end: usize,
+    hook: bool,
+) -> io::Result<()> {
+    if hook {
+        match navigation::tmux_hook_range(&app.config.tmux_hook, path, line, end) {
+            Ok(true) => {
+                app.status = format!("Opened {}:{line} in tmux", path.display());
+                return Ok(());
+            }
+            Err(error) => {
+                app.status = error.to_string();
+                return Ok(());
+            }
+            Ok(false) => (),
+        }
+    }
+    terminal.suspend()?;
+    let result = navigation::edit_with_config(path, line, &app.config);
+    if terminal::pending_signal().is_some() {
+        return Ok(());
+    }
+    terminal.resume()?;
+    if let Err(error) = result {
+        app.status = format!("Editor: {error}");
+    }
+    if let Some(current) = &app.requested_path {
+        match read_regular_file(current, MAX_DOCUMENT_BYTES) {
+            Ok(source) => {
+                let path = navigation::canonical_path(current);
+                if app.path.as_ref() != Some(&path) {
+                    app.path = Some(path);
+                    app.recorded_position = None;
+                }
+                app.reload(source);
+            }
+            Err(error) => app.status = format!("Reload: {error}"),
+        }
+    }
+    Ok(())
+}
+
 pub fn headless(source: String, width: usize, config: &Config) -> String {
-    let doc = Document::parse(source);
+    let mut output = Vec::new();
+    write_headless(source, width, config, &mut output).expect("writing to a vector cannot fail");
+    String::from_utf8(output).expect("headless layout emits UTF-8")
+}
+
+pub fn write_headless(
+    source: String,
+    width: usize,
+    config: &Config,
+    writer: &mut impl io::Write,
+) -> io::Result<()> {
+    write_headless_document(
+        &Document::parse_headless(source, config),
+        width,
+        config,
+        writer,
+    )
+}
+
+pub fn render_headless(doc: &Document, width: usize, config: &Config) -> String {
+    let mut output = Vec::new();
+    write_headless_document(doc, width, config, &mut output)
+        .expect("writing to a vector cannot fail");
+    String::from_utf8(output).expect("headless layout emits UTF-8")
+}
+
+pub fn write_headless_document(
+    doc: &Document,
+    width: usize,
+    config: &Config,
+    writer: &mut impl io::Write,
+) -> io::Result<()> {
     let width = width.max(1);
     let mut syntax = HighlightCache::default();
-    let lines = layout::build(
-        &doc,
+    layout::stream(
+        doc,
         &FoldState::default(),
         LayoutOptions {
             config,
@@ -1999,13 +2598,13 @@ pub fn headless(source: String, width: usize, config: &Config) -> String {
             source_blocks: &HashSet::new(),
             zoom: None,
             raw: None,
+            headless: true,
+            revealed_spoilers: None,
         },
         &mut syntax,
-    );
-    let mut output = String::new();
-    for line in lines {
-        output.push_str(line.plain(0, width).trim_end());
-        output.push('\n');
-    }
-    output
+        &mut |line| {
+            writer.write_all(line.plain(0, width).trim_end().as_bytes())?;
+            writer.write_all(b"\n")
+        },
+    )
 }
