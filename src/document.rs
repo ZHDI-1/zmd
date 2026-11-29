@@ -1,7 +1,11 @@
-use std::{collections::HashMap, ops::RangeInclusive, sync::LazyLock};
+mod html;
+mod html_lower;
+mod prepass;
+
+use std::{collections::HashMap, ops::RangeInclusive, path::Path, sync::LazyLock};
 
 use comrak::{
-    Anchorizer, Arena, Options,
+    Arena, Options,
     nodes::{AstNode, ListType, NodeValue},
     parse_document,
 };
@@ -9,7 +13,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::Icons,
+    config::{Config, Icons},
+    layout::code,
     math,
     text::{self, Span, Style, Target},
     theme::Role,
@@ -29,12 +34,15 @@ pub struct HeadingKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FoldKind {
     Heading(u8),
+    ListItem(u8),
+    Code,
+    Quote,
     Details,
     Callout,
     Frontmatter,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fold {
     pub key: HeadingKey,
     pub kind: FoldKind,
@@ -66,11 +74,20 @@ impl FoldState {
     }
 }
 
+fn blank_list_prefixes(prefixes: &mut [Prefix]) {
+    for prefix in prefixes {
+        if let Prefix::List(marker) = prefix {
+            *marker = " ".repeat(text::width(marker));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Prefix {
     Quote,
     Callout(u8),
     List(String),
+    Description,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,20 +133,20 @@ macro_rules! callout {
 }
 
 pub const CALLOUTS: [Callout; 27] = [
-    callout!("Note", 2, "✎", "󰎚", "i"),
-    callout!("Tip", 1, "✦", "󰌶", "+"),
+    callout!("Note", 1, "▪", "󰎚", "i"),
+    callout!("Tip", 2, "★", "󰌶", "+"),
     callout!("Important", 3, "◆", "󰓎", "!"),
     callout!("Warning", 4, "▲", "󰀪", "!"),
-    callout!("Caution", 0, "⛔", "󰳦", "!"),
-    callout!("Abstract", 2, "≡", "󰨸", "="),
-    callout!("Summary", 2, "≡", "󰨸", "="),
-    callout!("TLDR", 2, "≡", "󰨸", "="),
-    callout!("Info", 2, "ⓘ", "󰋽", "i"),
-    callout!("Todo", 2, "☐", "󰄱", "-"),
-    callout!("Hint", 1, "✦", "󰌶", "+"),
-    callout!("Success", 1, "✓", "󰄬", "+"),
-    callout!("Check", 1, "✓", "󰄬", "+"),
-    callout!("Done", 1, "✓", "󰄬", "+"),
+    callout!("Caution", 0, "!", "󰳦", "!"),
+    callout!("Abstract", 1, "≡", "󰨸", "="),
+    callout!("Summary", 1, "≡", "󰨸", "="),
+    callout!("TLDR", 1, "≡", "󰨸", "="),
+    callout!("Info", 1, "●", "󰋽", "i"),
+    callout!("Todo", 1, "☐", "󰄱", "-"),
+    callout!("Hint", 2, "★", "󰌶", "+"),
+    callout!("Success", 2, "✓", "󰄬", "+"),
+    callout!("Check", 2, "✓", "󰄬", "+"),
+    callout!("Done", 2, "✓", "󰄬", "+"),
     callout!("Question", 4, "?", "󰘥", "?"),
     callout!("Help", 4, "?", "󰘥", "?"),
     callout!("FAQ", 4, "?", "󰘥", "?"),
@@ -137,22 +154,23 @@ pub const CALLOUTS: [Callout; 27] = [
     callout!("Failure", 0, "×", "󰅖", "x"),
     callout!("Fail", 0, "×", "󰅖", "x"),
     callout!("Missing", 0, "×", "󰅖", "x"),
-    callout!("Danger", 0, "⚡", "󱐋", "!"),
-    callout!("Error", 0, "⚡", "󱐋", "!"),
-    callout!("Bug", 0, "⚙", "󰃤", "!"),
+    callout!("Danger", 0, "!", "󱐋", "!"),
+    callout!("Error", 0, "×", "󱐋", "!"),
+    callout!("Bug", 0, "◆", "󰃤", "!"),
     callout!("Example", 3, "◇", "󰉹", "*"),
-    callout!("Quote", 5, "❝", "󱆨", ">"),
-    callout!("Cite", 5, "❝", "󱆨", ">"),
+    callout!("Quote", 5, "»", "󱆨", ">"),
+    callout!("Cite", 5, "»", "󱆨", ">"),
 ];
 
 #[derive(Clone, Debug)]
 pub struct Table {
+    pub markdown: Vec<Vec<String>>,
     pub rows: Vec<Vec<Vec<Span>>>,
     pub aligns: Vec<TableAlignment>,
     pub sources: Vec<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Kind {
     Prose(Vec<Span>),
     Heading {
@@ -161,7 +179,7 @@ pub enum Kind {
     },
     Rule,
     Summary {
-        title: String,
+        title: Vec<Span>,
         callout: Option<Callout>,
     },
     Properties(Vec<(String, String, usize)>),
@@ -170,6 +188,13 @@ pub enum Kind {
         file: String,
         text: String,
         first_line: usize,
+        hl_lines: Vec<RangeInclusive<usize>>,
+    },
+    SourceFile {
+        language: String,
+        file: String,
+        text: String,
+        hl_lines: Vec<RangeInclusive<usize>>,
     },
     Diagram {
         text: String,
@@ -185,15 +210,16 @@ pub enum Kind {
 impl Kind {
     pub fn snippet(&self) -> Option<&str> {
         match self {
-            Self::Code { text, .. } | Self::Diagram { text, .. } | Self::Math { text, .. } => {
-                Some(text)
-            }
+            Self::Code { text, .. }
+            | Self::SourceFile { text, .. }
+            | Self::Diagram { text, .. }
+            | Self::Math { text, .. } => Some(text),
             _ => None,
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub kind: Kind,
     pub source: usize,
@@ -201,13 +227,18 @@ pub struct Block {
     pub owner: Option<FoldId>,
     pub fold: Option<FoldId>,
     pub prefixes: Vec<Prefix>,
+    pub list_path: Vec<(usize, usize)>,
+    pub container_path: Vec<usize>,
     pub separated: bool,
 }
 
 #[derive(Debug)]
 pub struct Footnote {
     pub source: usize,
+    pub mark: String,
     pub text: String,
+    pub blocks: Vec<Block>,
+    pub folds: Vec<Fold>,
 }
 
 #[derive(Debug)]
@@ -218,9 +249,12 @@ pub struct Document {
     pub folds: Vec<Fold>,
     pub sections: Vec<Section>,
     pub footnotes: HashMap<String, Footnote>,
+    pub anchors: HashMap<String, usize>,
+    pub github_slugs: HashMap<String, usize>,
+    pub is_source: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub heading: Option<HeadingKey>,
     pub relative: usize,
@@ -231,15 +265,18 @@ pub struct Anchor {
 
 impl Document {
     pub fn parse(source: String) -> Self {
-        let starts: Vec<_> = std::iter::once(0)
-            .chain(
-                source
-                    .match_indices('\n')
-                    .map(|(i, _)| i + 1)
-                    .filter(|&i| i < source.len()),
-            )
-            .collect();
-        let input = Input::new(&source);
+        Self::parse_with_config(source, &Config::default())
+    }
+
+    pub fn parse_with_config(source: String, config: &Config) -> Self {
+        Self::parse_markdown(source, config, true)
+    }
+
+    pub(crate) fn parse_headless(source: String, config: &Config) -> Self {
+        Self::parse_markdown(source, config, false)
+    }
+
+    fn parse_markdown(source: String, config: &Config, retain_table_source: bool) -> Self {
         let mut options = Options::default();
         options.extension.strikethrough = true;
         options.extension.table = true;
@@ -249,23 +286,24 @@ impl Document {
         options.extension.description_lists = true;
         options.extension.math_dollars = true;
         options.extension.math_code = true;
-        options.extension.wikilinks_title_after_pipe = true;
+        options.extension.shortcodes = true;
+        options.extension.spoiler = true;
+        options.extension.wikilinks_title_before_pipe = config.wikilinks_title_before_pipe;
+        options.extension.wikilinks_title_after_pipe = !config.wikilinks_title_before_pipe;
         options.extension.multiline_block_quotes = true;
+        options.extension.subscript = config.subscript;
+        options.extension.superscript = config.superscript;
+        options.extension.underline = config.underline;
+        options.extension.greentext = config.greentext;
+        options.parse.smart = config.smart_punctuation;
+        options.parse.relaxed_tasklist_matching = true;
+        options.render.sourcepos = true;
+        options.render.escaped_char_spans = true;
+        let starts = line_starts(&source);
+        let input = prepass::Input::new(&source, &starts, &options);
         let arena = Arena::new();
         let root = parse_document(&arena, &input.text, &options);
-        let mut builder = Builder {
-            doc: Self {
-                source,
-                line_starts: starts,
-                blocks: Vec::new(),
-                folds: Vec::new(),
-                sections: Vec::new(),
-                footnotes: HashMap::new(),
-            },
-            input: &input,
-            occurrences: HashMap::new(),
-            slug: Anchorizer::new(),
-        };
+        let mut builder = Builder::new(&input, &options, retain_table_source);
         let mut context = Context::default();
         if let Some((title, end, ref values)) = input.frontmatter {
             let fold = builder.fold(
@@ -277,7 +315,7 @@ impl Document {
             );
             builder.push(
                 Kind::Summary {
-                    title: title.into(),
+                    title: vec![Span::new(title)],
                     callout: None,
                 },
                 1,
@@ -288,15 +326,126 @@ impl Document {
             builder.push(Kind::Properties(values.clone()), 2, &context, None);
             context.owner = None;
         }
-        builder.children(root, context, builder.doc.line_count());
-        for i in (0..builder.doc.folds.len()).rev() {
-            let fold = &builder.doc.folds[i];
-            let headings = fold.sections + usize::from(matches!(fold.kind, FoldKind::Heading(_)));
-            if let Some(parent) = fold.parent {
-                builder.doc.folds[parent].sections += headings;
+        builder.children(root, context, starts.len());
+        for node in root.descendants() {
+            if let NodeValue::FootnoteReference(note) = &node.data.borrow().value {
+                let label = if note.name.chars().all(|c| c.is_ascii_digit()) {
+                    note.name.clone()
+                } else {
+                    note.ix.to_string()
+                };
+                if let Some(mark) = text::superscript(&label)
+                    && let Some(footnote) = builder.doc.footnotes.get_mut(&note.name)
+                {
+                    footnote.mark = mark;
+                }
             }
         }
-        builder.doc
+        builder.count_fold_sections();
+        let mut doc = builder.doc;
+        doc.source = source;
+        doc.line_starts = starts;
+        doc
+    }
+
+    pub fn from_source_file(
+        source: String,
+        path: &Path,
+        highlight_lines: Option<RangeInclusive<usize>>,
+    ) -> Self {
+        let mut language = code::detect_language_for_path(path);
+        if language == "text" {
+            language = code::infer_language(&source).unwrap_or("text").into();
+        }
+        let file = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let block = Block {
+            kind: Kind::SourceFile {
+                language,
+                file: file.into_owned(),
+                text: source.clone(),
+                hl_lines: highlight_lines.into_iter().collect(),
+            },
+            source: 1,
+            section: None,
+            owner: None,
+            fold: None,
+            prefixes: Vec::new(),
+            list_path: Vec::new(),
+            container_path: Vec::new(),
+            separated: false,
+        };
+        Self {
+            line_starts: line_starts(&source),
+            source,
+            blocks: vec![block],
+            is_source: true,
+            ..Self::empty()
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            source: String::new(),
+            line_starts: vec![0],
+            blocks: Vec::new(),
+            folds: Vec::new(),
+            sections: Vec::new(),
+            footnotes: HashMap::new(),
+            anchors: HashMap::new(),
+            github_slugs: HashMap::new(),
+            is_source: false,
+        }
+    }
+
+    pub(crate) fn footnote_view(&self, name: &str) -> Option<Self> {
+        let note = self.footnotes.get(name)?;
+        Some(Self {
+            source: self.source.clone(),
+            line_starts: self.line_starts.clone(),
+            blocks: note.blocks.clone(),
+            folds: note.folds.clone(),
+            ..Self::empty()
+        })
+    }
+
+    pub(crate) fn highlight_lines(&self) -> Option<RangeInclusive<usize>> {
+        match self.blocks.first().map(|block| &block.kind) {
+            Some(Kind::SourceFile { hl_lines, .. }) => hl_lines.first().cloned(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn link_spans(&self) -> impl Iterator<Item = (Option<&str>, usize, &Span)> {
+        let mut notes: Vec<_> = self.footnotes.iter().collect();
+        notes.sort_by_key(|(_, note)| note.source);
+        self.blocks
+            .iter()
+            .map(|block| (None, block))
+            .chain(notes.into_iter().flat_map(|(name, note)| {
+                note.blocks
+                    .iter()
+                    .map(move |block| (Some(name.as_str()), block))
+            }))
+            .flat_map(|(note, block)| {
+                let (spans, table): (&[Span], Option<&Table>) = match &block.kind {
+                    Kind::Prose(spans)
+                    | Kind::Heading { title: spans, .. }
+                    | Kind::Summary { title: spans, .. } => (spans, None),
+                    Kind::Table(table) => (&[], Some(table)),
+                    _ => (&[], None),
+                };
+                let cells = table
+                    .into_iter()
+                    .flat_map(|table| table.rows.iter().flatten().flatten());
+                spans
+                    .iter()
+                    .chain(cells)
+                    .filter(|span| span.target.is_some())
+                    .map(move |span| (note, span.source.max(block.source), span))
+            })
     }
 
     pub fn line_count(&self) -> usize {
@@ -304,13 +453,7 @@ impl Document {
     }
 
     pub fn source_range(&self, start: usize, end: usize) -> &str {
-        let start = self.line_starts[start.saturating_sub(1).min(self.line_starts.len() - 1)];
-        let end = self
-            .line_starts
-            .get(end)
-            .copied()
-            .unwrap_or(self.source.len());
-        &self.source[start..end.max(start)]
+        source_range(&self.source, &self.line_starts, start, end)
     }
 
     pub fn section_at(&self, source: usize) -> Option<SectionId> {
@@ -405,297 +548,203 @@ impl Document {
     }
 }
 
-#[derive(Clone)]
-enum Details {
-    Open { title: String, open: bool },
-    Close,
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            source
+                .match_indices('\n')
+                .map(|(i, _)| i + 1)
+                .filter(|&i| i < source.len()),
+        )
+        .collect()
 }
 
-struct Input {
-    text: String,
-    original: Vec<usize>,
-    details: HashMap<usize, Details>,
-    frontmatter: Option<Properties>,
+fn source_range<'a>(source: &'a str, starts: &[usize], start: usize, end: usize) -> &'a str {
+    let start = starts[start.saturating_sub(1).min(starts.len() - 1)];
+    let end = starts.get(end).copied().unwrap_or(source.len());
+    &source[start..end.max(start)]
 }
 
-static DETAIL_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^ {0,3}<details(?:\s+([^>]*))?>\s*").unwrap());
-static DETAIL_CLOSE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^ {0,3}</details\s*>\s*$").unwrap());
-static DETAIL_SUMMARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)^\s*<summary(?:\s+[^>]*)?>(.*?)</summary\s*>\s*").unwrap());
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+/// GitHub strips symbols, non-letter superscripts, and most punctuation.
+pub fn github_slug(text: &str) -> String {
+    static REMOVED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{No}\p{Pe}\p{Pf}\p{Pi}\p{Ps}\p{Po}\p{Pd}\p{S}\p{Cc}\p{Co}\p{Cf}\p{Cn}\p{Z}&&[^\p{Alphabetic} -]]").unwrap()
+    });
+    REMOVED
+        .replace_all(&text.to_lowercase(), "")
+        .replace(' ', "-")
+}
+
 static CALLOUT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[!([\w-]+)\]([-+]?)[\t ]*(.*)$").unwrap());
 
-fn quote_prefix(line: &str) -> (&str, &str, usize) {
-    let mut tail = line;
-    let mut depth = 0;
-    loop {
-        let trimmed = tail.trim_start_matches(' ');
-        if tail.len() - trimmed.len() > 3 {
-            break;
-        }
-        let Some(rest) = trimmed.strip_prefix('>') else {
-            break;
+use html_lower::HtmlInline;
+use prepass::{Container, Input};
+
+const MAX_AST_DEPTH: usize = 64;
+
+fn plain_ast<'n>(node: &'n AstNode<'n>, mut append: impl FnMut(&str, usize)) {
+    for child in node.descendants() {
+        let data = child.data.borrow();
+        let text = match &data.value {
+            NodeValue::Text(value) | NodeValue::Raw(value) => value,
+            NodeValue::Code(code) => &code.literal,
+            NodeValue::CodeBlock(code) => &code.literal,
+            NodeValue::Math(math) => &math.literal,
+            NodeValue::ShortCode(shortcode) => &shortcode.emoji,
+            NodeValue::SoftBreak => " ",
+            NodeValue::LineBreak | NodeValue::Paragraph | NodeValue::Heading(_) => "\n",
+            _ => continue,
         };
-        tail = rest.strip_prefix(' ').unwrap_or(rest);
-        depth += 1;
+        append(text, data.sourcepos.start.line);
     }
-    (&line[..line.len() - tail.len()], tail, depth)
-}
-
-fn raw_math_delimiter(line: &str) -> bool {
-    quote_prefix(line).1.trim() == "$$"
-}
-
-fn starts_summary(line: &str) -> bool {
-    line.trim_start()
-        .get(..8)
-        .is_some_and(|head| head.eq_ignore_ascii_case("<summary"))
-}
-
-impl Input {
-    fn new(source: &str) -> Self {
-        let lines: Vec<&str> = source
-            .split('\n')
-            .map(|line| line.trim_end_matches('\r'))
-            .collect();
-        let mut input = Self {
-            text: String::new(),
-            original: vec![0],
-            details: HashMap::new(),
-            frontmatter: properties(&lines),
-        };
-        let start = input.frontmatter.as_ref().map_or(0, |(_, end, _)| *end);
-        let mut fence = None;
-        let mut opens: Vec<(usize, usize)> = Vec::new();
-        let mut i = start;
-        while i < lines.len() {
-            let line = lines[i];
-            let (quote, inner, depth) = quote_prefix(line);
-            if fence.is_some_and(|(_, _, scope)| scope > depth) {
-                fence = None;
-            }
-            let trimmed = inner.trim_start_matches(' ');
-            let indent = inner.len() - trimmed.len();
-            let marker_prefix = &line[..quote.len() + indent];
-            let run = trimmed
-                .chars()
-                .next()
-                .filter(|c| matches!(c, '\u{60}' | '~'))
-                .map(|c| (c, trimmed.chars().take_while(|x| *x == c).count()));
-            if indent <= 3
-                && let Some((c, n)) = run
-                && n >= 3
-            {
-                match fence {
-                    None => fence = Some((c, n, depth)),
-                    Some((active, len, scope))
-                        if active == c
-                            && n >= len
-                            && depth == scope
-                            && trimmed[n..].trim().is_empty() =>
-                    {
-                        fence = None;
-                    }
-                    _ => (),
-                }
-                input.line(line, i + 1);
-            } else if fence.is_none()
-                && let Some(open) = DETAIL_OPEN.captures(inner)
-            {
-                let attrs = open.get(1).map_or("", |item| item.as_str());
-                let rest = &inner[open.get(0).unwrap().end()..];
-                let attrs = attrs
-                    .split_ascii_whitespace()
-                    .map(|s| s.split('=').next().unwrap_or(""));
-                let open_default = attrs
-                    .into_iter()
-                    .any(|attr| attr.eq_ignore_ascii_case("open"));
-                let mut summary = rest.to_owned();
-                let summary_start = if rest.is_empty() {
-                    let next = (i + 1..lines.len())
-                        .take_while(|&idx| quote_prefix(lines[idx]).2 == depth)
-                        .find(|&idx| !quote_prefix(lines[idx]).1.trim().is_empty());
-                    next.filter(|&idx| starts_summary(quote_prefix(lines[idx]).1))
-                        .unwrap_or(i)
-                } else {
-                    i
-                };
-                if summary_start != i {
-                    summary.push_str(quote_prefix(lines[summary_start]).1);
-                }
-                let mut after = summary_start;
-                if starts_summary(&summary) && !summary.to_ascii_lowercase().contains("</summary") {
-                    let stop = (after + 1..lines.len().min(after + 33))
-                        .take_while(|&idx| quote_prefix(lines[idx]).2 == depth)
-                        .find(|&idx| lines[idx].to_ascii_lowercase().contains("</summary"));
-                    if let Some(stop) = stop {
-                        for line in &lines[after + 1..=stop] {
-                            summary.push('\n');
-                            summary.push_str(quote_prefix(line).1);
-                        }
-                        after = stop;
-                    }
-                }
-                let (title, body) = if let Some(capture) = DETAIL_SUMMARY.captures(&summary) {
-                    let label = TAG
-                        .replace_all(&capture[1], "")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let label = label
-                        .replace("&amp;", "&")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"");
-                    (label, &summary[capture.get(0).unwrap().end()..])
-                } else {
-                    after = i;
-                    ("Details".into(), rest)
-                };
-                let marker = input.marker(
-                    marker_prefix,
-                    i + 1,
-                    Details::Open {
-                        title,
-                        open: open_default,
-                    },
-                );
-                let body = body.trim_end();
-                let lower = body.to_ascii_lowercase();
-                let inline_close = lower.ends_with("</details>");
-                let body = if inline_close {
-                    body[..body.len() - "</details>".len()].trim_end()
-                } else {
-                    body
-                };
-                if !body.is_empty() {
-                    input.line(&format!("{marker_prefix}{body}"), after + 1);
-                }
-                if inline_close {
-                    input.marker(marker_prefix, after + 1, Details::Close);
-                } else {
-                    opens.push((depth, marker));
-                }
-                i = after;
-            } else if fence.is_none()
-                && DETAIL_CLOSE.is_match(inner)
-                && let Some(pos) = opens.iter().rposition(|(scope, _)| *scope == depth)
-            {
-                opens.remove(pos);
-                input.marker(marker_prefix, i + 1, Details::Close);
-            } else {
-                input.line(line, i + 1);
-            }
-            i += 1;
-        }
-        for (_, id) in opens {
-            if let Some(Details::Open { open, .. }) = input.details.get_mut(&id) {
-                *open = true;
-            }
-        }
-        input
-    }
-
-    fn line(&mut self, line: &str, source: usize) {
-        self.text.push_str(line);
-        self.text.push('\n');
-        self.original.push(source);
-    }
-
-    fn marker(&mut self, prefix: &str, source: usize, marker: Details) -> usize {
-        self.line(prefix.trim_end(), source);
-        let index = self.original.len();
-        self.details.insert(index, marker);
-        self.line(&format!("{prefix}<!--zmd:details-->"), source);
-        self.line(prefix.trim_end(), source);
-        index
-    }
-
-    fn source(&self, line: usize) -> usize {
-        self.original
-            .get(line)
-            .copied()
-            .unwrap_or_else(|| self.original.last().copied().unwrap_or(1))
-            .max(1)
-    }
-}
-
-type Properties = (&'static str, usize, Vec<(String, String, usize)>);
-
-fn properties(lines: &[&str]) -> Option<Properties> {
-    let marker = lines.first()?.trim_start_matches('\u{feff}');
-    let title = match marker {
-        "---" => "YAML frontmatter",
-        "+++" => "TOML frontmatter",
-        _ => return None,
-    };
-    let end = lines[1..]
-        .iter()
-        .position(|line| *line == marker || (marker == "---" && *line == "..."))?
-        + 1;
-    let content = lines[1..end].join("\n");
-    let mut result = Vec::new();
-    let mut add = |key: String, value: String| {
-        let line = lines[1..end]
-            .iter()
-            .position(|line| {
-                line.split_once(if marker == "---" { ':' } else { '=' })
-                    .is_some_and(|(left, _)| left.trim().trim_matches(['\'', '"']) == key)
-                    || line.trim().trim_matches(['[', ']']) == key
-            })
-            .unwrap_or(0)
-            + 2;
-        result.push((key, value, line));
-    };
-    if marker == "+++" {
-        if let Ok(value) = toml::from_str::<toml::Table>(&content) {
-            for (key, value) in value {
-                add(key, value.to_string());
-            }
-        } else {
-            add("Source".into(), content);
-        }
-    } else if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(&content) {
-        for (key, value) in map {
-            let key = key.as_str().map(str::to_owned).unwrap_or_else(|| {
-                serde_yaml::to_string(&key)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            });
-            let value = value.as_str().map(str::to_owned).unwrap_or_else(|| {
-                serde_yaml::to_string(&value)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            });
-            add(key, value);
-        }
-    } else if !content.trim().is_empty() {
-        add("Source".into(), content);
-    }
-    Some((title, end + 1, result))
 }
 
 #[derive(Clone, Default)]
 struct Context {
+    depth: usize,
     section: Option<SectionId>,
     owner: Option<FoldId>,
     prefixes: Vec<Prefix>,
+    list_path: Vec<(usize, usize)>,
+    container_path: Vec<usize>,
     separated: bool,
 }
 
 struct Builder<'a> {
     doc: Document,
-    input: &'a Input,
+    input: &'a Input<'a>,
+    options: &'a Options<'a>,
+    retain_table_source: bool,
     occurrences: HashMap<String, usize>,
-    slug: Anchorizer,
+    slug_counts: HashMap<String, usize>,
+    next_spoiler: usize,
+    next_link: usize,
+    next_list_id: usize,
+    next_container_id: usize,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(input: &'a Input<'a>, options: &'a Options<'a>, retain_table_source: bool) -> Self {
+        Self {
+            doc: Document::empty(),
+            input,
+            options,
+            retain_table_source,
+            occurrences: HashMap::new(),
+            slug_counts: HashMap::new(),
+            next_spoiler: 0,
+            next_link: 0,
+            next_list_id: 0,
+            next_container_id: 0,
+        }
+    }
+
+    fn count_fold_sections(&mut self) {
+        for i in (0..self.doc.folds.len()).rev() {
+            let fold = &self.doc.folds[i];
+            let headings = fold.sections + usize::from(matches!(fold.kind, FoldKind::Heading(_)));
+            if let Some(parent) = fold.parent {
+                self.doc.folds[parent].sections += headings;
+            }
+        }
+    }
+
+    fn link_id(&mut self) -> usize {
+        let id = self.next_link;
+        self.next_link += 1;
+        id
+    }
+
+    fn anchor_id(&mut self, id: String, source: usize) {
+        if !id.is_empty() {
+            let line = self.doc.anchors.entry(id).or_insert(source);
+            *line = (*line).min(source);
+        }
+    }
+
+    fn heading_slug(&mut self, title: &str, source: usize) -> String {
+        let base = github_slug(title);
+        let mut slug = base.clone();
+        let count = self.slug_counts.entry(base.clone()).or_default();
+        while self.doc.github_slugs.contains_key(&slug) {
+            *count += 1;
+            slug = format!("{base}-{count}");
+        }
+        self.doc.github_slugs.insert(slug.clone(), source);
+        slug
+    }
+
+    fn titled_inline(&mut self, text: &str, source: usize) -> Vec<Span> {
+        let arena = Arena::new();
+        // An inline-only paragraph keeps leading Markdown block syntax and
+        // summary HTML in the same parsing context as ordinary inline spans.
+        let text = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        let wrapped = format!("x {text}");
+        let root = parse_document(&arena, &wrapped, self.options);
+        let Some(paragraph) = root.first_child() else {
+            return Vec::new();
+        };
+        let mut spans = self.inlines_at(paragraph, Some(source));
+        if let Some(first) = spans.first_mut() {
+            first.text = first
+                .text
+                .strip_prefix("x ")
+                .unwrap_or(&first.text)
+                .to_owned();
+        }
+        trim_spans(&mut spans);
+        spans
+    }
+
+    fn heading_title(&mut self, mut title: Vec<Span>, source: usize) -> Vec<Span> {
+        if let Some(last) = title.last_mut()
+            && last.style == Style::default()
+            && last.target.is_none()
+            && last.spoiler.is_none()
+            && let Some(capture) = HEADING_ID.captures(&last.text)
+        {
+            let from = capture.get(0).unwrap().start();
+            self.anchor_id(capture[1].to_owned(), source);
+            last.text.truncate(from);
+            trim_spans(&mut title);
+        }
+        title
+    }
+
+    fn prose_block(&mut self, mut spans: Vec<Span>, source: usize, ctx: &Context) {
+        if let Some(last) = spans.last_mut()
+            && last.style == Style::default()
+            && last.target.is_none()
+            && last.spoiler.is_none()
+            && let Some(capture) = BLOCK_ID.captures(&last.text)
+        {
+            let from = capture.get(0).unwrap().start();
+            self.anchor_id(capture[1].to_owned(), source);
+            last.text.truncate(from);
+            trim_spans(&mut spans);
+        }
+        if spans.iter().any(|span| !span.text.trim().is_empty()) {
+            self.push(Kind::Prose(spans), source, ctx, None);
+        }
+    }
+
+    fn math_block(
+        &mut self,
+        text: String,
+        source: usize,
+        first_line: usize,
+        ctx: &Context,
+        fold: Option<FoldId>,
+    ) {
+        let labels =
+            math::display_rich(&text).map_or_else(|_| math_labels(&text), |display| display.labels);
+        for label in labels {
+            self.anchor_id(label, source);
+        }
+        self.push(Kind::Math { text, first_line }, source, ctx, fold);
+    }
+
     fn fold(
         &mut self,
         title: String,
@@ -731,60 +780,112 @@ impl Builder<'_> {
             owner: ctx.owner,
             fold,
             prefixes: ctx.prefixes.clone(),
+            list_path: ctx.list_path.clone(),
+            container_path: ctx.container_path.clone(),
             separated: ctx.separated,
         });
     }
 
-    fn children<'n>(&mut self, node: &'n AstNode<'n>, base: Context, end: usize) {
-        self.walk(node.children(), base, end);
+    fn trim_end(&self, start: usize, mut end: usize) -> usize {
+        while end > start
+            && self
+                .input
+                .source_range(end, end)
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '>')
+                .is_empty()
+        {
+            end -= 1;
+        }
+        end
     }
 
-    fn walk<'n>(
+    fn alloc_container(&mut self) -> usize {
+        let id = self.next_container_id;
+        self.next_container_id += 1;
+        id
+    }
+
+    fn children<'n>(&mut self, node: &'n AstNode<'n>, base: Context, end: usize) {
+        self.walk_from(node.children(), base, end, None, None);
+    }
+
+    fn walk_from<'n>(
         &mut self,
         children: impl Iterator<Item = &'n AstNode<'n>>,
         base: Context,
         end: usize,
+        initial_prev_end: Option<usize>,
+        container_fold: Option<(String, FoldKind, RangeInclusive<usize>)>,
     ) {
         let mut ctx = base;
+        ctx.depth += 1;
+        if ctx.depth > MAX_AST_DEPTH {
+            for node in children {
+                self.plain_block(node, &ctx);
+            }
+            return;
+        }
         let mut scope: Vec<(FoldKind, FoldId, Context)> = Vec::new();
-        let mut previous_end = None;
+        let mut previous_end = initial_prev_end;
+        let mut pending_fold = container_fold;
+        let separated = ctx.separated;
         for child in children {
             let position = child.data.borrow().sourcepos;
             let start = self.input.source(position.start.line);
-            let after = self.input.source(position.end.line);
-            ctx.separated = previous_end.is_some_and(|line| start > line + 1);
-            match self.input.details.get(&position.start.line) {
-                Some(Details::Open { title, open }) => {
+            let after = self.trim_end(start, self.input.source(position.end.line));
+            ctx.separated = previous_end.map_or(separated, |line| start > line + 1);
+            let detail = matches!(child.data.borrow().value, NodeValue::HtmlBlock(_))
+                .then(|| self.input.containers.get(&position.start.line))
+                .flatten();
+            match detail {
+                Some(Container::Open {
+                    title,
+                    closed,
+                    callout,
+                    summary_end,
+                }) => {
+                    pending_fold = None;
+                    if ctx.depth + scope.len() >= MAX_AST_DEPTH {
+                        let title = Span::new(text::safe(title));
+                        self.prose_block(vec![title], start, &ctx);
+                        previous_end = Some(*summary_end);
+                        continue;
+                    }
+                    let callout = callout.as_deref().map(Callout::lookup);
+                    let kind = if callout.is_some() {
+                        FoldKind::Callout
+                    } else {
+                        FoldKind::Details
+                    };
+                    let title = self.titled_inline(title, start);
                     let fold = self.fold(
-                        title.clone(),
-                        FoldKind::Details,
+                        text::plain(&title),
+                        kind,
                         &ctx,
                         start..=end.max(start),
-                        !open,
+                        *closed,
                     );
-                    self.push(
-                        Kind::Summary {
-                            title: title.clone(),
-                            callout: None,
-                        },
-                        start,
-                        &ctx,
-                        Some(fold),
-                    );
-                    scope.push((FoldKind::Details, fold, ctx.clone()));
+                    self.push(Kind::Summary { title, callout }, start, &ctx, Some(fold));
+                    blank_list_prefixes(&mut ctx.prefixes);
+                    scope.push((kind, fold, ctx.clone()));
                     ctx.owner = Some(fold);
-                    ctx.prefixes.push(Prefix::Quote);
+                    ctx.prefixes
+                        .push(callout.map_or(Prefix::Quote, |spec| Prefix::Callout(spec.color)));
+                    ctx.container_path.push(self.alloc_container());
+                    previous_end = Some(*summary_end);
+                    continue;
                 }
-                Some(Details::Close) => {
-                    if let Some(index) = scope
-                        .iter()
-                        .rposition(|(kind, _, _)| *kind == FoldKind::Details)
-                    {
+                Some(Container::Close { opening }) => {
+                    pending_fold = None;
+                    if let Some(index) = scope.iter().rposition(|(kind, id, _)| {
+                        matches!(kind, FoldKind::Details | FoldKind::Callout)
+                            && self.doc.folds[*id].lines.start() == opening
+                    }) {
                         while scope.len() > index {
                             let (kind, id, prior) = scope.pop().unwrap();
                             self.close(
                                 id,
-                                if kind == FoldKind::Details {
+                                if matches!(kind, FoldKind::Details | FoldKind::Callout) {
                                     start
                                 } else {
                                     start.saturating_sub(1)
@@ -792,18 +893,12 @@ impl Builder<'_> {
                             );
                             ctx = prior;
                         }
-                    } else {
-                        self.push(
-                            Kind::Prose(vec![Span::new("</details>")]),
-                            start,
-                            &ctx,
-                            None,
-                        );
                     }
                 }
                 None => {
                     let data = child.data.borrow();
                     if let NodeValue::Heading(heading) = &data.value {
+                        pending_fold = None;
                         let level = heading.level;
                         let separated = ctx.separated;
                         while scope.last().is_some_and(|(kind, _, _)| matches!(kind, FoldKind::Heading(open) if *open >= level)) {
@@ -813,6 +908,7 @@ impl Builder<'_> {
                         }
                         ctx.separated = separated;
                         let title = self.inlines(child);
+                        let title = self.heading_title(title, start);
                         let label = text::plain(&title);
                         let fold = self.fold(
                             label.clone(),
@@ -822,26 +918,94 @@ impl Builder<'_> {
                             false,
                         );
                         let section = self.doc.sections.len();
+                        let slug = self.heading_slug(&label, start);
                         self.doc.sections.push(Section {
                             fold,
                             level,
-                            slug: self.slug.anchorize(label),
+                            slug,
                             parent: ctx.section,
                         });
-                        scope.push((FoldKind::Heading(level), fold, ctx.clone()));
+                        let mut prior = ctx.clone();
+                        blank_list_prefixes(&mut prior.prefixes);
+                        scope.push((FoldKind::Heading(level), fold, prior));
                         ctx.section = Some(section);
                         self.push(Kind::Heading { level, title }, start, &ctx, Some(fold));
                         ctx.owner = Some(fold);
                     } else {
+                        let before_blocks = self.doc.blocks.len();
+                        let before_folds = self.doc.folds.len();
                         self.block(child, &ctx);
+                        if let Some((label, kind, range)) = pending_fold.take()
+                            && scope.is_empty()
+                            && before_blocks < self.doc.blocks.len()
+                            && self.doc.blocks[before_blocks].fold.is_none()
+                        {
+                            let old_owner = ctx.owner;
+                            let occurrence = self.occurrences.entry(label.clone()).or_default();
+                            let key = HeadingKey {
+                                title: label,
+                                occurrence: *occurrence,
+                            };
+                            *occurrence += 1;
+                            // Insert the deferred container fold at `before_folds` so `doc.folds`
+                            // strictly preserves topological parent < child ordering even when the
+                            // first child created nested folds (e.g. a quoted compound list).
+                            for b in &mut self.doc.blocks[before_blocks..] {
+                                if let Some(owner) = &mut b.owner
+                                    && *owner >= before_folds
+                                {
+                                    *owner += 1;
+                                }
+                                if let Some(fid) = &mut b.fold
+                                    && *fid >= before_folds
+                                {
+                                    *fid += 1;
+                                }
+                            }
+                            for f in &mut self.doc.folds[before_folds..] {
+                                if let Some(parent) = &mut f.parent
+                                    && *parent >= before_folds
+                                {
+                                    *parent += 1;
+                                }
+                            }
+                            for s in &mut self.doc.sections {
+                                if s.fold >= before_folds {
+                                    s.fold += 1;
+                                }
+                            }
+                            self.doc.folds.insert(
+                                before_folds,
+                                Fold {
+                                    key,
+                                    kind,
+                                    block: before_blocks,
+                                    parent: old_owner,
+                                    closed: false,
+                                    lines: range,
+                                    sections: 0,
+                                },
+                            );
+                            let fold = before_folds;
+                            self.doc.blocks[before_blocks].fold = Some(fold);
+                            for b in &mut self.doc.blocks[before_blocks + 1..] {
+                                if b.owner == old_owner {
+                                    b.owner = Some(fold);
+                                }
+                            }
+                            for f in &mut self.doc.folds[before_folds + 1..] {
+                                if f.parent == old_owner {
+                                    f.parent = Some(fold);
+                                }
+                            }
+                            ctx.owner = Some(fold);
+                        }
                     }
                 }
             }
             if !matches!(child.data.borrow().value, NodeValue::FootnoteDefinition(_)) {
                 previous_end = Some(after);
-            }
-            if let Some(Prefix::List(marker)) = ctx.prefixes.last_mut() {
-                *marker = " ".repeat(text::width(marker));
+                blank_list_prefixes(&mut ctx.prefixes);
             }
         }
         for (_, id, _) in scope {
@@ -854,7 +1018,21 @@ impl Builder<'_> {
         self.doc.folds[id].lines = start..=end.max(start);
     }
 
+    fn plain_block<'n>(&mut self, node: &'n AstNode<'n>, ctx: &Context) {
+        let start = self.input.source(node.data.borrow().sourcepos.start.line);
+        let mut spans = Vec::new();
+        plain_ast(node, |value, line| {
+            spans.push(Inline::default().span(value, self.input.source(line)));
+        });
+        trim_spans(&mut spans);
+        self.prose_block(spans, start, ctx);
+    }
+
     fn block<'n>(&mut self, node: &'n AstNode<'n>, ctx: &Context) {
+        if ctx.depth > MAX_AST_DEPTH {
+            self.plain_block(node, ctx);
+            return;
+        }
         let data = node.data.borrow();
         let start = self.input.source(data.sourcepos.start.line);
         let end = self.input.source(data.sourcepos.end.line);
@@ -866,61 +1044,89 @@ impl Builder<'_> {
                     && let NodeValue::Math(formula) = &math.data.borrow().value
                     && formula.display_math
                 {
-                    self.push(
-                        Kind::Math {
-                            text: formula.literal.trim_matches('\n').into(),
-                            first_line: start
-                                + usize::from(raw_math_delimiter(
-                                    self.doc.source_range(start, start),
-                                )),
-                        },
+                    self.math_block(
+                        formula.literal.trim_matches('\n').into(),
                         start,
+                        start
+                            + usize::from(prepass::raw_math_delimiter(
+                                self.input.source_range(start, start),
+                            )),
                         ctx,
                         None,
                     );
                 } else {
-                    self.push(Kind::Prose(self.inlines(node)), start, ctx, None);
+                    let spans = self.inlines(node);
+                    self.prose_block(spans, start, ctx);
                 }
             }
             NodeValue::CodeBlock(code) => {
-                let mut info = code.info.split_whitespace();
-                let token = info.next().unwrap_or("text");
-                let (language, inline_file) = token.split_once(':').unwrap_or((token, ""));
-                let file = if inline_file.is_empty() {
-                    info.collect::<Vec<_>>().join(" ")
-                } else {
-                    inline_file.into()
-                };
+                let CodeInfo {
+                    language,
+                    file,
+                    id,
+                    hl_lines,
+                } = code_info(&code.info);
+                if let Some(id) = id {
+                    self.anchor_id(id, start);
+                }
                 let text = code
                     .literal
                     .strip_suffix('\n')
                     .unwrap_or(&code.literal)
                     .to_owned();
                 let first_line = start + usize::from(code.fenced);
-                let kind = if language.eq_ignore_ascii_case("mermaid") {
-                    Kind::Diagram { text, first_line }
-                } else if matches!(language, "math" | "latex" | "tex-math") {
-                    Kind::Math { text, first_line }
+                let fold = (text.lines().count() >= 2).then(|| {
+                    let key_language = if language.is_empty() {
+                        "text"
+                    } else {
+                        &language
+                    };
+                    let key = if file.is_empty() {
+                        format!("code:{key_language}")
+                    } else {
+                        format!("code:{key_language}:{file}")
+                    };
+                    self.fold(
+                        key,
+                        FoldKind::Code,
+                        ctx,
+                        start..=self.trim_end(start, end),
+                        false,
+                    )
+                });
+                if matches!(
+                    language.to_ascii_lowercase().as_str(),
+                    "math" | "latex" | "tex-math"
+                ) {
+                    self.math_block(text, start, first_line, ctx, fold);
                 } else {
-                    Kind::Code {
-                        language: language.into(),
-                        file,
-                        text,
-                        first_line,
-                    }
-                };
-                self.push(kind, start, ctx, None);
+                    let kind = if language.eq_ignore_ascii_case("mermaid") {
+                        Kind::Diagram { text, first_line }
+                    } else {
+                        Kind::Code {
+                            language,
+                            file,
+                            text,
+                            first_line,
+                            hl_lines,
+                        }
+                    };
+                    self.push(kind, start, ctx, fold);
+                }
             }
             NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
                 let mut inside = ctx.clone();
                 inside.separated = false;
+                let cid = self.alloc_container();
+                inside.container_path.push(cid);
+                let quote_end = self.trim_end(start, end);
                 let marker = node.first_child().and_then(|first| {
                     let data = first.data.borrow();
                     if !matches!(data.value, NodeValue::Paragraph) {
                         return None;
                     }
                     let pos = data.sourcepos;
-                    let raw = self.doc.source_range(
+                    let raw = self.input.source_range(
                         self.input.source(pos.start.line),
                         self.input.source(pos.start.line),
                     );
@@ -943,15 +1149,14 @@ impl Builder<'_> {
                     } else {
                         title
                     };
-                    let fold = (!sign.is_empty()).then(|| {
-                        self.fold(
-                            title.clone(),
-                            FoldKind::Callout,
-                            ctx,
-                            start..=end,
-                            sign == "-",
-                        )
-                    });
+                    let title = self.titled_inline(&title, start);
+                    let fold = Some(self.fold(
+                        text::plain(&title),
+                        FoldKind::Callout,
+                        ctx,
+                        start..=quote_end,
+                        sign == "-",
+                    ));
                     self.push(
                         Kind::Summary {
                             title,
@@ -962,76 +1167,166 @@ impl Builder<'_> {
                         fold,
                     );
                     inside.owner = fold.or(ctx.owner);
+                    blank_list_prefixes(&mut inside.prefixes);
                     inside.prefixes.push(Prefix::Callout(spec.color));
-                    let mut spans = self.inlines(first);
-                    let first_body = spans
-                        .iter()
-                        .position(|span| span.source > start || span.text == "\n");
-                    if let Some(first_body) = first_body {
-                        spans.drain(..first_body);
-                        if spans
-                            .first()
-                            .is_some_and(|s| s.text == " " || s.text == "\n")
+                    let body = first.children().find(|child| {
+                        self.input.source(child.data.borrow().sourcepos.start.line) > start
+                    });
+                    let mut first_end = None;
+                    if let Some(body) = body {
+                        let source = self.input.source(body.data.borrow().sourcepos.start.line);
+                        let pos = first.data.borrow().sourcepos;
+                        first_end = Some(self.trim_end(start, self.input.source(pos.end.line)));
+                        let data = body.data.borrow();
+                        if let NodeValue::Math(formula) = &data.value
+                            && formula.display_math
+                            && body.next_sibling().is_none()
                         {
-                            spans.remove(0);
-                        }
-                        if let Some(span) = spans.first() {
-                            self.push(
-                                Kind::Prose(spans.clone()),
-                                span.source.max(start + 1),
+                            self.math_block(
+                                formula.literal.trim_matches('\n').into(),
+                                source,
+                                source
+                                    + usize::from(prepass::raw_math_delimiter(
+                                        self.input.source_range(source, source),
+                                    )),
                                 &inside,
                                 None,
                             );
+                        } else {
+                            drop(data);
+                            let spans = self.inline_nodes(
+                                std::iter::successors(Some(body), |node| node.next_sibling()),
+                                None,
+                            );
+                            self.prose_block(spans, source, &inside);
                         }
                     }
-                    self.walk(node.children().skip(1), inside, end);
+                    self.walk_from(node.children().skip(1), inside, quote_end, first_end, None);
                 } else {
+                    inside.separated = ctx.separated;
                     inside.prefixes.push(Prefix::Quote);
-                    self.children(node, inside, end);
+                    let quote_children: Vec<_> = node.children().collect();
+                    let foldable = quote_end > start || quote_children.len() >= 2;
+                    let container_fold = if foldable && !quote_children.is_empty() {
+                        let first_text = text::plain(&self.inlines(quote_children[0]));
+                        let label = format!("quote:{}", text::clip(first_text.trim(), 40));
+                        Some((label, FoldKind::Quote, start..=quote_end))
+                    } else {
+                        None
+                    };
+                    self.walk_from(
+                        quote_children.into_iter(),
+                        inside,
+                        quote_end,
+                        None,
+                        container_fold,
+                    );
                 }
             }
             NodeValue::List(list) => {
+                let list_id = self.next_list_id;
+                self.next_list_id += 1;
                 let depth = ctx
                     .prefixes
                     .iter()
                     .filter(|p| matches!(p, Prefix::List(_)))
                     .count();
+                let mut prev_item_end: Option<usize> = None;
                 for (i, item) in node.children().enumerate() {
+                    let item_pos = item.data.borrow().sourcepos;
+                    let item_start = self.input.source(item_pos.start.line);
+                    let item_end = self.trim_end(item_start, self.input.source(item_pos.end.line));
+                    let item_separated = if i == 0 {
+                        ctx.separated
+                    } else {
+                        prev_item_end.is_some_and(|prev| item_start > prev + 1)
+                    };
                     let task = item
                         .first_child()
                         .and_then(|p| p.first_child())
                         .and_then(|t| match t.data.borrow().value {
-                            NodeValue::TaskItem(done) => Some(done.is_some()),
+                            NodeValue::TaskItem(done) => Some(done),
                             _ => None,
                         })
                         .or_else(|| match item.data.borrow().value {
-                            NodeValue::TaskItem(done) => Some(done.is_some()),
+                            NodeValue::TaskItem(done) => Some(done),
                             _ => None,
                         });
                     let mark = match task {
-                        Some(true) => "☑ ".into(),
-                        Some(false) => "☐ ".into(),
+                        Some(None) => "☐ ".into(),
+                        Some(Some('x' | 'X')) => "☑ ".into(),
+                        Some(Some('-')) => "⊟ ".into(),
+                        Some(Some('/')) => "◒ ".into(),
+                        Some(Some('?')) => "⍰ ".into(),
+                        Some(Some('!')) => "◈ ".into(),
+                        Some(Some('>')) => "▸ ".into(),
+                        Some(Some(other)) => format!("[{other}] "),
                         None if list.list_type == ListType::Ordered => {
                             format!("{}. ", list.start + i)
                         }
                         _ => ["● ", "○ ", "◆ ", "◇ "][depth % 4].into(),
                     };
                     let mut inside = ctx.clone();
-                    inside.separated = false;
+                    if i > 0 {
+                        blank_list_prefixes(&mut inside.prefixes);
+                    }
+                    inside.separated = item_separated;
                     inside.prefixes.push(Prefix::List(mark));
-                    let item_end = self.input.source(item.data.borrow().sourcepos.end.line);
-                    self.children(item, inside, item_end);
+                    inside.list_path.push((list_id, i));
+                    let item_children: Vec<_> = item.children().collect();
+                    let container_fold = if item_children.len() >= 2 {
+                        let first_text = text::plain(&self.inlines(item_children[0]));
+                        let label = format!("item:{}", text::clip(first_text.trim(), 48));
+                        Some((
+                            label,
+                            FoldKind::ListItem((depth + 1).min(255) as u8),
+                            item_start..=item_end,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.walk_from(
+                        item_children.into_iter(),
+                        inside,
+                        item_end,
+                        None,
+                        container_fold,
+                    );
+                    prev_item_end = Some(item_end);
                 }
             }
             NodeValue::Table(spec) => {
                 let mut rows = Vec::new();
                 let mut sources = Vec::new();
+                let mut markdown = Vec::new();
                 for row in node.children() {
-                    sources.push(self.input.source(row.data.borrow().sourcepos.start.line));
+                    let source = self.input.source(row.data.borrow().sourcepos.start.line);
+                    sources.push(source);
                     rows.push(row.children().map(|cell| self.inlines(cell)).collect());
+                    if !self.retain_table_source {
+                        continue;
+                    }
+                    let line = self.input.source_range(source, source);
+                    markdown.push(
+                        row.children()
+                            .map(|cell| {
+                                if cell.first_child().is_none() {
+                                    return String::new();
+                                }
+                                let position = cell.data.borrow().sourcepos;
+                                line.get(
+                                    position.start.column.saturating_sub(1)..position.end.column,
+                                )
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned()
+                            })
+                            .collect(),
+                    );
                 }
                 self.push(
                     Kind::Table(Table {
+                        markdown,
                         rows,
                         aligns: spec.alignments.clone(),
                         sources,
@@ -1042,90 +1337,239 @@ impl Builder<'_> {
                 );
             }
             NodeValue::ThematicBreak => self.push(Kind::Rule, start, ctx, None),
-            NodeValue::HtmlBlock(html) => self.push(
-                Kind::Prose(vec![Span::new(html.literal.trim_end())]),
-                start,
-                ctx,
-                None,
-            ),
+            NodeValue::HtmlBlock(html) => self.html_blocks(&html.literal, start, ctx),
             NodeValue::FootnoteDefinition(note) => {
-                let content = node
-                    .children()
-                    .map(|child| text::plain(&self.inlines(child)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let mut body = Self::new(self.input, self.options, self.retain_table_source);
+                body.next_spoiler = self.next_spoiler;
+                body.next_link = self.next_link;
+                body.doc.github_slugs = std::mem::take(&mut self.doc.github_slugs);
+                body.slug_counts = std::mem::take(&mut self.slug_counts);
+                body.children(
+                    node,
+                    Context {
+                        depth: ctx.depth,
+                        ..Context::default()
+                    },
+                    end,
+                );
+                body.count_fold_sections();
+                for block in &mut body.doc.blocks {
+                    // Footnote headings have local folds but no document TOC section.
+                    block.section = None;
+                }
+                self.next_spoiler = body.next_spoiler;
+                self.next_link = body.next_link;
+                self.doc.github_slugs = body.doc.github_slugs;
+                self.slug_counts = body.slug_counts;
+                for (id, line) in body.doc.anchors {
+                    self.anchor_id(id, line);
+                }
+                self.doc.footnotes.extend(body.doc.footnotes);
                 self.doc.footnotes.insert(
                     note.name.clone(),
                     Footnote {
                         source: start,
-                        text: content,
+                        mark: text::superscript(&note.name).unwrap_or_else(|| "¹".into()),
+                        text: footnote_text(&body.doc.blocks),
+                        blocks: body.doc.blocks,
+                        folds: body.doc.folds,
                     },
                 );
             }
-            NodeValue::Heading(heading) => self.push(
-                Kind::Heading {
-                    level: heading.level,
-                    title: self.inlines(node),
-                },
-                start,
-                ctx,
-                None,
-            ),
+            NodeValue::DescriptionList | NodeValue::DescriptionItem(_) => {
+                self.children(node, ctx.clone(), end);
+            }
+            NodeValue::DescriptionTerm => {
+                let mut inside = ctx.clone();
+                if let Some(paragraph) = node.first_child() {
+                    let source = self
+                        .input
+                        .source(paragraph.data.borrow().sourcepos.start.line);
+                    let mut spans = self.inlines(paragraph);
+                    for span in &mut spans {
+                        span.style.bold = true;
+                    }
+                    inside.separated = ctx.separated;
+                    self.prose_block(spans, source, &inside);
+                }
+            }
+            NodeValue::DescriptionDetails => {
+                let mut inside = ctx.clone();
+                inside.prefixes.push(Prefix::Description);
+                self.children(node, inside, end);
+            }
             _ => self.children(node, ctx.clone(), end),
         }
     }
 
-    fn inlines<'n>(&self, node: &'n AstNode<'n>) -> Vec<Span> {
-        let mut output = Vec::new();
-        for child in node.children() {
-            self.inline(child, Style::default(), None, &mut output);
-        }
+    fn inlines<'n>(&mut self, node: &'n AstNode<'n>) -> Vec<Span> {
+        self.inlines_at(node, None)
+    }
+
+    fn inlines_at<'n>(&mut self, node: &'n AstNode<'n>, source: Option<usize>) -> Vec<Span> {
+        self.inline_nodes(node.children(), source)
+    }
+
+    fn inline_nodes<'n>(
+        &mut self,
+        nodes: impl Iterator<Item = &'n AstNode<'n>>,
+        source: Option<usize>,
+    ) -> Vec<Span> {
+        let mut nodes = nodes.peekable();
+        let mut output = Vec::with_capacity(usize::from(nodes.peek().is_some()));
+        self.inline_children(nodes, Inline::default(), source, true, &mut output);
         output
     }
 
+    fn inline_children<'n>(
+        &mut self,
+        nodes: impl Iterator<Item = &'n AstNode<'n>>,
+        base: Inline,
+        source: Option<usize>,
+        extensions: bool,
+        output: &mut Vec<Span>,
+    ) {
+        let mut html = HtmlInline::new(base);
+        let mut nodes = nodes.peekable();
+        while let Some(child) = nodes.next() {
+            let data = child.data.borrow();
+            let line = source.unwrap_or_else(|| self.input.source(data.sourcepos.start.line));
+            if let NodeValue::HtmlInline(markup) = &data.value {
+                if let Some(tag) = html::tag(markup) {
+                    self.html_tag(&tag, line, &mut html, output);
+                    if source.is_none()
+                        && !tag.closing
+                        && !tag.self_closing
+                        && tag.is("code")
+                        && let Some(close) = prepass::inline_code_end(child)
+                        && let Some(raw) = self.input.inline_code(
+                            data.sourcepos.start,
+                            markup,
+                            close.data.borrow().sourcepos.start,
+                        )
+                    {
+                        for (_, token) in html::tokens(raw) {
+                            match token {
+                                html::Token::Text(value) => {
+                                    output.push(
+                                        html.current()
+                                            .span(&html::decode(value).replace('\n', " "), line),
+                                    );
+                                }
+                                html::Token::Tag(tag) => {
+                                    self.html_tag(&tag, line, &mut html, output)
+                                }
+                                html::Token::Comment => (),
+                            }
+                        }
+                        // Leave the closing tag for the normal stack handling.
+                        while nodes.next_if(|next| !std::ptr::eq(*next, close)).is_some() {}
+                    }
+                }
+            } else {
+                drop(data);
+                self.inline(child, html.current().clone(), source, extensions, output);
+            }
+        }
+    }
+
     fn inline<'n>(
-        &self,
+        &mut self,
         node: &'n AstNode<'n>,
-        mut style: Style,
-        mut target: Option<Target>,
+        mut inline: Inline,
+        source: Option<usize>,
+        extensions: bool,
         output: &mut Vec<Span>,
     ) {
         let data = node.data.borrow();
-        let source = self.input.source(data.sourcepos.start.line);
-        let text = match &data.value {
-            NodeValue::Text(text) | NodeValue::EscapedTag(text) | NodeValue::Raw(text) => {
-                Some(text.clone())
+        let position = data.sourcepos.start;
+        let line = source.unwrap_or_else(|| self.input.source(position.line));
+        if inline.depth >= MAX_AST_DEPTH {
+            plain_ast(node, |value, _| {
+                output.push(Inline::default().span(value, line));
+            });
+            return;
+        }
+        inline.depth += 1;
+        let literal = match &data.value {
+            NodeValue::Text(value)
+                if extensions && inline.style.role != Role::Code && inline.target.is_none() =>
+            {
+                inline.extensions(value, line, output, &mut self.next_link);
+                return;
             }
+            NodeValue::Text(value) | NodeValue::Raw(value) => Some(value.clone()),
+            NodeValue::EscapedTag(value) => {
+                output.push(inline.span(value, line));
+                self.inline_children(node.children(), inline.clone(), source, false, output);
+                if node.first_child().is_some() {
+                    output.push(inline.span(value, line));
+                }
+                return;
+            }
+            NodeValue::Escaped => {
+                self.inline_children(node.children(), inline, source, false, output);
+                return;
+            }
+            NodeValue::ShortCode(shortcode) => Some(shortcode.emoji.clone()),
             NodeValue::Code(code) => {
-                style.role = Role::Code;
+                inline.style.role = Role::Code;
                 Some(code.literal.clone())
             }
             NodeValue::SoftBreak => Some(" ".into()),
             NodeValue::LineBreak => Some("\n".into()),
             NodeValue::Math(formula) => {
-                style.role = Role::Code;
-                Some(
-                    math::inline(&formula.literal)
-                        .unwrap_or_else(|| format!("${}$", formula.literal)),
-                )
+                inline.style.role = Role::Code;
+                Some(math::inline_rich(&formula.literal).unwrap_or_else(|_| {
+                    let (open, close) = if formula.display_math {
+                        ("$$", "$$")
+                    } else if formula.dollar_math {
+                        ("$", "$")
+                    } else if source.is_none()
+                        && self
+                            .input
+                            .tex_inline
+                            .contains(&(position.line, position.column))
+                    {
+                        ("\\(", "\\)")
+                    } else {
+                        ("$`", "`$")
+                    };
+                    format!("{open}{}{close}", formula.literal)
+                }))
             }
             NodeValue::Link(link) => {
-                style.role = Role::Link;
-                style.underline = true;
-                target = Some(Target::Link(link.url.clone()));
+                inline.link(
+                    Target::Link(link.url.clone()),
+                    Some(&link.title),
+                    self.link_id(),
+                );
                 None
             }
             NodeValue::WikiLink(link) => {
-                style.role = Role::Link;
-                style.underline = true;
-                target = Some(Target::Wiki(link.url.clone()));
+                inline.link(Target::Wiki(link.url.clone()), None, self.link_id());
                 None
             }
             NodeValue::Image(link) => {
-                let alt = text::plain(&self.inlines(node));
-                let mut span = TextImage.render(&alt, &link.url);
-                span.source = source;
-                output.push(span);
+                let mut alt = Vec::new();
+                self.inline_children(
+                    node.children(),
+                    Inline {
+                        depth: inline.depth,
+                        ..Inline::default()
+                    },
+                    source,
+                    true,
+                    &mut alt,
+                );
+                let alt = text::plain(&alt);
+                output.push(inline.image(
+                    &alt,
+                    &link.url,
+                    title(&link.title),
+                    line,
+                    self.link_id(),
+                ));
                 return;
             }
             NodeValue::FootnoteReference(note) => {
@@ -1134,48 +1578,302 @@ impl Builder<'_> {
                 } else {
                     note.ix.to_string()
                 };
-                style.role = Role::Link;
-                target = Some(Target::Footnote(note.name.clone()));
+                inline.style.role = Role::Link;
+                inline.target = Some(Target::Footnote(note.name.clone()));
+                inline.link_id = Some(self.link_id());
                 text::superscript(&label)
             }
             NodeValue::Strong => {
-                style.bold = true;
+                inline.style.bold = true;
                 None
             }
             NodeValue::Emph => {
-                style.italic = true;
+                inline.style.italic = true;
                 None
             }
             NodeValue::Strikethrough => {
-                style.strike = true;
+                inline.style.strike = true;
                 None
             }
             NodeValue::Underline => {
-                style.underline = true;
+                inline.style.underline = true;
                 None
             }
-            NodeValue::Superscript => text::superscript(&text::plain(&self.inlines(node))),
-            NodeValue::Subscript => text::subscript(&text::plain(&self.inlines(node))),
-            NodeValue::HtmlInline(html) if html.to_ascii_lowercase().starts_with("<br") => {
-                Some("\n".into())
+            NodeValue::Superscript | NodeValue::Subscript => {
+                let mut spans = Vec::new();
+                self.inline_children(node.children(), inline.clone(), source, false, &mut spans);
+                let text = text::plain(&spans);
+                let converted = if matches!(data.value, NodeValue::Superscript) {
+                    text::superscript(&text)
+                } else {
+                    text::subscript(&text)
+                };
+                if let Some(text) = converted {
+                    output.push(inline.span(&text, line));
+                } else {
+                    output.extend(spans);
+                }
+                return;
             }
-            NodeValue::HtmlInline(_) | NodeValue::TaskItem(_) => return,
+            NodeValue::SpoileredText => {
+                inline.spoiler = Some(self.next_spoiler);
+                self.next_spoiler += 1;
+                None
+            }
+            NodeValue::TaskItem(_) => return,
             _ => None,
         };
-        if let Some(text) = text {
-            output.push(Span {
-                text: text::safe(&text),
-                style,
-                target,
-                source,
-                decoration: false,
-            });
+        if let Some(value) = literal {
+            output.push(inline.span(&value, line));
         } else {
-            for child in node.children() {
-                self.inline(child, style, target.clone(), output);
-            }
+            self.inline_children(node.children(), inline, source, extensions, output);
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct Inline {
+    depth: usize,
+    style: Style,
+    target: Option<Target>,
+    link_id: Option<usize>,
+    title: Option<String>,
+    spoiler: Option<usize>,
+    script: Option<bool>,
+}
+
+impl Inline {
+    fn span(&self, value: &str, source: usize) -> Span {
+        let value = match self.script {
+            Some(true) => text::superscript(value).unwrap_or_else(|| format!("^({value})")),
+            Some(false) => text::subscript(value).unwrap_or_else(|| format!("_({value})")),
+            None => value.to_owned(),
+        };
+        Span {
+            text: text::safe(&value),
+            style: self.style,
+            target: self.target.clone(),
+            link_id: self.link_id,
+            title: self.title.clone(),
+            spoiler: self.spoiler,
+            source,
+            decoration: false,
+        }
+    }
+
+    fn link(&mut self, target: Target, tooltip: Option<&str>, id: usize) {
+        self.style.role = Role::Link;
+        self.style.underline = true;
+        self.target = Some(target);
+        self.link_id = Some(id);
+        if let Some(tooltip) = tooltip.and_then(title) {
+            self.title = Some(tooltip);
+        }
+    }
+
+    fn image(&self, alt: &str, src: &str, title: Option<String>, source: usize, id: usize) -> Span {
+        let mut span = TextImage.render(alt, src);
+        span.text = text::safe(&span.text);
+        span.style = Style {
+            role: Role::Link,
+            ..self.style
+        };
+        span.title = title.or_else(|| self.title.clone());
+        span.spoiler = self.spoiler;
+        span.source = source;
+        span.link_id = Some(id);
+        span
+    }
+
+    fn extensions(
+        &self,
+        value: &str,
+        source: usize,
+        output: &mut Vec<Span>,
+        next_link: &mut usize,
+    ) {
+        static EXTENSIONS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"==([^=\n]+)==|!\[\[([^\[\]\n]+)\]\]").unwrap());
+        let mut last = 0;
+        for matched in EXTENSIONS.captures_iter(value) {
+            let whole = matched.get(0).unwrap();
+            let mut inline = self.clone();
+            let rendered = if let Some(mark) = matched.get(1) {
+                if mark.as_str().trim().is_empty()
+                    || value[..whole.start()].ends_with('=')
+                    || value[whole.end()..].starts_with('=')
+                {
+                    continue;
+                }
+                inline.style.highlight = true;
+                mark.as_str().to_owned()
+            } else {
+                let body = matched.get(2).unwrap().as_str();
+                let (target, alias) = body.split_once('|').unwrap_or((body, ""));
+                let target = target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                let image = target.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "svg" | "gif" | "webp"
+                    )
+                });
+                let label = if alias.trim().is_empty() {
+                    target
+                } else {
+                    alias.trim()
+                };
+                inline.link(Target::Embed(target.into()), None, *next_link);
+                *next_link += 1;
+                format!("{} {label}", if image { "[IMG]" } else { "[EMBED]" })
+            };
+            if last < whole.start() {
+                output.push(self.span(&value[last..whole.start()], source));
+            }
+            output.push(inline.span(&rendered, source));
+            last = whole.end();
+        }
+        if last < value.len() {
+            output.push(self.span(&value[last..], source));
+        }
+    }
+}
+
+fn title(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| text::safe(value))
+}
+
+static HEADING_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[ \t]+)\{#([^{}\s]+)\}[ \t]*$").unwrap());
+static BLOCK_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]+(\^[A-Za-z0-9-]+)[ \t]*$").unwrap());
+
+fn trim_spans(spans: &mut Vec<Span>) {
+    while let Some(first) = spans.first_mut() {
+        first.text = first.text.trim_start().to_owned();
+        if !first.text.is_empty() {
+            break;
+        }
+        spans.remove(0);
+    }
+    while let Some(last) = spans.last_mut() {
+        last.text.truncate(last.text.trim_end().len());
+        if !last.text.is_empty() {
+            break;
+        }
+        spans.pop();
+    }
+}
+
+fn math_labels(text: &str) -> Vec<String> {
+    static LABEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\\+)label\s*\{([^{}]+)\}").unwrap());
+    LABEL
+        .captures_iter(text)
+        .filter(|capture| capture[1].len() % 2 == 1)
+        .map(|capture| capture[2].trim().to_owned())
+        .collect()
+}
+
+fn footnote_text(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let line = match &block.kind {
+                Kind::Prose(spans)
+                | Kind::Heading { title: spans, .. }
+                | Kind::Summary { title: spans, .. } => text::plain(spans),
+                Kind::Table(table) => table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| text::plain(cell))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => other.snippet()?.to_owned(),
+            };
+            let mut prefix = String::new();
+            for part in &block.prefixes {
+                match part {
+                    Prefix::List(mark) => prefix.push_str(mark),
+                    Prefix::Quote | Prefix::Callout(_) => prefix.push_str("› "),
+                    Prefix::Description => prefix.push_str("  "),
+                }
+            }
+            Some(format!("{prefix}{line}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Default)]
+struct CodeInfo {
+    language: String,
+    file: String,
+    id: Option<String>,
+    hl_lines: Vec<RangeInclusive<usize>>,
+}
+
+fn line_highlights(value: &str) -> impl Iterator<Item = RangeInclusive<usize>> {
+    value
+        .trim_matches(['{', '}'])
+        .split([',', ' ', '\t'])
+        .filter_map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
+            (first > 0 && first <= last).then_some(first..=last)
+        })
+}
+
+fn code_info(info: &str) -> CodeInfo {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"[^\s{}=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|\{[^{}]*\}|[^\s{}]+))?|\{[0-9, \t-]+\}"#,
+        )
+        .unwrap()
+    });
+    let mut spec = CodeInfo::default();
+    let mut legacy = Vec::new();
+    let pandoc = info.trim_start().starts_with('{');
+    for (index, token) in TOKEN.find_iter(info).map(|m| m.as_str()).enumerate() {
+        if let Some((key, value)) = token.split_once('=') {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(value);
+            match key.trim() {
+                "title" => spec.file = value.into(),
+                "hl_lines" | "hl" => spec.hl_lines.extend(line_highlights(value)),
+                _ => (),
+            }
+        } else if let Some(class) = token.strip_prefix('.') {
+            if spec.language.is_empty() {
+                spec.language = class.into();
+            }
+        } else if let Some(id) = token.strip_prefix('#') {
+            spec.id = Some(id.into());
+        } else if token.starts_with('{') {
+            spec.hl_lines.extend(line_highlights(token));
+        } else if index == 0 && !pandoc {
+            let (language, file) = token.split_once(':').unwrap_or((token, ""));
+            spec.language = language.into();
+            spec.file = file.into();
+        } else if !pandoc {
+            legacy.push(token);
+        }
+    }
+    if spec.file.is_empty() {
+        spec.file = legacy.join(" ");
+    }
+    spec
 }
 
 pub trait ImageRenderer {
