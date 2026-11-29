@@ -12,7 +12,7 @@ use clap::{CommandFactory, Parser};
 use zmd::{
     app::{self, App},
     config::{
-        Alignment, CardStyle, CodeLinks, Config, ListSpacing, Osc66, RuleStyle, TableBorder,
+        Alignment, CardStyle, CodeLinks, Config, Icons, ListSpacing, Osc66, RuleStyle, TableBorder,
         TableStyle, Theme,
     },
     navigation::{self, Destination, Positions},
@@ -66,6 +66,10 @@ struct Args {
     #[arg(long, value_enum)]
     theme: Option<Theme>,
 
+    /// Override the icon style (nerd, unicode, ascii).
+    #[arg(long, value_enum)]
+    icons: Option<Icons>,
+
     /// Override the horizontal rule style (tapered, diamond, dot).
     #[arg(long, value_enum)]
     rule_style: Option<RuleStyle>,
@@ -115,6 +119,9 @@ fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error
     let mut config = Config::load(args.config.as_deref())?;
     if let Some(theme) = args.theme {
         config.theme = theme;
+    }
+    if let Some(icons) = args.icons {
+        config.icons = icons;
     }
     if let Some(rule_style) = args.rule_style {
         config.rule_style = rule_style;

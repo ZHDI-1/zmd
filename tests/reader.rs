@@ -1936,3 +1936,34 @@ flowchart TB
     let text: String = rows.iter().flatten().map(|s| s.text.as_str()).collect();
     assert!(text.contains("Start") && text.contains("Alt") && text.contains("End"), "{text}");
 }
+
+#[test]
+fn nerd_icons_are_default_and_fallbacks_work() {
+    let default_cfg = Config::default();
+    assert_eq!(default_cfg.icons, zmd::config::Icons::Nerd);
+    for callout in zmd::document::CALLOUTS {
+        assert_eq!(
+            text::width(callout.nerd),
+            1,
+            "Nerd Font callout icon for {} must occupy 1 cell",
+            callout.name
+        );
+    }
+    let md = "> [!TIP] Use Nerd Font\n> Default icon mode.\n";
+    let nerd_out = headless(md.into(), 80, &default_cfg);
+    assert!(nerd_out.contains("󰌶 Use Nerd Font"), "{nerd_out}");
+
+    let unicode_cfg = Config {
+        icons: zmd::config::Icons::Unicode,
+        ..Config::default()
+    };
+    let unicode_out = headless(md.into(), 80, &unicode_cfg);
+    assert!(unicode_out.contains("★ Use Nerd Font"), "{unicode_out}");
+
+    let ascii_cfg = Config {
+        icons: zmd::config::Icons::Ascii,
+        ..Config::default()
+    };
+    let ascii_out = headless(md.into(), 80, &ascii_cfg);
+    assert!(ascii_out.contains("+ Use Nerd Font"), "{ascii_out}");
+}
