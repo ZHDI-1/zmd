@@ -1,17 +1,23 @@
 use std::{
+    ffi::OsString,
     fs,
     io::{self, IsTerminal, Read, Write},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use zmd::{
     app::{self, App},
-    config::{Config, Osc66, Theme},
-    navigation::{self, Positions},
+    config::{
+        Alignment, CardStyle, CodeLinks, Config, ListSpacing, Osc66, RuleStyle, TableBorder,
+        TableStyle, Theme,
+    },
+    navigation::{self, Destination, Positions},
     terminal::{self, Terminal},
+    text::Target,
 };
 
 #[derive(Parser)]
@@ -21,8 +27,20 @@ use zmd::{
     long_about = "Read Markdown in the terminal with Vim navigation, native terminal selection, CJK typography, and pure-text diagrams. Pass a file, a directory, or - for stdin."
 )]
 struct Args {
-    /// Markdown file or directory. Use - to read standard input.
-    path: Option<PathBuf>,
+    /// Markdown or source files, or directories. Use - to read standard input.
+    paths: Vec<PathBuf>,
+
+    /// Open source links in the reader or an editor.
+    #[arg(long, value_enum)]
+    code_links: Option<CodeLinks>,
+
+    /// Base directory for relative links when reading standard input.
+    #[arg(long)]
+    base: Option<PathBuf>,
+
+    /// Editor command for the session.
+    #[arg(long)]
+    editor: Option<String>,
 
     /// Render plain text and exit. Implied when stdout is not a terminal.
     #[arg(long, alias = "plain")]
@@ -48,6 +66,34 @@ struct Args {
     #[arg(long, value_enum)]
     theme: Option<Theme>,
 
+    /// Override the horizontal rule style (tapered, diamond, dot).
+    #[arg(long, value_enum)]
+    rule_style: Option<RuleStyle>,
+
+    /// Override the table rendering mode (auto, grid, cards).
+    #[arg(long, value_enum)]
+    table_style: Option<TableStyle>,
+
+    /// Override the grid table border style (booktabs, minimal, box).
+    #[arg(long, value_enum)]
+    table_border: Option<TableBorder>,
+
+    /// Override the maximum card view width in columns.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(20..=4096))]
+    card_width: Option<u16>,
+
+    /// Override card view horizontal alignment (center, left, full).
+    #[arg(long, value_enum)]
+    card_align: Option<Alignment>,
+
+    /// Override card view style (rule, bands).
+    #[arg(long, value_enum)]
+    card_style: Option<CardStyle>,
+
+    /// Override list item spacing (structural, source, wrapped).
+    #[arg(long, value_enum)]
+    list_spacing: Option<ListSpacing>,
+
     /// Load a specific TOML configuration file.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -55,10 +101,42 @@ struct Args {
     /// Disable live file watching.
     #[arg(long)]
     no_watch: bool,
+
+    /// Disable clean stepped indentation under headings.
+    #[arg(long)]
+    no_section_indent: bool,
+
+    /// Disable 1/8-height top micro-rules before H2/H3 sections.
+    #[arg(long)]
+    no_section_rule: bool,
 }
 
-fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::load(args.config.as_deref())?;
+    if let Some(theme) = args.theme {
+        config.theme = theme;
+    }
+    if let Some(rule_style) = args.rule_style {
+        config.rule_style = rule_style;
+    }
+    if let Some(table_style) = args.table_style {
+        config.table_style = table_style;
+    }
+    if let Some(table_border) = args.table_border {
+        config.table_border = table_border;
+    }
+    if let Some(card_width) = args.card_width {
+        config.card_width = usize::from(card_width);
+    }
+    if let Some(card_align) = args.card_align {
+        config.card_align = card_align;
+    }
+    if let Some(card_style) = args.card_style {
+        config.card_style = card_style;
+    }
+    if let Some(list_spacing) = args.list_spacing {
+        config.list_spacing = list_spacing;
+    }
     if let Some(osc66) = args.osc66 {
         config.osc66 = osc66;
     }
@@ -71,36 +149,48 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.no_watch {
         config.live_reload = false;
     }
-    let mut root = None;
-    let (path, source) = match args.path.as_deref() {
+    if args.no_section_indent {
+        config.section_indent = false;
+    }
+    if args.no_section_rule {
+        config.section_rule = false;
+    }
+    if let Some(mode) = args.code_links {
+        config.code_links = mode;
+    }
+    if let Some(editor) = args.editor {
+        config.editor = Some(editor);
+    }
+    let cwd = std::env::current_dir()?;
+    let mut targets = args
+        .paths
+        .iter()
+        .map(|path| input_target(path, &cwd))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (input, root) = match targets.first_mut() {
         None if io::stdin().is_terminal() => {
-            return Err(
-                "pass a Markdown file, a directory, or pipe Markdown on standard input".into(),
-            );
+            return Err("pass a file, a directory, or pipe Markdown on standard input".into());
         }
-        None => (None, read_stdin()?),
-        Some(path) if path == Path::new("-") => (None, read_stdin()?),
-        Some(path) if path.is_dir() => {
-            let directory = navigation::canonical_path(path);
-            let candidates = navigation::files(&directory);
-            let picked = candidates
-                .iter()
-                .find(|file| {
-                    file.parent() == Some(directory.as_path())
-                        && file
-                            .file_stem()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("README"))
-                })
-                .or(candidates.first());
-            let picked = picked
-                .cloned()
+        None => (None, args.base),
+        Some(target) if target.path == Path::new("-") => (None, args.base),
+        Some(target) if target.path.is_dir() => {
+            let directory = navigation::canonical_path(&target.path);
+            let picked = navigation::directory_readme(&directory)
+                .or_else(|| navigation::files(&directory).into_iter().next())
                 .ok_or_else(|| format!("{} has no Markdown files", directory.display()))?;
-            let source = read_file(&picked)?;
-            root = Some(directory);
-            (Some(picked), source)
+            target.path = picked;
+            (Some(&*target), Some(directory))
         }
-        Some(path) => (Some(path.to_path_buf()), read_file(path)?),
+        Some(target) => (Some(&*target), None),
     };
+    let path = input.map(|input| input.path.clone());
+    let source = if let Some(path) = &path {
+        read_file(path)?
+    } else {
+        read_stdin()?
+    };
+    let range = input.and_then(|target| target.range.clone());
+    let fragment = input.and_then(|target| target.fragment.as_deref());
     if args.headless
         || args.width.is_some()
         || !io::stdout().is_terminal()
@@ -116,23 +206,41 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     .map(|(width, _)| usize::from(width))
             })
             .unwrap_or(80);
-        let result = app::headless(source, width.clamp(1, 4096), &config);
-        if let Err(error) = io::stdout().lock().write_all(result.as_bytes())
+        let width = width.clamp(1, 4096);
+        let mut writer = io::BufWriter::new(io::stdout().lock());
+        let result = if path.as_deref().is_none_or(navigation::markdown_path) {
+            app::write_headless(source, width, &config, &mut writer)
+        } else {
+            let doc = App::parse_input(source, path.as_deref(), range, &config);
+            app::write_headless_document(&doc, width, &config, &mut writer)
+        };
+        if let Err(error) = result.and_then(|()| writer.flush())
             && error.kind() != io::ErrorKind::BrokenPipe
         {
             return Err(error.into());
         }
         return Ok(());
     }
+    let doc = App::parse_input(source, path.as_deref(), None, &config);
+    terminal::install_signal_handlers()?;
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        terminal::panic_teardown();
+        default_panic(info);
+    }));
     let mut terminal = Terminal::new(config.mouse_capture)?;
     let (capabilities, input) =
         terminal::probe(config.osc66, Duration::from_millis(config.probe_timeout_ms));
+    if let Some(signal) = terminal::pending_signal() {
+        let _ = terminal.suspend();
+        terminal::reraise(signal);
+    }
     if capabilities.enhanced_keys {
         terminal.enable_enhanced_keys()?;
     }
     let (width, height) = crossterm::terminal::size()?;
-    let mut app = App::new(
-        source,
+    let mut app = App::from_document(
+        doc,
         path,
         root,
         config,
@@ -143,12 +251,36 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(theme) = args.theme {
         app.override_theme(theme);
     }
+    let line = match start {
+        Some(Start::Line(line)) => Some(line),
+        _ => fragment
+            .and_then(|value| navigation::anchor_line(&app.doc, value))
+            .or_else(|| range.as_ref().map(|range| *range.start())),
+    };
+    if let Some(line) = line {
+        app.start_at(line, range);
+    } else if let Some(fragment) = fragment {
+        app.start_at_anchor(fragment);
+    }
+    if let Some(Start::Pattern(pattern)) = start {
+        app.start_search(&pattern);
+    }
+    if !targets.is_empty() {
+        app.set_session_files(
+            targets
+                .iter()
+                .filter(|target| target.path != Path::new("-"))
+                .map(|target| target.path.clone())
+                .collect(),
+        );
+    }
     app::run(app, terminal, &input)?;
     Ok(())
 }
 
 fn read_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()).into())
+    navigation::read_regular_file(path, navigation::MAX_DOCUMENT_BYTES)
+        .map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
 fn read_stdin() -> io::Result<String> {
@@ -157,10 +289,116 @@ fn read_stdin() -> io::Result<String> {
     Ok(input)
 }
 
+struct InputTarget {
+    path: PathBuf,
+    fragment: Option<String>,
+    range: Option<RangeInclusive<usize>>,
+}
+
+fn input_target(path: &Path, cwd: &Path) -> Result<InputTarget, String> {
+    let literal = || InputTarget {
+        path: path.to_path_buf(),
+        fragment: None,
+        range: None,
+    };
+    if path.exists() || path == Path::new("-") {
+        return Ok(literal());
+    }
+    let Some(raw) = path.to_str() else {
+        return Ok(literal());
+    };
+    match navigation::destination_with_mode(
+        &Target::Link(raw.into()),
+        None,
+        Some(cwd),
+        &[],
+        CodeLinks::Reader,
+    ) {
+        Destination::Document(path, fragment) => Ok(InputTarget {
+            path,
+            fragment,
+            range: None,
+        }),
+        Destination::Source(path, range) => Ok(InputTarget {
+            path,
+            fragment: None,
+            range,
+        }),
+        Destination::Directory(path) | Destination::File(path) => Ok(InputTarget {
+            path,
+            fragment: None,
+            range: None,
+        }),
+        Destination::Unsupported
+            if raw
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) =>
+        {
+            Err(format!("Unsupported file URI: {raw}"))
+        }
+        _ => Ok(literal()),
+    }
+}
+
+enum Start {
+    Line(usize),
+    Pattern(String),
+}
+
+fn extract_start() -> (Vec<OsString>, Option<Start>) {
+    let mut args = std::env::args_os();
+    let mut parsed: Vec<_> = args.next().into_iter().collect();
+    let mut start = None;
+    let command = Args::command();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            parsed.push(arg);
+            parsed.extend(args);
+            break;
+        }
+        if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix('+')) {
+            if let Some(pattern) = value.strip_prefix('/') {
+                start = Some(Start::Pattern(pattern.into()));
+                continue;
+            }
+            if let Ok(line) = value.parse::<usize>() {
+                start = Some(Start::Line(line));
+                continue;
+            }
+        }
+        let takes_value = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--"))
+            .is_some_and(|option| {
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some(option) && arg.get_action().takes_values())
+            });
+        parsed.push(arg);
+        if takes_value {
+            parsed.extend(args.next());
+        }
+    }
+    (parsed, start)
+}
+
 fn main() -> ExitCode {
-    match run(Args::parse()) {
+    let (args, start) = extract_start();
+    let args = match Args::try_parse_from(args) {
+        Ok(args) => args,
+        Err(error) => {
+            if error.use_stderr() {
+                eprint!("{}", zmd::text::safe(&error.to_string()).replace('\t', " "));
+            } else {
+                let _ = error.print();
+            }
+            return ExitCode::from(error.exit_code() as u8);
+        }
+    };
+    match run(args, start) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            let error = zmd::text::safe(&error.to_string()).replace(['\n', '\r', '\t'], " ");
             eprintln!("zmd: {error}");
             ExitCode::FAILURE
         }
