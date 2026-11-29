@@ -2,7 +2,7 @@ use std::{collections::HashSet, fs, path::PathBuf};
 
 use zmd::{
     app::{Action, App, headless},
-    config::{Config, Frontmatter, ReadingStyle, Separators, TableBorder, TableStyle, Theme},
+    config::{Config, Frontmatter, Separators, TableBorder, TableStyle, Theme},
     diagram,
     document::{CALLOUTS, Document, FoldKind, FoldState, Kind},
     layout::{self, CopyLine, Cursor, HighlightCache, LayoutOptions, Line, Selection},
@@ -213,11 +213,7 @@ fn clean_reading_uses_spacing_and_classic_keeps_bands() {
         ..Config::default()
     };
     let rendered = layout(&doc, &FoldState::default(), &org_clean, 80);
-    assert!(
-        rendered
-            .iter()
-            .all(|line| line.cap.is_none() && line.surface.is_none())
-    );
+    assert!(rendered.iter().all(|line| line.surface.is_none()));
     let quote = rendered
         .iter()
         .position(|line| line_text(line).contains("Quoted text"))
@@ -228,18 +224,6 @@ fn clean_reading_uses_spacing_and_classic_keeps_bands() {
         .find(|line| line_text(line).contains("Nested text"))
         .unwrap();
     assert_eq!(line_text(nested).matches('│').count(), 1);
-    let classic = Config {
-        org_indent: true,
-        reading_style: ReadingStyle::Classic,
-        ..Config::default()
-    };
-    let classic = layout(&doc, &FoldState::default(), &classic, 80);
-    assert_eq!(classic.iter().filter(|line| line.cap.is_some()).count(), 4);
-    let nested = classic
-        .iter()
-        .find(|line| line_text(line).contains("Nested text"))
-        .unwrap();
-    assert_eq!(line_text(nested).matches('│').count(), 2);
 }
 
 #[test]
@@ -1498,20 +1482,39 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
     assert!(er_text.contains("║") && er_text.contains("◯⋔"), "{er_text}");
     assert!(!er_text.contains('▸'), "ER outline must not turn cardinality into ▸:\n{er_text}");
 
-    // L2: Classic left-aligned cards share Classic margin (1 col at width 52).
-    let classic_card = headless(
+    // L2: Left-aligned cards share document margin (2 cols at width 52, 1 col at width 32).
+    let left_card = headless(
         "A\n\n|k|\n|-|\n|v|\n".into(),
         52,
         &Config {
-            reading_style: ReadingStyle::Classic,
+            alignment: Alignment::Left,
             table_style: TableStyle::Cards,
             card_align: Alignment::Left,
             ..Config::default()
         },
     );
-    let cc_rows: Vec<_> = classic_card.lines().collect();
-    assert_eq!(cc_rows[0], " A", "{cc_rows:#?}");
-    assert!(cc_rows[2].starts_with(" ▤"), "Classic card must align at col 1: {cc_rows:#?}");
+    let lc_rows: Vec<_> = left_card.lines().collect();
+    assert_eq!(lc_rows[0], "  A", "{lc_rows:#?}");
+    assert!(
+        lc_rows[2].starts_with("  ▤"),
+        "Left card must align at col 2: {lc_rows:#?}"
+    );
+    let narrow_card = headless(
+        "A\n\n|k|\n|-|\n|v|\n".into(),
+        32,
+        &Config {
+            alignment: Alignment::Left,
+            table_style: TableStyle::Cards,
+            card_align: Alignment::Left,
+            ..Config::default()
+        },
+    );
+    let nc_rows: Vec<_> = narrow_card.lines().collect();
+    assert_eq!(nc_rows[0], " A", "{nc_rows:#?}");
+    assert!(
+        nc_rows[2].starts_with(" ▤"),
+        "Narrow left card must align at col 1: {nc_rows:#?}"
+    );
 
     // L3: Quoted H2 never receives a top-level micro-rule ▔.
     let quoted_h2 = headless("a\n\n> ## b\n".into(), 52, &Config::default());

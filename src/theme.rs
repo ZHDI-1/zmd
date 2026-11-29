@@ -44,7 +44,6 @@ pub enum Surface {
     CardAlt,
     CardBand,
     Folded,
-    Heading(u8),
     Callout(u8),
     Popup,
     Selected,
@@ -267,7 +266,6 @@ impl Palette {
             ),
             Surface::Header => mix(self.bg, self.accents[1], if self.light { 0.08 } else { 0.12 }),
             Surface::Popup => mix(self.bg, self.muted, if self.light { 0.05 } else { 0.07 }),
-            Surface::Heading(level) => mix(self.bg, self.accent(level), 0.10),
             Surface::Callout(slot) => mix(
                 self.bg,
                 self.accents[usize::from(slot) % 6],
