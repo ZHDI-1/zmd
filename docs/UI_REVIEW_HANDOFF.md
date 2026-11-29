@@ -11,6 +11,7 @@
   - 全景测试样本文件：[docs/UI_SPECIMEN.md](UI_SPECIMEN.md)（一次性展示正文全部特殊符号与交互式 UI Chrome）。
 - **本轮已落地**：
   - **Nerd Font 默认化**：`Config::default().icons` 已从 `Unicode` 提升为 **`Icons::Nerd`**，新增 `--icons <nerd|unicode|ascii>` CLI 参数（[src/config.rs](../src/config.rs)、[src/main.rs](../src/main.rs)），`Unicode` / `Ascii` 保留为可选回退。
+  - **已彻底移除历史 `Classic` 阅读风格**：清理了 `ReadingStyle` 枚举、`reading_style` 配置项、`Surface::Heading`、`Line::cap` 及全部 13 处 `clean/classic` 分支，全仓统一收敛到 Clean 排版体系，后续 UI 打磨零历史包袱。
   - **UI 评审套件升级**：[tools/ui_review.py](../tools/ui_review.py) 已集成 **Mono Nerd Font（默认）+ Normal Nerd Font（`--font normal`）+ 霞鹜新致宋屏幕阅读版（`LXGW Neo ZhiSong Screen`）** 字体栈，并内置 `librsvg + cairo` / `rsvg-convert` 2× HiDPI PNG 自动光栅化。
   - **可复现字体与评审图脚本**：
     - [tools/install_nerdfonts.sh](../tools/install_nerdfonts.sh)（自动识别 macOS `~/Library/Fonts` 与 Linux `~/.local/share/fonts/NerdFonts`）

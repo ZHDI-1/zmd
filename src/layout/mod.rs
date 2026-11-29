@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub use code::HighlightCache;
 
 use crate::{
-    config::{Alignment, CodeWidth, Config, Frontmatter, ListSpacing, ReadingStyle, RuleStyle},
+    config::{Alignment, CodeWidth, Config, Frontmatter, ListSpacing, RuleStyle},
     diagram,
     document::{Block, BlockId, Document, FoldId, FoldKind, FoldState, Kind, Prefix, SectionId},
     math, terminal,
@@ -57,7 +57,6 @@ pub struct Line {
     pub section: Option<SectionId>,
     pub fold: Option<FoldId>,
     pub surface: Option<Surface>,
-    pub cap: Option<u8>,
     pub table_cards: bool,
     pub large: Option<LargeHeading>,
     pub copy: CopyLine,
@@ -159,9 +158,8 @@ pub struct LayoutOptions<'a> {
     pub revealed_spoilers: Option<&'a HashSet<usize>>,
 }
 
-pub fn document_margins(config: &Config, width: usize) -> usize {
-    let clean = config.reading_style == ReadingStyle::Clean;
-    usize::from(width >= 12) + usize::from(clean && width >= 40)
+pub fn document_margins(width: usize) -> usize {
+    usize::from(width >= 12) + usize::from(width >= 40)
 }
 
 pub fn document_x(config: &Config, width: usize, isolated: bool) -> usize {
@@ -169,7 +167,7 @@ pub fn document_x(config: &Config, width: usize, isolated: bool) -> usize {
         return 0;
     }
     let width = width.max(1);
-    let margins = document_margins(config, width);
+    let margins = document_margins(width);
     let body = if config.alignment == Alignment::Full {
         width.saturating_sub(margins * 2)
     } else {
@@ -362,7 +360,6 @@ fn build_inner<'a>(
             }
             layout.stream_block = layout.stream.is_some() && list.is_none();
             let context = layout.context(doc, id, block, false);
-            let clean = options.config.reading_style == ReadingStyle::Clean;
             let is_frontmatter = block
                 .fold
                 .is_some_and(|fid| doc.folds[fid].kind == FoldKind::Frontmatter);
@@ -376,10 +373,7 @@ fn build_inner<'a>(
                     .as_ref()
                     .is_none_or(|stream| !stream.has_lines)
             {
-                usize::from(
-                    clean
-                        && (matches!(block.kind, Kind::Heading { level: 1, .. }) || is_frontmatter),
-                )
+                usize::from(matches!(block.kind, Kind::Heading { level: 1, .. }) || is_frontmatter)
             } else if let Some(pid) = prev_block {
                 let prev = &doc.blocks[pid];
                 let prev_folded = prev.fold.is_some_and(|fid| unavailable[fid]);
@@ -405,8 +399,7 @@ fn build_inner<'a>(
                         |line| line.table_cards,
                     );
                 if prev_folded {
-                    if clean
-                        && matches!(block.kind, Kind::Heading { level: 1 | 2, .. })
+                    if matches!(block.kind, Kind::Heading { level: 1 | 2, .. })
                         && !matches!(prev.kind, Kind::Heading { .. })
                     {
                         2
@@ -416,7 +409,7 @@ fn build_inner<'a>(
                 } else if let Kind::Heading { level: pl, .. } = prev.kind {
                     if let Kind::Heading { level: cl, .. } = block.kind {
                         if cl <= pl {
-                            if clean && cl <= 2 { 2 } else { 1 }
+                            if cl <= 2 { 2 } else { 1 }
                         } else if pl <= 4 {
                             1
                         } else {
@@ -431,7 +424,6 @@ fn build_inner<'a>(
                     1
                 } else {
                     let prev_after = if prev_card_table
-                        && clean
                         && !matches!(block.kind, Kind::Rule | Kind::Heading { .. })
                     {
                         2
@@ -448,9 +440,9 @@ fn build_inner<'a>(
                         0
                     };
                     let curr_before = match block.kind {
-                        Kind::Heading { level: 1 | 2, .. } if clean => 2,
+                        Kind::Heading { level: 1 | 2, .. } => 2,
                         Kind::Heading { .. } | Kind::Rule => 1,
-                        _ if clean && is_card_block => 1,
+                        _ if is_card_block => 1,
                         _ if block.separated => 1,
                         _ => 0,
                     };
@@ -479,8 +471,7 @@ fn build_inner<'a>(
                     .take_while(|(a, b)| a == b)
                     .count()
             });
-            let micro_rule_width = if clean
-                && options.config.section_rule
+            let micro_rule_width = if options.config.section_rule
                 && shared_containers == 0
                 && block.container_path.is_empty()
                 && block.prefixes.is_empty()
@@ -509,12 +500,10 @@ fn build_inner<'a>(
                 if shared_containers == 0 {
                     empty.width = 0;
                     empty.surface = None;
-                    if clean || empty.prefix.iter().all(|g| g.text.trim().is_empty()) {
-                        empty.prefix.clear();
-                        empty.prefix_surfaces.clear();
-                        empty.container_ends.clear();
-                        empty.x = 0;
-                    }
+                    empty.prefix.clear();
+                    empty.prefix_surfaces.clear();
+                    empty.container_ends.clear();
+                    empty.x = 0;
                 } else {
                     trim_blank_to_containers(&mut empty, shared_containers);
                 }
@@ -753,10 +742,7 @@ fn apply_list_spacing(doc: &Document, lines: &mut Vec<Line>, mode: ListSpacing) 
 }
 
 fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: usize) -> usize {
-    if config.org_indent
-        || config.reading_style != ReadingStyle::Clean
-        || !config.section_indent
-    {
+    if config.org_indent || !config.section_indent {
         return 0;
     }
     let Some(section) = block.section else {
@@ -787,9 +773,8 @@ fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: 
 impl Layout<'_> {
     fn context(&self, doc: &Document, id: usize, block: &Block, isolated: bool) -> LineContext {
         let config = self.options.config;
-        let clean = config.reading_style == ReadingStyle::Clean;
         let width = self.options.width.max(1);
-        let margins = document_margins(config, width);
+        let margins = document_margins(width);
         let body = if config.alignment == Alignment::Full {
             width.saturating_sub(margins * 2)
         } else {
@@ -849,19 +834,19 @@ impl Layout<'_> {
                     .map_or(1, |section| doc.sections[section].level);
                 let indent = config.indent_width.max(1);
                 let max = budget.saturating_sub(8) / indent;
-                let guide = if clean && matches!(block.kind, Kind::Heading { .. }) {
+                let guide = if matches!(block.kind, Kind::Heading { .. }) {
                     let n = usize::from(level.saturating_sub(2)).min(max);
                     " ".repeat(n * indent)
                 } else {
                     let n = usize::from(level.saturating_sub(1)).min(max);
-                    if clean && n > 0 {
+                    if n > 0 {
                         format!(
                             "{}│{}",
                             " ".repeat((n - 1) * indent),
                             " ".repeat(indent - 1)
                         )
                     } else {
-                        format!("│{}", " ".repeat(indent - 1)).repeat(n)
+                        String::new()
                     }
                 };
                 if !guide.is_empty() {
@@ -904,20 +889,21 @@ impl Layout<'_> {
                 let (first_text, next_text, role, is_container) = match item {
                     Prefix::Quote => {
                         quoted = true;
-                        let rail = if clean { "▎ " } else { "▋ " };
-                        let role = if clean { Role::Rule } else { Role::Guide };
-                        (rail.to_owned(), rail.to_owned(), role, true)
+                        ("▎ ".to_owned(), "▎ ".to_owned(), Role::Rule, true)
                     }
                     Prefix::Callout(slot) => {
                         quoted = false;
                         surface = Some(Surface::Callout(*slot));
-                        let rail = if clean { "┃   " } else { "▋ " };
-                        (rail.to_owned(), rail.to_owned(), Role::Callout(*slot), true)
+                        (
+                            "┃   ".to_owned(),
+                            "┃   ".to_owned(),
+                            Role::Callout(*slot),
+                            true,
+                        )
                     }
                     Prefix::Description => ("  ".into(), "  ".into(), Role::Guide, false),
                     Prefix::List(marker) => {
                         if !list_indented
-                            && clean
                             && config.section_indent
                             && !config.org_indent
                             && budget >= 40
@@ -989,7 +975,6 @@ impl Layout<'_> {
         folds: &FoldState,
         syntax: &mut HighlightCache,
     ) -> io::Result<()> {
-        let clean = self.options.config.reading_style == ReadingStyle::Clean;
         let badge = block.fold.and_then(|id| {
             let fold = &doc.folds[id];
             let closed = folds.0.get(&fold.key).copied().unwrap_or_else(|| {
@@ -1075,60 +1060,38 @@ impl Layout<'_> {
             Kind::Rule => self.rule(ctx),
             Kind::Summary { title, callout } => {
                 let mut spans = Vec::new();
-                let mut surface = if badge.is_some() {
-                    Some(Surface::Folded)
-                } else {
-                    (!clean).then_some(Surface::Header)
-                };
+                let mut surface = badge.is_some().then_some(Surface::Folded);
                 let role = if let Some(callout) = callout {
                     let role = Role::Callout(callout.color);
-                    let rail = if clean { "┃" } else { "▋" };
                     let icon = if badge.is_some() {
                         "▶"
                     } else {
                         callout.icon(self.options.config.icons)
                     };
-                    spans.push(Span::decoration(format!("{rail} {icon} "), role));
+                    spans.push(Span::decoration(format!("┃ {icon} "), role));
                     if badge.is_none() {
                         surface = Some(Surface::Callout(callout.color));
                     }
                     role
                 } else {
-                    let mark = if badge.is_some() {
-                        "▶ "
-                    } else if clean {
-                        "▾ "
-                    } else if block
-                        .fold
-                        .is_some_and(|id| doc.folds[id].kind == FoldKind::Frontmatter)
-                    {
-                        "╭─ "
-                    } else {
-                        "⌄ "
-                    };
+                    let mark = if badge.is_some() { "▶ " } else { "▾ " };
                     let mut dec = Span::decoration(
                         mark,
                         if badge.is_some() {
                             Role::Link
-                        } else if clean {
-                            Role::Muted
                         } else {
-                            Role::Link
+                            Role::Muted
                         },
                     );
                     dec.style.bold = badge.is_some();
                     spans.push(dec);
-                    if clean {
-                        if block
-                            .fold
-                            .is_some_and(|id| doc.folds[id].kind == FoldKind::Frontmatter)
-                        {
-                            Role::Muted
-                        } else {
-                            Role::Text
-                        }
+                    if block
+                        .fold
+                        .is_some_and(|id| doc.folds[id].kind == FoldKind::Frontmatter)
+                    {
+                        Role::Muted
                     } else {
-                        Role::Link
+                        Role::Text
                     }
                 };
                 spans.extend(title.iter().cloned().map(|mut span| {
@@ -1402,11 +1365,9 @@ impl Layout<'_> {
     }
 
     fn properties(&mut self, ctx: &LineContext, values: &[(String, String, usize)]) {
-        let clean = self.options.config.reading_style == ReadingStyle::Clean;
-        let surface = (!clean).then_some(Surface::Code);
         let mut row = ctx.clone();
         row.width = row.width.min(74);
-        if clean && row.limit() > 4 {
+        if row.limit() > 4 {
             let rail = text::glyphs(&[Span::decoration("│ ", Role::Guide)], false);
             row.first_surfaces
                 .resize(row.first_surfaces.len() + rail.len(), row.surface);
@@ -1426,7 +1387,7 @@ impl Layout<'_> {
             let at = self.lines.len();
             let label = Span::styled(format!("{key}:"), Role::Muted);
             if stacked {
-                self.prose(&row, &[label], surface, None);
+                self.prose(&row, &[label], None, None);
             }
             let mut field = row.clone();
             let indent = if stacked { 2 } else { key_width + 3 };
@@ -1457,7 +1418,7 @@ impl Layout<'_> {
                         context.first.clone_from(&context.continuation);
                     }
                 }
-                self.prose(&context, &[Span::new(line)], surface, None);
+                self.prose(&context, &[Span::new(line)], None, None);
             }
             for line in &mut self.lines[at..] {
                 line.source = *source;
@@ -1509,7 +1470,6 @@ impl Layout<'_> {
     }
 
     fn heading(&mut self, ctx: &LineContext, title: &[Span], level: u8, badge: Option<&str>) {
-        let clean = self.options.config.reading_style == ReadingStyle::Clean;
         let scaled = self.options.osc66
             && level <= self.options.config.osc66_levels
             && ctx.limit() >= 8
@@ -1519,28 +1479,24 @@ impl Layout<'_> {
             && (title.iter().map(|span| span.text.len()).sum::<usize>()
                 <= terminal::MAX_OSC66_TEXT_BYTES
                 || terminal::osc66_clusters_fit(&text::plain(title)));
-        let role = if clean && level >= 6 {
+        let role = if level >= 6 {
             Role::Muted
         } else {
             Role::Heading(level)
         };
-        let band = (!clean && level <= 2).then_some(Surface::Heading(level));
         let mut title = title.to_vec();
         for span in &mut title {
             if span.style.role == Role::Text {
                 span.style.role = role;
             }
             span.style.bold = true;
-            if clean && level >= 6 {
+            if level >= 6 {
                 span.style.italic = true;
-            }
-            if !clean && level == 3 && !scaled {
-                span.style.underline = true;
             }
         }
         if scaled {
             let start = self.lines.len();
-            self.prose(ctx, &title, band, Some(ctx.limit() / 2));
+            self.prose(ctx, &title, None, Some(ctx.limit() / 2));
             let headings: Vec<_> = self.lines.drain(start..).collect();
             for mut line in headings {
                 let mut second = line.clone();
@@ -1556,7 +1512,7 @@ impl Layout<'_> {
                 line.decorate(badge.trim_start(), Role::Link);
                 self.lines.push(line);
             }
-        } else if clean {
+        } else {
             let mut context = ctx.clone();
             let mark = if badge.is_some() {
                 "▶ "
@@ -1589,69 +1545,6 @@ impl Layout<'_> {
                 let mut rule = ctx.line(false);
                 rule.decorate("─".repeat(ctx.limit()), Role::Guide);
                 self.lines.push(rule);
-            }
-        } else {
-            let mut context = ctx.clone();
-            let mark = if badge.is_some() {
-                "▶ "
-            } else {
-                ["▌ ", "╸ ", "▪ ", "╴ ", "│ ", "╎ "][usize::from(level.saturating_sub(1)).min(5)]
-            };
-            if ctx.limit() > text::width(mark) + 1 {
-                context.first.extend(text::glyphs(
-                    &[Span::decoration(
-                        mark,
-                        if badge.is_some() { Role::Link } else { role },
-                    )],
-                    false,
-                ));
-                context.continuation.extend(text::glyphs(
-                    &[Span::decoration(" ".repeat(text::width(mark)), Role::Guide)],
-                    false,
-                ));
-            }
-            if let Some(badge) = badge {
-                title.push(Span::decoration("  ···  ", Role::Rule));
-                let mut pill = Span::decoration(badge, Role::Link);
-                pill.style.bold = true;
-                title.push(pill);
-            }
-            let start = self.lines.len();
-            self.prose(
-                &context,
-                &title,
-                if badge.is_some() {
-                    Some(Surface::Folded)
-                } else {
-                    band
-                },
-                None,
-            );
-            if band.is_some() && badge.is_none() {
-                let mut body = self.lines.split_off(start);
-                let prefix: usize = ctx.first.iter().map(|g| g.width()).sum();
-                let band_width = body
-                    .iter()
-                    .map(|line| {
-                        line.prefix.iter().map(|g| g.width()).sum::<usize>() + line.content_width()
-                    })
-                    .max()
-                    .unwrap_or(prefix)
-                    .saturating_add(2)
-                    .min(ctx.width);
-                for line in &mut body {
-                    line.width = band_width;
-                }
-                for (before, symbol) in [(true, "▄"), (false, "▀")] {
-                    let mut cap = ctx.line(before);
-                    cap.width = band_width;
-                    cap.cap = Some(level);
-                    cap.decorate(symbol.repeat(band_width.saturating_sub(prefix)), role);
-                    self.lines.push(cap);
-                    if before {
-                        self.lines.append(&mut body);
-                    }
-                }
             }
         }
     }
@@ -1692,25 +1585,15 @@ impl Layout<'_> {
         let count = code.split('\n').count();
         let count = format!("{count} {}", if count == 1 { "line" } else { "lines" });
         let mut line = ctx.line(true);
-        let clean = self.options.config.reading_style == ReadingStyle::Clean;
-        line.surface = Some(if clean {
-            Surface::CodeHeader
-        } else {
-            Surface::Header
-        });
+        line.surface = Some(Surface::CodeHeader);
         let inner_pad = usize::from(ctx.limit() > 4);
         if inner_pad > 0 {
             line.prefix
                 .extend(text::glyphs(&[Span::decoration(" ", Role::Guide)], false));
         }
         let limit = ctx.limit().saturating_sub(inner_pad * 2).max(1);
-        let tag = if clean {
-            lang.to_owned()
-        } else {
-            format!("▎ {lang}")
-        };
-        line.decorate(&tag, if clean { Role::Link } else { Role::Link });
-        let remaining = limit.saturating_sub(text::width(&tag));
+        line.decorate(lang, Role::Link);
+        let remaining = limit.saturating_sub(text::width(lang));
         if remaining > text::width(&count) + 2 {
             let detail_room = remaining - text::width(&count) - 2;
             if !file.is_empty() && detail_room > 3 {
@@ -1735,7 +1618,7 @@ impl Layout<'_> {
             return ctx.clone();
         }
         let pane = self.options.width.max(1);
-        let margins = document_margins(config, pane);
+        let margins = document_margins(pane);
         let body = if config.alignment == Alignment::Full {
             pane.saturating_sub(margins * 2)
         } else {
@@ -1812,7 +1695,7 @@ impl Layout<'_> {
         }
 
         let pane = self.options.width.max(1);
-        let margins = document_margins(config, pane);
+        let margins = document_margins(pane);
         let max_avail = ctx.width;
         let body = if config.alignment == Alignment::Full {
             pane.saturating_sub(margins * 2)

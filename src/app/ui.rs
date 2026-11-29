@@ -8,7 +8,6 @@ use crossterm::style::Color;
 
 use super::{App, Overlay, PromptKind, View};
 use crate::{
-    config::ReadingStyle,
     layout::{LargeHeading, Line},
     navigation::{self, Destination},
     terminal::{self, ColorMode, Row, position},
@@ -125,13 +124,7 @@ struct Ink {
 }
 
 impl Ink {
-    fn new(
-        app: &App,
-        style: Style,
-        surface: Option<Surface>,
-        focused: bool,
-        cap: Option<u8>,
-    ) -> Self {
+    fn new(app: &App, style: Style, surface: Option<Surface>, focused: bool) -> Self {
         let mode = app.capabilities.color;
         if mode == ColorMode::None {
             return Self {
@@ -142,17 +135,7 @@ impl Ink {
             };
         }
         let bg = surface.map_or(app.palette.bg, |surface| app.palette.surface(surface));
-        let fg = cap.map_or_else(
-            || app.palette.foreground(style.role, surface, focused),
-            |level| {
-                let band = app.palette.surface(Surface::Heading(level));
-                if band == Color::Reset {
-                    app.palette.foreground(style.role, None, focused)
-                } else {
-                    band
-                }
-            },
-        );
+        let fg = app.palette.foreground(style.role, surface, focused);
         Self {
             colors: (fg, bg),
             style,
@@ -199,7 +182,7 @@ fn label(
     out.push_str(&position(start.0, start.1));
     let value = text::safe(value).replace(['\n', '\t'], " ");
     let clipped = text::clip(&value, width);
-    let ink = Ink::new(app, Style::role(role), surface, true, None);
+    let ink = Ink::new(app, Style::role(role), surface, true);
     ink.write(out);
     let fill = ink.colors.1 != Color::Reset || ink.reverse;
     if surface.is_some() && !fill {
@@ -265,7 +248,6 @@ struct Paint<'a> {
     block: Option<usize>,
     hyperlink: bool,
     focused: bool,
-    cap: Option<u8>,
 }
 
 impl<'a> Paint<'a> {
@@ -279,7 +261,6 @@ impl<'a> Paint<'a> {
             block: line.block,
             hyperlink: false,
             focused,
-            cap: line.cap,
         }
     }
 
@@ -288,7 +269,7 @@ impl<'a> Paint<'a> {
             return;
         }
         self.semantic = Some((style, surface));
-        let ink = Ink::new(self.app, style, surface, self.focused, self.cap);
+        let ink = Ink::new(self.app, style, surface, self.focused);
         if self.ink != Some(ink) {
             ink.write(self.output);
             self.ink = Some(ink);
@@ -373,14 +354,14 @@ fn label_styled(
         }
         let cleaned = text::safe(raw).replace(['\n', '\t'], " ");
         let clipped = text::clip(&cleaned, width - used);
-        let ink = Ink::new(app, style, surface, true, None);
+        let ink = Ink::new(app, style, surface, true);
         last_bg = ink.colors.1;
         ink.write(out);
         out.push_str(clipped);
         used += text::width(clipped);
     }
     if used < width && surface.is_some() && last_bg != Color::Reset {
-        let ink = Ink::new(app, Style::default(), surface, true, None);
+        let ink = Ink::new(app, Style::default(), surface, true);
         ink.write(out);
         out.push_str(&" ".repeat(width - used));
     }
@@ -388,14 +369,12 @@ fn label_styled(
 
 fn marker(app: &App, y: usize, x: usize, selected: bool, row: &mut Row) {
     if selected && x > app.sidebar_width() {
-        let clean = app.config.reading_style == ReadingStyle::Clean;
-        let marker = if clean { "▏" } else { "▸" };
-        let col = if clean && x >= app.sidebar_width() + 2 {
+        let col = if x >= app.sidebar_width() + 2 {
             x - 2
         } else {
             x - 1
         };
-        label(&mut row.base, app, (col, y), 1, marker, Role::Link, None);
+        label(&mut row.base, app, (col, y), 1, "▏", Role::Link, None);
     }
 }
 
@@ -471,7 +450,7 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
                 .iter()
                 .find(|glyph| glyph.copy.is_some())
                 .map_or_else(|| Style::role(Role::Heading(level)), |glyph| glyph.style);
-            Ink::new(app, style, surface, focus, None).write(&mut sequence);
+            Ink::new(app, style, surface, focus).write(&mut sequence);
             for (_, code) in runs {
                 sequence.push_str(&code);
             }
@@ -730,17 +709,11 @@ fn context_hint(app: &App) -> &'static str {
         Some(Kind::Code { .. }) => "R Raw · za Fold",
         Some(Kind::Diagram { .. }) => "Enter Zoom · s Source · za Fold",
         Some(Kind::Math { .. }) => "s Source · za Fold",
-        _ if app.config.reading_style == ReadingStyle::Classic
-            && app.active_line().fold.is_some() =>
-        {
-            "Tab Fold"
-        }
         _ => "",
     }
 }
 
 fn footer(app: &App, row: &mut Row, y: usize) {
-    let clean = app.config.reading_style == ReadingStyle::Clean;
     let detail_text = || {
         if app.status.is_empty() {
             app.automatic_preview()
@@ -815,7 +788,7 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             "Esc Return ".into(),
             true,
         ),
-        _ if clean => {
+        _ => {
             let mode = if app.focus { " FOCUS " } else { "" };
             let right = if app.width >= 54 {
                 "/ Find · t Outline · F1 Keys ".into()
@@ -826,21 +799,6 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             };
             let detail = detail_text();
             (mode.into(), detail, right, app.focus)
-        }
-        _ => {
-            let active = app.focus;
-            let mode = if active { " FOCUS " } else { " NORMAL " };
-            let detail = detail_text();
-            let right = if app.width >= 76 {
-                format!("{}  │  t Outline  / Find  F1 Keys ", app.palette.name)
-            } else if app.width >= 62 {
-                "t Outline  / Find  F1 Keys ".into()
-            } else if app.width >= 38 {
-                "/ Find  F1 Keys ".into()
-            } else {
-                "F1 Keys ".into()
-            };
-            (mode.into(), detail, right, active)
         }
     };
     if app.pending_reload.is_some()
@@ -883,7 +841,7 @@ fn footer(app: &App, row: &mut Row, y: usize) {
         Role::Text,
         surface,
     );
-    if clean && right_width > 0 && right.contains("Keys") {
+    if right_width > 0 && right.contains("Keys") {
         let mut key_style = Style::role(Role::Text);
         key_style.bold = true;
         let muted = Style::role(Role::Muted);
@@ -1006,8 +964,7 @@ fn scrollbar(app: &App, rows: &mut [Row], body: Range<usize>) {
     if extent <= visible && app.query.hits.is_empty() {
         return;
     }
-    let clean = app.config.reading_style == ReadingStyle::Clean;
-    let max_grip = if clean { visible.min(3) } else { visible };
+    let max_grip = visible.min(3);
     let grip = (visible * visible / extent).clamp(1, max_grip);
     let start = if extent <= visible {
         0
@@ -1018,7 +975,7 @@ fn scrollbar(app: &App, rows: &mut [Row], body: Range<usize>) {
         let (glyph, role) = if app.query.scrollbar_marks.get(i) == Some(&true) {
             ("▪", Role::Heading(1))
         } else if extent > visible && (start..start + grip).contains(&i) {
-            ("▏", if clean { Role::Guide } else { Role::Muted })
+            ("▏", Role::Guide)
         } else {
             continue;
         };
@@ -1652,7 +1609,7 @@ mod tests {
         );
         for surface in [Surface::Selected, Surface::Found] {
             let mut paint = String::new();
-            Ink::new(&app, Style::default(), Some(surface), true, None).write(&mut paint);
+            Ink::new(&app, Style::default(), Some(surface), true).write(&mut paint);
             assert_eq!(paint, "\x1b[0m\x1b[7m");
         }
         let (rows, _) = frame(&app);

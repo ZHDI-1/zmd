@@ -17,7 +17,6 @@ choices!(Separators, Adaptive, Always, HeaderOnly);
 choices!(TableStyle, Auto, Grid, Cards);
 choices!(TableBorder, Booktabs, Minimal, Box);
 choices!(CardStyle, Rule, Bands);
-choices!(ReadingStyle, Clean, Classic);
 choices!(ListSpacing, Structural, Source, Wrapped);
 choices!(RuleStyle, Tapered, Diamond, Dot);
 choices!(Frontmatter, Open, Closed, Hidden);
@@ -45,7 +44,6 @@ pub struct Config {
     pub section_indent: bool,
     pub section_rule: bool,
     pub indent_width: usize,
-    pub reading_style: ReadingStyle,
     pub list_spacing: ListSpacing,
     pub rule_style: RuleStyle,
     pub pangu: bool,
@@ -93,7 +91,6 @@ impl Default for Config {
             section_indent: true,
             section_rule: true,
             indent_width: 2,
-            reading_style: ReadingStyle::Clean,
             list_spacing: ListSpacing::Structural,
             rule_style: RuleStyle::Tapered,
             pangu: true,

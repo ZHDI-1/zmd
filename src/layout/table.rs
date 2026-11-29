@@ -363,7 +363,7 @@ pub(super) fn render(
     let columns = analyze(table, &glyphs);
     let top_level = block.container_path.is_empty() && block.prefixes.is_empty();
     let pane = layout.options.width.max(1);
-    let margins = super::document_margins(config, pane);
+    let margins = super::document_margins(pane);
     let body = if config.alignment == Alignment::Full {
         pane.saturating_sub(margins * 2)
     } else {
@@ -688,7 +688,7 @@ fn framed(
             .max(1);
         return context;
     }
-    let margins = super::document_margins(config, pane);
+    let margins = super::document_margins(pane);
     let body = if config.alignment == Alignment::Full {
         pane.saturating_sub(margins * 2)
     } else {
@@ -956,7 +956,7 @@ fn card_frame(layout: &Layout, original: &LineContext) -> LineContext {
         .map(|glyph| glyph.width())
         .sum::<usize>();
     let pane = layout.options.width;
-    let margins = super::document_margins(config, pane);
+    let margins = super::document_margins(pane);
     let max_avail = pane.saturating_sub(margins * 2).max(1);
     let target = match config.card_align {
         Alignment::Full => max_avail,

@@ -2,7 +2,7 @@
 
 The review harness runs zmd inside a disposable tmux server. It captures the cells, SGR styles, cursor position, and synchronized repaint bytes. It uses the standard grid heading mode so captures are comparable across machines. The Rust PTY suite separately exercises OSC 66.
 
-The default reading style uses flat headings and a single section guide. Set `reading_style = "classic"` in a zmd config to use heading bands and a guide at each indentation level. `table_row_sep` accepts `adaptive` (the default), `always`, and `header-only`.
+Reading layout uses flat headings with stepped indentation and a single optional org-indent guide. `table_row_sep` accepts `adaptive` (the default), `always`, and `header-only`.
 
 ## Nerd Fonts & PNG rasterization
 
