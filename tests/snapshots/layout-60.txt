@@ -1,69 +1,63 @@
- ╭─ YAML frontmatter
- title  Split panes · 分屏
- tags  - markdown
- - tmux
- ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
- ▰ Typography 排版
- ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
 
- ReadMarkdown 时保留空隙，English words stay together。中文
- （开、闭标点）保持在同一侧。Visit
- https://example.org/docs/tty/width?mode=terminal before
- resizing.
- │
- │ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
- │ ▰ 指南 Guide
- │ ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
- │ ▋ ● Quoted list with enough words to show hanging
- │ ▋   indentation. 用一小段不加空格的中文测试引文里的列表
- │ ▋   换行和左边线。
- │
- │ ┃ ✦ 阅读提示 Tip
- │ ▋ 选择 Unicode 和 Markdown，复制看不见的盘古空隙时会保留
- │ ▋ 原文。
- │ │
- │ │ ▸ 表格 Table
- │ │
- │ │ ▤ Table · card view
- │ │ ╭─ Row 1
- │ │ │ 状态         OK
- │ │ │ 次数         120,300
- │ │ │ 描述 / note  这是没有空格的中文描述并保留单元格内的
- │ │ │              强调。
- │ │ │ reference    /var/data/signals/metrics/2026/reader/
- │ │ │              source.tsv
- │ │ ╭─ Row 2
- │ │ │ 状态         WAIT
- │ │ │ 次数         9,812
- │ │ │ 描述 / note  Markdown keeps choice and counts.
- │ │ │ reference    docs
- │ │
- │ │ ╭─ diff · sample.patch · 2 lines
- │ │ -before text
- │ │ +after text
- │ │
- │ │ ╭─ Mermaid · s · source · 2 lines
- │ │
- │ │
- │ │    ┌──────┐
- │ │    │ 中文 │
- │ │    └──────┘
- │ │        │
- │ │        │parse
- │ │        │
- │ │        ▾
- │ │   ╭────────╮
- │ │   │ Layout │
- │ │   ╰────────╯
- │ │
- │ │
- │ │
- │ │ ╭─ LaTeX · s · source · 1 line
- │ │ ┌───────┐
- │ │ │   α   │
- │ │ │ ───── │=2
- │ │ │   ╭─  │
- │ │ │  √ x  │
- │ │ └───────┘
- │ │
- │ │ ⌄ 折叠细节 Folded detail  ▸ 0 sections · 5 lines
+  ▾ YAML frontmatter
+  │ title:  Split panes · 分屏
+  │ tags:   markdown, tmux
+
+  ▌ Typography 排版
+  ────────────────────────────────────────────────────────
+
+    ReadMarkdown 时保留空隙，English words stay together。
+    中文（开、闭标点）保持在同一侧。Visit
+    https://example.org/docs/tty/width?mode=terminal
+    before resizing.
+
+  ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  ▎ 指南 Guide
+
+    ▎   ● Quoted list with enough words to show hanging
+    ▎     indentation. 用一小段不加空格的中文测试引文里的
+    ▎     列表换行和左边线。
+
+    ┃ ★ 阅读提示 Tip
+    ┃   选择 Unicode 和 Markdown，复制看不见的盘古空隙时会
+    ┃   保留原文。
+
+    ▪ 表格 Table
+
+  ────────────────────────────────────────────────────────
+   状态     次数  描述 / note          reference
+   ━──━  ──────━  ━──────────────────  ━─────────────────
+    OK   120,300  这是没有空格的中文   /var/data/signals/
+                  描述并保留单元格内   metrics/2026/
+                  的强调。             reader/source.tsv
+  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+   WAIT    9,812  Markdown keeps       docs
+                  choice and counts.
+  ────────────────────────────────────────────────────────
+
+       diff  sample.patch                         2 lines
+       -before text
+       +after text
+
+              Mermaid                 2 lines
+                         ┌──────┐
+                         │ 中文 │
+                         └──────┘
+                             │
+                             │
+                           parse
+                             │
+                             ▾
+                        ╭────────╮
+                        │ Layout │
+                        ╰────────╯
+
+              LaTeX                    1 line
+                        ┌───────┐
+                        │   α   │
+                        │ ───── │=2
+                        │   ╭─  │
+                        │  √ x  │
+                        └───────┘
+
+      ▶ 折叠细节 Folded detail  ···  +5 lines
