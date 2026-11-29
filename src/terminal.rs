@@ -5,9 +5,15 @@ use std::{
     fs::OpenOptions,
     io::{self, Write as _},
     os::fd::AsRawFd,
+    os::unix::process::CommandExt,
     path::Path,
-    process::{Command, Stdio},
-    sync::LazyLock,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -23,6 +29,93 @@ pub struct Capabilities {
     pub light: bool,
     pub osc66: bool,
     pub enhanced_keys: bool,
+    pub color: ColorMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ColorMode {
+    #[default]
+    TrueColor,
+    Ansi256,
+    None,
+}
+
+impl ColorMode {
+    pub fn detect() -> Self {
+        Self::from_env(|name| env::var_os(name))
+    }
+
+    fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let nonempty = |name| var(name).is_some_and(|value| !value.is_empty());
+        let lower = |name| {
+            var(name).map_or_else(String::new, |value| {
+                value.to_string_lossy().to_ascii_lowercase()
+            })
+        };
+        if nonempty("NO_COLOR") {
+            return Self::None;
+        }
+        let term = lower("TERM");
+        let colorterm = lower("COLORTERM");
+        if ["truecolor", "24bit"]
+            .iter()
+            .any(|value| colorterm.contains(value))
+            || ["direct", "kitty", "wezterm", "ghostty", "alacritty", "foot"]
+                .iter()
+                .any(|value| term.contains(value))
+            || [
+                "KITTY_WINDOW_ID",
+                "WEZTERM_PANE",
+                "GHOSTTY_RESOURCES_DIR",
+                "WT_SESSION",
+                "TMUX",
+            ]
+            .into_iter()
+            .any(nonempty)
+        {
+            Self::TrueColor
+        } else if term == "dumb" {
+            Self::None
+        } else {
+            Self::Ansi256
+        }
+    }
+}
+
+static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static PANIC_RESTORED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_exit(signal: libc::c_int) {
+    let _ = PENDING_SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub fn install_signal_handlers() -> io::Result<()> {
+    // The handler only updates a lock-free atomic. No SA_RESTART keeps TTY reads interruptible.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_exit as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn pending_signal() -> Option<libc::c_int> {
+    let signal = PENDING_SIGNAL.load(Ordering::Relaxed);
+    (signal != 0).then_some(signal)
+}
+
+pub fn reraise(signal: libc::c_int) -> ! {
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        // The handler finished before the main loop observed the signal.
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal);
 }
 
 #[derive(Default)]
@@ -99,13 +192,13 @@ fn probe_bytes(osc: Osc66, timeout: Duration) -> io::Result<Vec<u8>> {
     let start = Instant::now();
     let mut response = Vec::with_capacity(256);
     while let Some(remaining) = timeout.checked_sub(start.elapsed()) {
-        if remaining.is_zero() || response.len() >= 4096 {
+        if remaining.is_zero() || response.len() >= 4096 || pending_signal().is_some() {
             break;
         }
         // The live file owns the descriptor. poll and read borrow it only within this loop.
-        let ready = unsafe { libc::poll(&mut probe, 1, remaining.as_millis().max(1) as i32) };
+        let ready = unsafe { libc::poll(&mut probe, 1, remaining.as_millis().clamp(1, 20) as i32) };
         if ready == 0 {
-            break;
+            continue;
         }
         if ready < 0 {
             let error = io::Error::last_os_error();
@@ -139,6 +232,7 @@ pub fn probe(osc: Osc66, timeout: Duration) -> (Capabilities, Vec<u8>) {
         light: reply.light.unwrap_or_else(fallback_light),
         osc66: osc == Osc66::On || osc == Osc66::Auto && osc66_supported(&bytes),
         enhanced_keys: reply.enhanced_keys,
+        color: ColorMode::detect(),
     };
     (capabilities, other)
 }
@@ -194,10 +288,56 @@ pub fn osc52(text: &str, mode: ClipMode) -> Option<String> {
     })
 }
 
-pub fn local_clipboard(text: &str) -> Option<&'static str> {
-    if env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some() {
-        return None;
+pub fn over_ssh() -> bool {
+    env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some()
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ClipboardResult {
+    Copied(&'static str),
+    Unavailable,
+    TimedOut,
+}
+
+pub(crate) struct Clipboard {
+    pub result: mpsc::Receiver<ClipboardResult>,
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Clipboard {
+    pub fn start(text: String) -> io::Result<Self> {
+        let (send, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let worker = thread::Builder::new()
+            .name("zmd-clipboard".into())
+            .spawn(move || {
+                let _ = send.send(local_clipboard(&text, &stop));
+            })?;
+        Ok(Self {
+            result,
+            cancelled,
+            worker: Some(worker),
+        })
     }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn local_clipboard(text: &str, cancelled: &AtomicBool) -> ClipboardResult {
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
     } else {
@@ -208,24 +348,85 @@ pub fn local_clipboard(text: &str) -> Option<&'static str> {
         ]
     };
     for &(program, args) in candidates {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return ClipboardResult::TimedOut;
+        }
         let child = Command::new(program)
             .args(args)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
         if let Ok(mut child) = child {
-            let sent = child
-                .stdin
-                .take()
-                .is_some_and(|mut pipe| pipe.write_all(text.as_bytes()).is_ok());
-            let success = child.wait().is_ok_and(|status| status.success());
-            if sent && success {
-                return Some(program);
+            match send_clipboard(&mut child, text.as_bytes(), cancelled, deadline) {
+                Ok(true) => return ClipboardResult::Copied(program),
+                Ok(false) => (),
+                Err(error) => {
+                    // Include shell wrappers' descendants in timeout cleanup.
+                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                    let _ = child.wait();
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        return ClipboardResult::TimedOut;
+                    }
+                }
             }
         }
     }
-    None
+    ClipboardResult::Unavailable
+}
+
+fn send_clipboard(
+    child: &mut Child,
+    mut remaining: &[u8],
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let mut stdin = child.stdin.take();
+    if let Some(pipe) = &stdin {
+        let fd = pipe.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let Some(time_left) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        if let Some(pipe) = &mut stdin {
+            match pipe.write(remaining) {
+                Ok(written) => {
+                    remaining = &remaining[written..];
+                    if written > 0 && !remaining.is_empty() {
+                        continue;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ()
+                }
+                Err(error) => return Err(error),
+            }
+            if remaining.is_empty() {
+                stdin = None;
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success() && remaining.is_empty());
+        }
+        thread::sleep(time_left.min(Duration::from_millis(10)));
+    }
 }
 
 pub fn uri_escape(value: &str) -> String {
@@ -253,6 +454,12 @@ pub fn file_uri(path: &Path) -> String {
 }
 
 pub fn open_url(url: &OsStr) -> io::Result<()> {
+    if url.is_empty() || url.as_encoded_bytes().starts_with(b"-") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid opener target",
+        ));
+    }
     let command = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -274,7 +481,15 @@ pub fn osc66_scale(level: u8) -> (usize, usize) {
     [(1, 1), (5, 6), (3, 4), (2, 3), (3, 5), (1, 3)][usize::from(level.saturating_sub(1)).min(5)]
 }
 
-pub fn scaled_runs(input: &str, level: u8) -> Vec<(usize, String)> {
+pub(crate) const MAX_OSC66_TEXT_BYTES: usize = 4096;
+
+pub(crate) fn osc66_clusters_fit(input: &str) -> bool {
+    text::safe(input)
+        .graphemes(true)
+        .all(|grapheme| grapheme.len() <= MAX_OSC66_TEXT_BYTES)
+}
+
+pub fn scaled_runs(input: &str, level: u8) -> Option<Vec<(usize, String)>> {
     let (n, d) = osc66_scale(level);
     let mut ascii = String::new();
     let mut runs = Vec::new();
@@ -298,6 +513,9 @@ pub fn scaled_runs(input: &str, level: u8) -> Vec<(usize, String)> {
         Some((cells, code))
     };
     for grapheme in text::safe(input).graphemes(true) {
+        if grapheme.len() > MAX_OSC66_TEXT_BYTES {
+            return None;
+        }
         if grapheme.len() == 1 && grapheme.as_bytes()[0].is_ascii_graphic() || grapheme == " " {
             ascii.push_str(grapheme);
             if ascii.len() >= 7 {
@@ -305,13 +523,13 @@ pub fn scaled_runs(input: &str, level: u8) -> Vec<(usize, String)> {
             }
         } else {
             runs.extend(flush(&mut ascii, false));
-            if text::grapheme_width(grapheme) > 0 && grapheme.len() <= 4096 {
+            if text::grapheme_width(grapheme) > 0 {
                 runs.extend(flush(&mut grapheme.to_owned(), true));
             }
         }
     }
     runs.extend(flush(&mut ascii, false));
-    runs
+    Some(runs)
 }
 
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -324,6 +542,32 @@ pub struct Row {
 
 pub fn position(x: usize, y: usize) -> String {
     format!("\x1b[{};{}H", y + 1, x + 1)
+}
+
+const RESTORE_MODES: &str = "\x1b[?2026l\x1b[?7h";
+const RESTORE_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const LEAVE_SCREEN: &str = "\x1b[?25h\x1b[0m\x1b[?1049l";
+
+pub fn panic_teardown() {
+    if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+        let _ = restore_terminal(&mut io::stdout(), true, true);
+        PANIC_RESTORED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn restore_terminal(out: &mut impl io::Write, mouse: bool, enhanced_keys: bool) -> io::Result<()> {
+    let output = (|| {
+        if enhanced_keys {
+            out.write_all(b"\x1b[<u")?;
+        }
+        out.write_all(RESTORE_MODES.as_bytes())?;
+        if mouse {
+            out.write_all(RESTORE_MOUSE.as_bytes())?;
+        }
+        out.write_all(LEAVE_SCREEN.as_bytes())?;
+        out.flush()
+    })();
+    output.and(disable_raw_mode())
 }
 
 pub struct Terminal {
@@ -351,6 +595,7 @@ impl Terminal {
 
     pub fn resume(&mut self) -> io::Result<()> {
         enable_raw_mode()?;
+        PANIC_RESTORED.store(false, Ordering::Relaxed);
         self.active = true;
         self.rows.clear();
         self.cursor = None;
@@ -375,19 +620,11 @@ impl Terminal {
         if !self.active {
             return Ok(());
         }
-        let sequence = if self.mouse {
-            "\x1b[?2026l\x1b[?7h\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l"
-        } else {
-            "\x1b[?2026l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l"
-        };
-        let output = if self.enhanced_keys {
-            self.write("\x1b[<u").and(self.write(sequence))
-        } else {
-            self.write(sequence)
-        };
-        let raw = disable_raw_mode();
         self.active = false;
-        output.and(raw)
+        if PANIC_RESTORED.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        restore_terminal(&mut self.out.lock(), self.mouse, self.enhanced_keys)
     }
 
     pub fn write(&mut self, bytes: &str) -> io::Result<()> {
@@ -452,5 +689,47 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.suspend();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertised_color_depth_and_no_color_precedence() {
+        for (vars, expected) in [
+            (vec![("TERM", "xterm-256color")], ColorMode::Ansi256),
+            (vec![("TERM", "dumb")], ColorMode::None),
+            (vec![], ColorMode::Ansi256),
+            (vec![("TERM", "xterm-direct")], ColorMode::TrueColor),
+            (vec![("COLORTERM", "TRUECOLOR")], ColorMode::TrueColor),
+            (vec![("COLORTERM", "24BIT")], ColorMode::TrueColor),
+            (
+                vec![("TERM", "tmux-256color"), ("TMUX", "socket,1,0")],
+                ColorMode::TrueColor,
+            ),
+            (
+                vec![("TERM", "xterm-kitty"), ("NO_COLOR", "")],
+                ColorMode::TrueColor,
+            ),
+            (
+                vec![("TERM", "xterm-kitty"), ("NO_COLOR", "1")],
+                ColorMode::None,
+            ),
+        ] {
+            let mode = ColorMode::from_env(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).into())
+            });
+            assert_eq!(mode, expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_cluster_rejects_all_osc66_runs() {
+        let cluster = format!("a{}", "\u{301}".repeat(2050));
+        assert!(scaled_runs(&format!("first {cluster} last"), 1).is_none());
     }
 }
