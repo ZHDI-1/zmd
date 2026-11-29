@@ -1,153 +1,9 @@
 #![cfg(unix)]
 
-use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::process::CommandExt,
-    },
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
-
-struct Pty {
-    master: File,
-    child: Child,
-    capture: Vec<u8>,
-}
-
-impl Pty {
-    fn launch(work: &Path, name: &str, options: &[&str], tmux: bool) -> io::Result<Self> {
-        Self::with_editor(work, name, options, tmux, None)
-    }
-
-    fn with_editor(
-        work: &Path,
-        name: &str,
-        options: &[&str],
-        tmux: bool,
-        editor: Option<&Path>,
-    ) -> io::Result<Self> {
-        let mut master = -1;
-        let mut slave = -1;
-        let size = libc::winsize {
-            ws_row: 19,
-            ws_col: 82,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // openpty returns a distinct owned descriptor for each side on success.
-        if unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let master = unsafe { File::from_raw_fd(master) };
-        let slave = unsafe { File::from_raw_fd(slave) };
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zmd"));
-        command
-            .args(options)
-            .arg(name)
-            .current_dir(work)
-            .env("TERM", "xterm-256color")
-            .env("XDG_CONFIG_HOME", work.join("config"))
-            .env("XDG_STATE_HOME", work.join("state"))
-            .env("SSH_CONNECTION", "pty test")
-            .env_remove("TMUX")
-            .env_remove("COLORFGBG")
-            .env_remove("STY")
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave));
-        if let Some(editor) = editor {
-            command.env("VISUAL", editor);
-        }
-        if tmux {
-            command.env("TMUX", "/tmp/pty-test,1,0");
-        }
-        if name == "-" {
-            command.stdin(Stdio::piped());
-        }
-        // The child needs its own controlling terminal, including when the test runner has one.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY, 0) < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        let child = command.spawn()?;
-        Ok(Self {
-            master,
-            child,
-            capture: Vec::new(),
-        })
-    }
-
-    fn send(&mut self, string: &str) {
-        self.master.write_all(string.as_bytes()).unwrap();
-    }
-
-    fn until(&mut self, needle: &str) -> Vec<u8> {
-        let remaining = Duration::from_secs(8);
-        let start = Instant::now();
-        loop {
-            if let Some(at) = self
-                .capture
-                .windows(needle.len())
-                .position(|window| window == needle.as_bytes())
-            {
-                return self.capture.drain(..at + needle.len()).collect();
-            }
-            let timeout = remaining.checked_sub(start.elapsed()).unwrap_or_default();
-            let mut poll = libc::pollfd {
-                fd: self.master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if timeout.is_zero()
-                || unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) } <= 0
-            {
-                break;
-            }
-            let mut data = [0; 4096];
-            match self.master.read(&mut data) {
-                Ok(n) if n > 0 => self.capture.extend_from_slice(&data[..n]),
-                _ => break,
-            }
-        }
-        panic!(
-            "PTY did not emit {needle:?}. Received {:?}",
-            String::from_utf8_lossy(&self.capture)
-        );
-    }
-
-    fn quit(&mut self) {
-        self.send("q");
-        self.until("\x1b[?1049l");
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for Pty {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
+#[path = "support/pty.rs"]
+mod harness;
+use harness::Pty;
+use std::{fs, io::Write};
 
 #[test]
 fn tty_uses_real_cursor_no_mouse_and_semantic_osc52() {
@@ -173,15 +29,60 @@ fn tty_uses_real_cursor_no_mouse_and_semantic_osc52() {
     assert!(frame.contains("\x1b[?2026h"));
     assert!(frame.contains("First line"));
     assert!(!frame.contains("First line  "));
-    assert!(frame.ends_with("\x1b[2;2H\x1b[?2026l"), "{frame:?}");
+    assert!(frame.ends_with("\x1b[2;3H\x1b[?2026l"), "{frame:?}");
     pty.send("j");
     let second_frame = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
     assert!(
-        second_frame.ends_with("\x1b[3;1H\x1b[?2026l"),
+        second_frame.ends_with("\x1b[3;3H\x1b[?2026l"),
         "{second_frame:?}"
     );
+    assert!(second_frame.contains("▏"), "blank row must keep left gutter marker: {second_frame:?}");
     pty.send("jVy");
     pty.until("\x1bPtmux;\x1b\x1b]52;c;Q29weSB0aGlzIGxpbmU=\x07\x1b\\");
+    pty.quit();
+}
+
+#[test]
+fn tty_keeps_a2_cursor_gutter_marker_and_dynamic_footnote_preview() {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("note.md"),
+        "See[^2].\n\n|k|\n|-|\n|v|\n\n[^2]: Second footnote text.\n",
+    )
+    .unwrap();
+    let mut pty = Pty::launch(
+        work.path(),
+        "note.md",
+        &[
+            "--osc66",
+            "off",
+            "--theme",
+            "paper",
+            "--table-style",
+            "cards",
+            "--card-width",
+            "32",
+        ],
+        false,
+    )
+    .unwrap();
+    pty.until("\x1b[c");
+    pty.send("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[0n\x1b[?62;1c");
+    let f1 = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
+    // Footnote preview shows dynamic ² instead of hardcoded ¹.
+    assert!(f1.contains(" ²  Second footnote text."), "{f1:?}");
+    // Cursor starts on prose at col 3, gutter marker ▏ at row 2 col 1.
+    assert!(f1.contains("\x1b[2;1H"), "{f1:?}");
+    assert!(f1.ends_with("\x1b[2;3H\x1b[?2026l"), "{f1:?}");
+    // Move to blank row (row 3): marker ▏ stays at col 1, cursor stays at col 3 (A2).
+    pty.send("j");
+    let f2 = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
+    assert!(f2.contains("\x1b[3;1H") && f2.contains("▏"), "{f2:?}");
+    assert!(f2.ends_with("\x1b[3;3H\x1b[?2026l"), "{f2:?}");
+    // Move to narrow centered card caption (row 4): marker ▏ stays anchored at col 1 (document gutter).
+    pty.send("j");
+    let f3 = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
+    assert!(f3.contains("\x1b[4;1H") && f3.contains("▏"), "{f3:?}");
     pty.quit();
 }
 
@@ -201,7 +102,7 @@ fn tty_detects_osc66_under_tmux_and_restores_terminal() {
     let frame = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
     assert!(frame.contains("\x1b]66;s=2:w=2;标\x1b\\"));
     assert!(frame.contains("\x1b]66;s=2:w=2;题\x1b\\"));
-    assert!(frame.contains("gruvbox-light"));
+    assert!(frame.contains("\x1b[0;48;2;251;241;199m"));
     assert!(!frame.contains("\x1b[?7l"));
     assert!(frame.contains("\x1b[?7h"));
     pty.quit();
@@ -262,7 +163,7 @@ fn piped_markdown_keeps_the_tty_and_disambiguates_ctrl_i_and_tab() {
     pty.until("L5");
     pty.until("\x1b[?2026l");
     pty.send("\t");
-    pty.until("0 sections");
+    pty.until("+2 lines");
     pty.send("q");
     pty.until("\x1b[<u");
     pty.until("\x1b[?1049l");
@@ -276,7 +177,7 @@ fn editor_gets_the_active_source_line_and_returns_to_the_updated_document() {
     let source = temp.path().join("edit.md");
     fs::write(&source, "# Root\n\nNeedle at this source line.\n").unwrap();
     let editor = temp.path().join("editor");
-    fs::write(&editor, "#!/bin/sh\nprintf '%s\\n' \"$1\" > editor.args\nprintf '\\nAppended by editor.\\n' >> \"$2\"\n").unwrap();
+    fs::write(&editor, "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" > editor.args\nprintf '\\nAppended by editor.\\n' >> \"$3\"\n").unwrap();
     fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
     let mut pty = Pty::with_editor(
         temp.path(),
@@ -297,7 +198,66 @@ fn editor_gets_the_active_source_line_and_returns_to_the_updated_document() {
     assert!(frame.contains("L3"));
     assert_eq!(
         fs::read_to_string(temp.path().join("editor.args")).unwrap(),
-        "+3\n"
+        "+3\n--\n"
     );
     pty.quit();
+}
+
+#[test]
+fn tty_repeated_adjacent_footnote_preview_does_not_concatenate_marks() {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("repeat.md"),
+        "Lead line.\n\nStart[^12][^12] End[^12].\n\n[^12]: RepeatPreview\n",
+    )
+    .unwrap();
+    let mut pty = Pty::launch(
+        work.path(),
+        "repeat.md",
+        &["--osc66", "off", "--theme", "paper"],
+        false,
+    )
+    .unwrap();
+    pty.until("\x1b[c");
+    pty.send("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[0n\x1b[?62;1c");
+    pty.until("\x1b[?2026l");
+    // Move down to `Start¹²¹² End¹².` and right onto `¹` so the footnote hover preview paints.
+    pty.send("jjlllll");
+    let frame = String::from_utf8(pty.until("RepeatPreview")).unwrap();
+    assert!(
+        frame.contains(" ¹²  RepeatPreview"),
+        "expected single ¹² mark in hover preview: {frame:?}"
+    );
+    assert!(
+        !frame.contains("¹²¹²  RepeatPreview"),
+        "hover preview concatenated adjacent footnote marks: {frame:?}"
+    );
+    pty.quit();
+}
+
+#[test]
+fn an_older_reader_saving_last_preserves_the_newer_anchor() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("shared.md");
+    fs::write(&path, "First\n\nSecond\n\nThird\n").unwrap();
+    let open = || {
+        let mut pty = Pty::launch(work.path(), "shared.md", &["--osc66", "off"], false).unwrap();
+        pty.until("\x1b[c");
+        pty.send("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[0n\x1b[?62;1c");
+        pty.until("\x1b[?2026l");
+        pty
+    };
+    let mut older = open();
+    older.send("G");
+    older.until("L5");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut newer = open();
+    newer.send("jj");
+    newer.until("L3");
+    newer.quit();
+    older.quit();
+
+    let positions =
+        zmd::navigation::Positions::new(Some(work.path().join("state/zmd/positions.json")));
+    assert_eq!(positions.get(&path).anchor.source, 3);
 }
