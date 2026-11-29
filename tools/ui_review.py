@@ -3,6 +3,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import ctypes.util
 from dataclasses import asdict, dataclass
 from html import escape
 import json
@@ -11,6 +13,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,12 +39,138 @@ ANSI = (
     "#74747e", "#ff737b", "#89d185", "#ffcc74", "#88b8fa", "#e49ce4", "#82d9d7", "#fff9ed",
 )
 CELL, ROW = 9, 18
+FONT_SIZE, BASELINE = 15, 14
+FONT_STACKS = {
+    "mono": (
+        "JetBrainsMono Nerd Font Mono, Symbols Nerd Font Mono, "
+        "LXGW Neo ZhiSong Screen, Noto Serif CJK SC, Droid Sans Fallback, monospace"
+    ),
+    "normal": (
+        "JetBrainsMono Nerd Font, Symbols Nerd Font, "
+        "LXGW Neo ZhiSong Screen, Noto Serif CJK SC, Droid Sans Fallback, monospace"
+    ),
+}
+EXPECTED_FONTS = {
+    "mono": ("JetBrainsMono Nerd Font Mono", "Symbols Nerd Font Mono", "LXGW Neo ZhiSong Screen"),
+    "normal": ("JetBrainsMono Nerd Font", "Symbols Nerd Font", "LXGW Neo ZhiSong Screen"),
+}
 BLOCKS = {
     "▄": (0, 0.5, 1, 0.5), "▀": (0, 0, 1, 0.5), "█": (0, 0, 1, 1),
     "▌": (0, 0, 0.5, 1), "▋": (0, 0, 0.625, 1), "▎": (0, 0, 0.25, 1), "▏": (0, 0, 0.125, 1),
     "▔": (0, 0, 1, 0.125), "▁": (0, 0.875, 1, 0.125),
 }
 DEFAULT_FG, DEFAULT_BG = "#dbe0e8", "#202328"
+
+
+class _RsvgRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("width", ctypes.c_double),
+        ("height", ctypes.c_double),
+    ]
+
+
+class _PngRasterizer:
+    def __init__(self):
+        self.cairo = None
+        self.rsvg = None
+        self.gobj = None
+        self.glib = None
+        self._init_native()
+
+    def _init_native(self):
+        try:
+            cairo = ctypes.CDLL(ctypes.util.find_library("cairo") or "libcairo.so.2")
+            rsvg = ctypes.CDLL(ctypes.util.find_library("rsvg-2") or "librsvg-2.so.2")
+            gobj = ctypes.CDLL(ctypes.util.find_library("gobject-2.0") or "libgobject-2.0.so.0")
+            glib = ctypes.CDLL(ctypes.util.find_library("glib-2.0") or "libglib-2.0.so.0")
+        except OSError:
+            return
+        rsvg.rsvg_handle_new_from_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        rsvg.rsvg_handle_new_from_file.restype = ctypes.c_void_p
+        rsvg.rsvg_handle_render_document.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_RsvgRectangle),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        rsvg.rsvg_handle_render_document.restype = ctypes.c_int
+        cairo.cairo_image_surface_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        cairo.cairo_image_surface_create.restype = ctypes.c_void_p
+        cairo.cairo_create.argtypes = [ctypes.c_void_p]
+        cairo.cairo_create.restype = ctypes.c_void_p
+        cairo.cairo_scale.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+        cairo.cairo_surface_write_to_png.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        cairo.cairo_surface_write_to_png.restype = ctypes.c_int
+        cairo.cairo_destroy.argtypes = [ctypes.c_void_p]
+        cairo.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
+        gobj.g_object_unref.argtypes = [ctypes.c_void_p]
+        glib.g_error_free.argtypes = [ctypes.c_void_p]
+        self.cairo, self.rsvg, self.gobj, self.glib = cairo, rsvg, gobj, glib
+
+    @property
+    def available(self):
+        return (self.rsvg is not None and self.cairo is not None) or shutil.which("rsvg-convert") is not None
+
+    def render(self, svg_path, png_path, width, height, scale=2.0):
+        scale = max(1.0, float(scale))
+        if self.rsvg is not None and self.cairo is not None:
+            err = ctypes.c_void_p()
+            handle = self.rsvg.rsvg_handle_new_from_file(os.fsencode(svg_path), ctypes.byref(err))
+            if not handle:
+                if err.value:
+                    self.glib.g_error_free(err)
+                return False
+            surf = self.cairo.cairo_image_surface_create(0, int(round(width * scale)), int(round(height * scale)))
+            cr = self.cairo.cairo_create(surf)
+            try:
+                self.cairo.cairo_scale(cr, scale, scale)
+                rect = _RsvgRectangle(0.0, 0.0, float(width), float(height))
+                ok = self.rsvg.rsvg_handle_render_document(handle, cr, ctypes.byref(rect), ctypes.byref(err))
+                if not ok:
+                    if err.value:
+                        self.glib.g_error_free(err)
+                    return False
+                return self.cairo.cairo_surface_write_to_png(surf, os.fsencode(png_path)) == 0
+            finally:
+                self.cairo.cairo_destroy(cr)
+                self.cairo.cairo_surface_destroy(surf)
+                self.gobj.g_object_unref(handle)
+        if converter := shutil.which("rsvg-convert"):
+            result = subprocess.run(
+                [converter, "-z", f"{scale:g}", "-o", str(png_path), str(svg_path)],
+                capture_output=True,
+                check=False,
+            )
+            return result.returncode == 0
+        return False
+
+
+_PNG = _PngRasterizer()
+
+
+def check_nerdfonts(font_mode="mono"):
+    fc_match = shutil.which("fc-match")
+    if not fc_match:
+        return {}
+    found = {}
+    for family in EXPECTED_FONTS[font_mode]:
+        res = subprocess.run([fc_match, "-f", "%{family}", family], capture_output=True, text=True, check=False)
+        resolved = res.stdout.strip()
+        found[family] = (resolved, family.lower() in resolved.lower())
+    return found
+
+
+def warn_missing_nerdfonts(font_mode="mono"):
+    status = check_nerdfonts(font_mode)
+    missing = [family for family, (_, ok) in status.items() if not ok]
+    if missing:
+        print(
+            f"Note: missing Nerd Font(s) for --font {font_mode}: {', '.join(missing)}. "
+            f"Run tools/install_nerdfonts.sh to install Mono & Normal Nerd Fonts.",
+            file=sys.stderr,
+        )
 
 @dataclass(frozen=True)
 class Shot:
@@ -200,11 +329,12 @@ def indexed_color(index):
     rgb = (steps[index // 36], steps[index // 6 % 6], steps[index % 6])
     return "#{:02x}{:02x}{:02x}".format(*rgb)
 
-def terminal_svg(capture):
+def terminal_svg(capture, font_mode="mono"):
     shot = capture.shot
+    font_stack = FONT_STACKS[font_mode]
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {shot.width*CELL} {shot.height*ROW}" '
            f'width="{shot.width*CELL}" height="{shot.height*ROW}" role="img" xml:space="preserve">',
-           f'<title>{escape(shot.name)} · {shot.theme} · {shot.width}×{shot.height}</title>',
+           f'<title>{escape(shot.name)} · {shot.theme} · {shot.width}×{shot.height} · {font_mode}</title>',
            f'<rect width="100%" height="100%" fill="{DEFAULT_BG}"/>']
     fg_rows = []
     ink = Ink()
@@ -231,48 +361,51 @@ def terminal_svg(capture):
                 decoration = " ".join(name for on, name in ((ink.underline, "underline"), (ink.strike, "line-through")) if on)
                 attributes += f' text-decoration="{decoration}"'
             for run in iter_graphemes(value):
-                width = wcswidth(run) * CELL
+                cell_w = max(0, wcswidth(run))
+                width = cell_w * CELL
                 if run in BLOCKS:
                     dx, dy, w, h = BLOCKS[run]
                     fg_rows.append(f'<rect x="{x+dx*CELL}" y="{y+dy*ROW}" width="{w*CELL}" height="{h*ROW}" fill="{fg}"/>')
-                elif run in ("▸", "▹", "▾"):
-                    fill = fg if run != "▹" else "none"
-                    path = f"M{x+1} {y+6}L{x+8} {y+6}L{x+4.5} {y+12}Z" if run == "▾" else f"M{x+2} {y+5}L{x+7} {y+9}L{x+2} {y+13}Z"
-                    fg_rows.append(f'<path d="{path}" '
-                                   f'fill="{fill}" stroke="{fg}" stroke-width=".8"/>')
                 elif run.strip() and width > 0:
-                    font = (' font-family="Nimbus Sans,Noto Sans,sans-serif"'
-                            if len(run) == 1 and 0x2300 <= ord(run) < 0x2700
-                            else ' font-family="Droid Sans Fallback,Noto Serif CJK SC,sans-serif"'
-                            if len(run) == 1 and 0x3000 <= ord(run) <= 0x9FFF else "")
-                    fg_rows.append(f'<text x="{x}" y="{y+13}" {attributes}{font} '
-                                   f'textLength="{width}" lengthAdjust="spacingAndGlyphs">{escape(run)}</text>')
-                x += max(0, width)
+                    dx = 1 if cell_w == 2 else 0
+                    fg_rows.append(f'<text x="{x+dx}" y="{y+BASELINE}" {attributes}>{escape(run)}</text>')
+                x += width
         if x < shot.width * CELL and ink.bg != DEFAULT_BG:
             out.append(f'<rect x="{x}" y="{y}" width="{shot.width*CELL-x}" height="{ROW}" fill="{ink.bg}"/>')
-    out.append('<g font-family="Nimbus Mono PS,DejaVu Sans Mono,Noto Sans,monospace" '
-               'font-size="14" style="font-variant-ligatures:none">')
+    out.append(f'<g font-family="{font_stack}" font-size="{FONT_SIZE}" '
+               'style="font-variant-ligatures:none">')
     out.extend(fg_rows)
     x, y = capture.cursor
-    out.extend(("</g>", f'<path d="M{x*CELL+1} {y*ROW+16}h7" stroke="#3182a3" stroke-width="1.5"/>', "</svg>"))
+    out.extend(("</g>", f'<path d="M{x*CELL+1} {y*ROW+16.5}h7" stroke="#3182a3" stroke-width="1.5"/>', "</svg>"))
     return "\n".join(out)
 
-def save_gallery(root, captures):
+def save_gallery(root, captures, font_mode="mono", write_png=True, png_scale=2.0):
     root.mkdir(parents=True, exist_ok=True)
     manifest = []
     figures = []
     links = []
+    png_enabled = write_png and _PNG.available
     for cap in captures:
         shot = cap.shot
-        for suffix, content in (("txt", cap.text), ("ansi", cap.ansi), ("svg", terminal_svg(cap))):
+        svg_path = root / f"{shot.name}.svg"
+        for suffix, content in (("txt", cap.text), ("ansi", cap.ansi), ("svg", terminal_svg(cap, font_mode))):
             (root / f"{shot.name}.{suffix}").write_text(content, encoding="utf-8")
-        manifest.append({**asdict(shot), "cursor": cap.cursor, "paint_bytes": cap.paint_bytes})
+        png_ok = False
+        if png_enabled:
+            png_path = root / f"{shot.name}.png"
+            png_ok = _PNG.render(svg_path, png_path, shot.width * CELL, shot.height * ROW, scale=png_scale)
+        entry = {**asdict(shot), "cursor": cap.cursor, "paint_bytes": cap.paint_bytes, "font": font_mode}
+        if png_ok:
+            entry["png"] = f"{shot.name}.png"
+        manifest.append(entry)
         group = shot.name
-        caption = f"{escape(group)} <span>{shot.theme} · {shot.width}×{shot.height}</span>"
+        caption = f"{escape(group)} <span>{shot.theme} · {shot.width}×{shot.height} · NF {font_mode}</span>"
         links.append(f'<a href="#{group}">{caption}</a>')
+        img_src = f"{group}.png" if png_ok else f"{group}.svg"
+        png_link = f' <a href="{group}.png">PNG</a>' if png_ok else ""
         figures.append(f'<figure id="{group}"><figcaption>{caption} <a href="{group}.txt">Text</a> '
-                       f'<a href="{group}.ansi">ANSI</a></figcaption><div class="screen">'
-                       f'<img src="{group}.svg" alt="{escape(group)} terminal grid" loading="lazy" '
+                       f'<a href="{group}.ansi">ANSI</a> <a href="{group}.svg">SVG</a>{png_link}</figcaption>'
+                       f'<div class="screen"><img src="{img_src}" alt="{escape(group)} terminal grid" loading="lazy" '
                        f'width="{shot.width*CELL}" height="{shot.height*ROW}"></div></figure>')
     (root / "captures.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (root / "index.html").write_text("""<!doctype html>
@@ -337,7 +470,8 @@ def scenarios(root):
     if (root / "fixtures/100k-lines.md").exists():
         yield Shot("long-document", "gruvbox-light", 80, 20, "fixtures/100k-lines.md", ("G",), "END-OF-CORPUS")
 
-def capture_suite(root, binary, destination, shots):
+def capture_suite(root, binary, destination, shots, font_mode="mono", write_png=True, png_scale=2.0):
+    warn_missing_nerdfonts(font_mode)
     captures = []
     with tempfile.TemporaryDirectory(prefix="zmd-ui-") as directory:
         mux = Tmux(Path(directory))
@@ -347,8 +481,9 @@ def capture_suite(root, binary, destination, shots):
         finally:
             mux.close()
             if captures:
-                save_gallery(destination, captures)
-    print(f"Captured {len(captures)} real terminal frames at {destination / 'index.html'}")
+                save_gallery(destination, captures, font_mode=font_mode, write_png=write_png, png_scale=png_scale)
+    png_note = f" + PNG ({font_mode} NF)" if (write_png and _PNG.available) else ""
+    print(f"Captured {len(captures)} real terminal frames{png_note} at {destination / 'index.html'}")
     return captures
 
 def scan(root, binary, paths, jobs):
@@ -402,6 +537,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=REPO / "target" / "ui-lab")
     parser.add_argument("--binary", type=Path, default=REPO / "target" / "release" / "zmd")
+    parser.add_argument("--font", choices=tuple(FONT_STACKS), default="mono",
+                        help="Nerd Font variant for SVG/PNG rendering (default: mono)")
+    parser.add_argument("--no-png", action="store_true", help="Skip PNG rasterization alongside SVGs")
+    parser.add_argument("--scale", type=float, default=2.0, help="PNG HiDPI scale factor (default: 2.0)")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("generate", "suite", "scan"):
         command = sub.add_parser(name)
@@ -413,12 +552,25 @@ def main():
             command.add_argument("--gallery", default="gallery", help="Gallery directory within --out")
     single = sub.add_parser("capture")
     single.add_argument("file", type=Path)
+    single.add_argument("--name", default="capture", help="Output filename stem inside capture/")
     single.add_argument("--size", type=size, default=(80, 24))
     single.add_argument("--theme", default="gruvbox-light", choices=THEMES)
+    single.add_argument("--icons", choices=("nerd", "unicode", "ascii"), help="Override zmd --icons mode")
     single.add_argument("--keys", nargs="*", default=[])
     single.add_argument("--expect", default="")
     single.add_argument("--show", choices=("plain", "ansi"))
+    sub.add_parser("check-fonts", help="Verify installed Mono and Normal Nerd Fonts and PNG rasterizer")
     args = parser.parse_args()
+    if args.command == "check-fonts":
+        all_ok = True
+        for mode in ("mono", "normal"):
+            print(f"[{mode}] stack: {FONT_STACKS[mode]}")
+            for family, (resolved, ok) in check_nerdfonts(mode).items():
+                mark = "OK" if ok else "MISSING"
+                print(f"  {mark:7} {family} -> {resolved}")
+                all_ok = all_ok and ok
+        print(f"[png]   rasterizer available: {_PNG.available} (native librsvg+cairo: {_PNG.rsvg is not None})")
+        return 0 if all_ok else 1
     args.out = args.out.resolve()
     args.binary = args.binary.resolve()
     if args.command != "generate" and not args.binary.is_file():
@@ -429,13 +581,21 @@ def main():
         if args.command == "generate":
             return 0
     if args.command == "capture":
-        shot = Shot("capture", args.theme, *args.size, str(args.file.resolve()), tuple(args.keys), args.expect)
-        [capture] = capture_suite(args.out, args.binary, args.out / "capture", [shot])
+        options = ("--icons", args.icons) if args.icons else ()
+        shot = Shot(args.name, args.theme, *args.size, str(args.file.resolve()), tuple(args.keys),
+                    args.expect, options=options)
+        [capture] = capture_suite(
+            args.out, args.binary, args.out / "capture", [shot],
+            font_mode=args.font, write_png=not args.no_png, png_scale=args.scale,
+        )
         if args.show:
             print(capture.ansi if args.show == "ansi" else capture.text, end="\x1b[0m\n" if args.show == "ansi" else "")
         return 0
     if args.command == "suite":
-        capture_suite(args.out, args.binary, args.out / args.gallery, scenarios(args.out))
+        capture_suite(
+            args.out, args.binary, args.out / args.gallery, scenarios(args.out),
+            font_mode=args.font, write_png=not args.no_png, png_scale=args.scale,
+        )
         if args.screens_only:
             return 0
     return 0 if scan(args.out, args.binary, paths, args.jobs) else 1
