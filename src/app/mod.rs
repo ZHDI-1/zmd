@@ -28,7 +28,7 @@ use crate::{
     layout::{self, Cursor, HighlightCache, LayoutOptions, Line, Selection},
     navigation::{self, LiveReload, MAX_DOCUMENT_BYTES, Position, Positions, read_regular_file},
     terminal::{self, Capabilities, ClipMode, Clipboard, ClipboardResult, Terminal},
-    text::Target,
+    text::{Glyph, Target},
     theme::{Palette, THEMES},
 };
 
@@ -98,6 +98,7 @@ struct Location {
     path: Option<PathBuf>,
     requested_path: Option<PathBuf>,
     anchor: Anchor,
+    text_byte: Option<usize>,
     highlight_lines: Option<RangeInclusive<usize>>,
     is_source: bool,
 }
@@ -328,8 +329,26 @@ impl App {
         self.marks = position.marks;
         self.rebuild();
         let source = self.doc.resolve(&position.anchor);
-        self.cursor.row = layout::closest(&self.lines, source);
-        self.normal_column();
+        if let Some(byte) = position.text_byte
+            && let Some(row) = self.wrapped_row(source, byte)
+        {
+            let col = self.lines[row]
+                .content
+                .iter()
+                .take_while(|glyph| {
+                    !glyph
+                        .copy_range()
+                        .is_some_and(|range| range.contains(&byte))
+                })
+                .map(Glyph::width)
+                .sum();
+            self.cursor = Cursor { row, col };
+            self.fix_column();
+            self.curswant = Some(self.cursor.col);
+        } else {
+            self.cursor.row = layout::closest(&self.lines, source);
+            self.normal_column();
+        }
         self.follow();
     }
 
@@ -367,6 +386,7 @@ impl App {
         let place = origin.map_or_else(|| self.location(), |place| place.location.clone());
         let position = Position {
             anchor: place.anchor,
+            text_byte: place.text_byte,
             folds: Vec::new(),
             marks: self.marks.clone(),
             theme: Some(self.theme),
@@ -416,6 +436,13 @@ impl App {
             path: self.path.clone(),
             requested_path: self.requested_path.clone(),
             anchor: self.doc.anchor(line.source, line.section),
+            text_byte: match line.copy {
+                layout::CopyLine::Text { .. } => self
+                    .glyph_at_cursor()
+                    .and_then(Glyph::copy_range)
+                    .map(|r| r.start),
+                _ => None,
+            },
             highlight_lines: self.doc.highlight_lines(),
             is_source: self.doc.is_source,
         }
@@ -552,11 +579,18 @@ impl App {
         self.position_row(offset);
     }
 
-    fn reposition_place(&mut self, source: usize, place: &Place) {
-        self.cursor.row = place.wrapped_byte.and_then(|byte| self.lines.iter().position(|line| {
+    fn wrapped_row(&self, source: usize, byte: usize) -> Option<usize> {
+        self.lines.iter().position(|line| {
             line.source == source && matches!(&line.copy,
                 layout::CopyLine::Text { bytes, .. } if bytes.contains(&byte) || bytes.start == byte)
-        })).unwrap_or_else(|| layout::closest(&self.lines, source));
+        })
+    }
+
+    fn reposition_place(&mut self, source: usize, place: &Place) {
+        self.cursor.row = place
+            .wrapped_byte
+            .and_then(|byte| self.wrapped_row(source, byte))
+            .unwrap_or_else(|| layout::closest(&self.lines, source));
         let offset = place.cursor.row.saturating_sub(place.top);
         self.top = self.cursor.row.saturating_sub(offset).min(self.max_top());
         self.ensure_visible();
