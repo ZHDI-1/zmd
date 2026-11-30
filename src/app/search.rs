@@ -385,20 +385,7 @@ impl App {
         if self.query.hits.is_empty() {
             return;
         }
-        let source = self.source_line();
-        let target = if backward {
-            self.query
-                .hits
-                .iter()
-                .rposition(|hit| hit.source < source)
-                .unwrap_or(self.query.hits.len() - 1)
-        } else {
-            self.query
-                .hits
-                .iter()
-                .position(|hit| hit.source >= source)
-                .unwrap_or(0)
-        };
+        let target = self.match_from_cursor(backward, true);
         self.go_match(target, Some(&mut prompt.temp_unfolded));
     }
 
@@ -467,6 +454,29 @@ impl App {
         }
     }
 
+    fn match_from_cursor(&self, backward: bool, initial: bool) -> usize {
+        let source = self.source_line();
+        let candidate = |(i, hit): (usize, &Match)| {
+            let order = if let Some((cursor, _)) = self.query.positions[i] {
+                cursor.cmp(&self.cursor)
+            } else {
+                hit.source.cmp(&source)
+            };
+            if backward {
+                order.is_lt()
+            } else {
+                order.is_gt() || (initial && order.is_eq())
+            }
+        };
+        let mut hits = self.query.hits.iter().enumerate();
+        if backward {
+            hits.rfind(|&hit| candidate(hit))
+                .map_or(self.query.hits.len() - 1, |(i, _)| i)
+        } else {
+            hits.find(|&hit| candidate(hit)).map_or(0, |(i, _)| i)
+        }
+    }
+
     pub(super) fn search_next(&mut self, reverse: bool) {
         let count = self.query.hits.len();
         if count == 0 {
@@ -481,27 +491,7 @@ impl App {
                 (index + 1) % count
             }
         } else {
-            let source = self.source_line();
-            let candidate = |(i, hit): (usize, &Match)| {
-                if let Some((cursor, _)) = self.query.positions[i] {
-                    if backward {
-                        cursor < self.cursor
-                    } else {
-                        cursor > self.cursor
-                    }
-                } else if backward {
-                    hit.source < source
-                } else {
-                    hit.source > source
-                }
-            };
-            let mut hits = self.query.hits.iter().enumerate();
-            if backward {
-                hits.rfind(|&hit| candidate(hit))
-                    .map_or(count - 1, |(i, _)| i)
-            } else {
-                hits.find(|&hit| candidate(hit)).map_or(0, |(i, _)| i)
-            }
+            self.match_from_cursor(backward, false)
         };
         self.go_match(index, None);
     }
