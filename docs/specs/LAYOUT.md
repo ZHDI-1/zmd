@@ -5,7 +5,7 @@ Read this contract before modifying `src/layout/`, `src/document/`, `src/app/`, 
 ## Runtime & UX Contracts
 
 - **Pure-text by default**: No bitmap/image protocols enabled by default; preserve native selection and `tmux` copy-mode (`mouse_capture = false` by default).
-- **Full keyboard Vim navigation**: Real hardware cursor, Vim motions + text objects + `y` operator combinations (`w/W/b/B/e/E/ge/gE`, `f/F/t/T/;/,/%`, `iw/aw/iW/ip/i"/i(`, `ye/ve/yiw`), and Neovim-aligned folding across headings, composite list items, `<details>`, callouts, frontmatter, and code/figure blocks.
+- **Full keyboard Vim navigation**: Real hardware cursor, Vim motions + text objects + `y` operator combinations (`h/j/k/l` with sticky `curswant` column, unified horizontal character motion across prose/tables/code/Mermaid with automatic horizontal viewport panning + explicit `zh`/`zl` pan, `w/W/b/B/e/E/ge/gE`, `f/F/t/T/;/,/%`, `iw/aw/iW/ip/i"/i(`, `ye/ve/yiw`), and Neovim-aligned folding across headings, composite list items, `<details>`, callouts, frontmatter, and code/figure blocks.
 - **Protocols**: `OSC 66` auto-probed (`auto`), `OSC 52` clipboard, `CSI ?2026h/l` synchronized paint, clean signal/panic teardown, `NO_COLOR` / 256-color fallback.
 - **Zero-conflict dialects**: Standard GFM/CommonMark/Obsidian/Mermaid v11/LaTeX work out-of-the-box; conflict-prone extensions (`subscript`, `superscript`, `underline`, `smart_punctuation`, `wikilinks_title_before_pipe`, `greentext`) stay opt-in.
 - **Links**: Markdown links open directly inside `zmd` with jump history (`Ctrl-O`/`Ctrl-I`); source code links default to in-reader view (`code_links = "reader"`), with optional `editor` mode supporting Neovim `+line` syntax.
