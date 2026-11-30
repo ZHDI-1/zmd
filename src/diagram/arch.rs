@@ -7,7 +7,9 @@ use crate::{
 
 use super::{
     canvas::{Canvas, Shape, Stroke},
-    clean_label, valid_id,
+    clean_label,
+    glyphs::DiagramGlyphs,
+    valid_id,
 };
 
 type Row = Vec<Span>;
@@ -23,18 +25,19 @@ pub(super) fn render(
     raw_lines: &[&str],
     _config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<Diagram> {
     let name = name.to_ascii_lowercase();
     let width = limit.max(12);
     let res = match name.as_str() {
         "c4context" | "c4container" | "c4component" | "c4dynamic" | "c4deployment" => {
-            c4(&name, raw_lines, width)
+            c4(&name, raw_lines, width, glyphs)
         }
-        "architecture-beta" | "architecture" => architecture(raw_lines, width),
-        "block" | "block-beta" => blocks(raw_lines, width),
-        "requirementdiagram" => requirements(header, raw_lines, width),
-        "eventmodeling" => events(raw_lines, width),
-        "wardley-beta" | "wardley" => wardley(raw_lines, width),
+        "architecture-beta" | "architecture" => architecture(raw_lines, width, glyphs),
+        "block" | "block-beta" => blocks(raw_lines, width, glyphs),
+        "requirementdiagram" => requirements(header, raw_lines, width, glyphs),
+        "eventmodeling" => events(raw_lines, width, glyphs),
+        "wardley-beta" | "wardley" => wardley(raw_lines, width, glyphs),
         _ => return None,
     };
     Some(res.and_then(|rows| {
@@ -170,7 +173,7 @@ fn line_width(row: &Row) -> usize {
     row.iter().map(|span| text::width(&span.text)).sum()
 }
 
-fn emit(rows: &mut Rows, value: &str, role: Role, bold: bool, width: usize) {
+fn emit(rows: &mut Rows, value: &str, role: Role, bold: bool, width: usize, glyphs: &DiagramGlyphs) {
     let safe = text::safe(value).replace('\t', " ");
     for line in safe.split('\n') {
         let line = line.trim_end();
@@ -178,15 +181,16 @@ fn emit(rows: &mut Rows, value: &str, role: Role, bold: bool, width: usize) {
             push_text(rows, line.to_owned(), role, bold);
             continue;
         }
-        let mut glyphs = text::glyphs(&[Span::new(line)], false);
-        for glyph in &mut glyphs {
+        let fallback = glyphs.punct.fallback_char.as_ref();
+        let mut cells = text::glyphs(&[Span::new(line)], false);
+        for glyph in &mut cells {
             if glyph.width() > width {
-                glyph.text = "�".into();
+                glyph.text = fallback.into();
                 glyph.set_width(1);
             }
         }
-        for chunk in text::wrap(&glyphs, width) {
-            let line = glyphs[chunk]
+        for chunk in text::wrap(&cells, width) {
+            let line = cells[chunk]
                 .iter()
                 .map(|g| g.text.as_str())
                 .collect::<String>();
@@ -205,17 +209,17 @@ fn push_text(rows: &mut Rows, value: String, role: Role, bold: bool) {
     }
 }
 
-fn section(rows: &mut Rows, title: &str, width: usize) {
+fn section(rows: &mut Rows, title: &str, width: usize, glyphs: &DiagramGlyphs) {
     if rows.last().is_some_and(|row| !row.is_empty()) {
         rows.push(Vec::new());
     }
-    emit(rows, title, Role::Node, true, width);
+    emit(rows, title, Role::Node, true, width, glyphs);
 }
 
-fn titled(mut rows: Rows, title: Option<&str>, width: usize) -> Rows {
+fn titled(mut rows: Rows, title: Option<&str>, width: usize, glyphs: &DiagramGlyphs) -> Rows {
     if let Some(title) = title.filter(|s| !s.is_empty()) {
         let mut result = Vec::new();
-        section(&mut result, title, width);
+        section(&mut result, title, width, glyphs);
         if !rows.is_empty() {
             result.push(Vec::new());
         }
@@ -225,16 +229,8 @@ fn titled(mut rows: Rows, title: Option<&str>, width: usize) -> Rows {
     rows
 }
 
-fn frame(content: Rows, width: usize, shape: Shape) -> Rows {
-    let (tl, tr, bl, br, horizontal, vertical) = match shape {
-        Shape::Round => ("╭", "╮", "╰", "╯", "─", "│"),
-        Shape::DoubleSquare => ("╔", "╗", "╚", "╝", "═", "║"),
-        Shape::Cylinder => ("╭", "╮", "╰", "╯", "═", "│"),
-        Shape::Diamond => ("╒", "╕", "╘", "╛", "─", "│"),
-        Shape::Hexagon => ("╓", "╖", "╙", "╜", "─", "║"),
-        Shape::Asymmetric => ("┌", "╮", "└", "╯", "─", "│"),
-        _ => ("┌", "┐", "└", "┘", "─", "│"),
-    };
+fn frame(content: Rows, width: usize, shape: Shape, glyphs: &DiagramGlyphs) -> Rows {
+    let (tl, tr, bl, br, horizontal, vertical, _, _, _) = glyphs.box_draw.shape_borders(shape);
     let bar = horizontal.repeat(width - 2);
     let mut rows = vec![vec![Span::styled(format!("{tl}{bar}{tr}"), Role::Guide)]];
     for mut line in content {
@@ -299,17 +295,17 @@ impl Card {
             .clamp(12, 44)
     }
 
-    fn body(&self, width: usize) -> Rows {
+    fn body(&self, width: usize, glyphs: &DiagramGlyphs) -> Rows {
         let mut rows = Vec::new();
-        emit(&mut rows, &self.title, Role::Node, true, width);
+        emit(&mut rows, &self.title, Role::Node, true, width, glyphs);
         for (text, role) in &self.details {
-            emit(&mut rows, text, *role, false, width);
+            emit(&mut rows, text, *role, false, width, glyphs);
         }
         rows
     }
 
-    fn draw(&self, width: usize) -> Rows {
-        frame(self.body(width - 4), width, self.shape)
+    fn draw(&self, width: usize, glyphs: &DiagramGlyphs) -> Rows {
+        frame(self.body(width - 4, glyphs), width, self.shape, glyphs)
     }
 }
 
@@ -359,8 +355,14 @@ impl Hierarchy {
         Ok(Self { by_id, children })
     }
 
-    fn draw(&self, nodes: &[Contained], layout: &SiblingLayout, width: usize) -> Rows {
-        self.draw_children(nodes, nodes.len(), layout, width.min(MAX_CARD_WIDTH))
+    fn draw(
+        &self,
+        nodes: &[Contained],
+        layout: &SiblingLayout,
+        width: usize,
+        glyphs: &DiagramGlyphs,
+    ) -> Rows {
+        self.draw_children(nodes, nodes.len(), layout, width.min(MAX_CARD_WIDTH), glyphs)
     }
 
     fn draw_children(
@@ -369,6 +371,7 @@ impl Hierarchy {
         parent: usize,
         layout: &SiblingLayout,
         width: usize,
+        glyphs: &DiagramGlyphs,
     ) -> Rows {
         let children = layout.order(&self.children[parent]);
         let mut rows = Vec::new();
@@ -381,13 +384,13 @@ impl Hierarchy {
             if node.group {
                 rows.extend(side_by_side(std::mem::take(&mut pending)));
                 packed_width = 0;
-                let mut content = node.card.body(width - 4);
+                let mut content = node.card.body(width - 4, glyphs);
                 if width >= 24 {
-                    content.extend(self.draw_children(nodes, index, layout, width - 4));
+                    content.extend(self.draw_children(nodes, index, layout, width - 4, glyphs));
                 } else {
-                    content.extend(self.flat_children(nodes, index, width - 4));
+                    content.extend(self.flat_children(nodes, index, width - 4, glyphs));
                 }
-                rows.extend(frame(content, width, node.card.shape));
+                rows.extend(frame(content, width, node.card.shape, glyphs));
             } else {
                 let width_for_card = layout
                     .column_width
@@ -407,7 +410,7 @@ impl Hierarchy {
                     packed_width = 0;
                 }
                 let offset = packed_width + usize::from(!pending.is_empty());
-                pending.push((offset, node.card.draw(width_for_card)));
+                pending.push((offset, node.card.draw(width_for_card, glyphs)));
                 packed_width = offset + width_for_card;
             }
             alignment = align;
@@ -416,15 +419,28 @@ impl Hierarchy {
         rows
     }
 
-    fn flat_children(&self, nodes: &[Contained], parent: usize, width: usize) -> Rows {
+    fn flat_children(
+        &self,
+        nodes: &[Contained],
+        parent: usize,
+        width: usize,
+        glyphs: &DiagramGlyphs,
+    ) -> Rows {
         let mut pending: Vec<usize> = self.children[parent].iter().rev().copied().collect();
         let mut rows = Vec::new();
         while let Some(index) = pending.pop() {
             let node = &nodes[index];
             if let Some(parent) = &node.parent {
-                emit(&mut rows, &format!("↳ {parent}"), Role::Guide, false, width);
+                emit(
+                    &mut rows,
+                    &format!("{} {parent}", glyphs.arrows.sub_right),
+                    Role::Guide,
+                    false,
+                    width,
+                    glyphs,
+                );
             }
-            rows.extend(node.card.body(width));
+            rows.extend(node.card.body(width, glyphs));
             pending.extend(self.children[index].iter().rev().copied());
         }
         rows
@@ -460,13 +476,73 @@ impl SiblingLayout {
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum RelArrow {
+    #[default]
+    Right,
+    Left,
+    Up,
+    Down,
+    Back,
+    BiDir,
+    SolidRight,
+    SolidLeft,
+    SolidLine,
+    DashedRight,
+    DashedLine,
+    DoubleRight,
+    DoubleLine,
+    Dots,
+    CircleBoth,
+    CrossBoth,
+    CircleLeft,
+    CrossLeft,
+    CircleRight,
+    CrossRight,
+    FlowRight,
+    FlowLeft,
+}
+
+impl RelArrow {
+    fn render(self, glyphs: &DiagramGlyphs) -> String {
+        let bx = &glyphs.box_draw;
+        let a = &glyphs.arrows;
+        let u = &glyphs.uml;
+        let d = &glyphs.punct.mid_dot;
+        match self {
+            Self::Right => a.right.to_string(),
+            Self::Left => a.thin_left.to_string(),
+            Self::Up => a.thin_up.to_string(),
+            Self::Down => a.thin_down.to_string(),
+            Self::Back => a.left.to_string(),
+            Self::BiDir => a.bi_lr.to_string(),
+            Self::SolidRight => format!("{}{}", bx.h, a.right),
+            Self::SolidLeft => format!("{}{}", a.left, bx.h),
+            Self::SolidLine => format!("{}{}", bx.h, bx.h),
+            Self::DashedRight => format!("{}{}", bx.dash_h, a.right),
+            Self::DashedLine => format!("{}{}", bx.dash_h, bx.dash_h),
+            Self::DoubleRight => format!("{}{}", bx.dbl_h, a.right),
+            Self::DoubleLine => format!("{}{}", bx.dbl_h, bx.dbl_h),
+            Self::Dots => format!("{d}{d}{d}"),
+            Self::CircleBoth => format!("{}{}{}", u.lollipop, bx.h, u.lollipop),
+            Self::CrossBoth => format!("{}{}{}", u.cross, bx.h, u.cross),
+            Self::CircleLeft => format!("{}{}", u.lollipop, bx.h),
+            Self::CrossLeft => format!("{}{}", u.cross, bx.h),
+            Self::CircleRight => format!("{}{}", bx.h, u.lollipop),
+            Self::CrossRight => format!("{}{}", bx.h, u.cross),
+            Self::FlowRight => a.double_right.to_string(),
+            Self::FlowLeft => a.double_left.to_string(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Relation {
     from: String,
     to: String,
     label: String,
     detail: String,
-    arrow: &'static str,
+    arrow: RelArrow,
 }
 
 fn link_line(from: &str, arrow: &str, to: &str, label: &str) -> String {
@@ -500,7 +576,7 @@ fn c4_args<'a>(input: &'a str, fields: &[&str]) -> Vec<&'a str> {
     args
 }
 
-fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
+fn c4(name: &str, lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let source = lines
         .iter()
         .map(|line| comment(line))
@@ -512,6 +588,7 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
     let mut nodes = Vec::new();
     let mut relations = Vec::new();
     let mut shape_in_row: Option<usize> = None;
+    let mid_sep = format!(" {} ", glyphs.punct.mid_dot);
     loop {
         input = input.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
         if input.is_empty() {
@@ -545,15 +622,15 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
             continue;
         }
         let arrow = match macro_name {
-            "BiRel" => "↔",
-            "Rel_Back" => "◀",
-            "Rel_U" | "Rel_Up" => "↑",
-            "Rel_D" | "Rel_Down" => "↓",
-            "Rel_L" | "Rel_Left" => "←",
-            "Rel" | "Rel_R" | "Rel_Right" | "RelIndex" => "▶",
-            _ => "",
+            "BiRel" => Some(RelArrow::BiDir),
+            "Rel_Back" => Some(RelArrow::Back),
+            "Rel_U" | "Rel_Up" => Some(RelArrow::Up),
+            "Rel_D" | "Rel_Down" => Some(RelArrow::Down),
+            "Rel_L" | "Rel_Left" => Some(RelArrow::Left),
+            "Rel" | "Rel_R" | "Rel_Right" | "RelIndex" => Some(RelArrow::Right),
+            _ => None,
         };
-        if !arrow.is_empty() {
+        if let Some(arrow) = arrow {
             let indexed = macro_name == "RelIndex";
             let fields: &[&str] = if indexed {
                 &[
@@ -577,22 +654,25 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
             if from.is_empty() || to.is_empty() {
                 return Err(syntax("C4 relation", macro_name));
             }
-            if arrow == "←" {
+            if arrow == RelArrow::Left {
                 std::mem::swap(&mut from, &mut to);
             }
             let description = [
                 get("label"),
                 get("descr"),
-                c4_metadata([
-                    ("sprite", get("sprite")),
-                    ("tags", get("tags")),
-                    ("link", get("link")),
-                ]),
+                c4_metadata(
+                    [
+                        ("sprite", get("sprite")),
+                        ("tags", get("tags")),
+                        ("link", get("link")),
+                    ],
+                    &mid_sep,
+                ),
             ]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join(&mid_sep);
             relations.push((
                 indexed,
                 Relation {
@@ -666,11 +746,14 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
         }
         card.detail(get("descr"), Role::Text);
         card.detail(
-            c4_metadata([
-                ("sprite", get("sprite")),
-                ("tags", get("tags")),
-                ("link", get("link")),
-            ]),
+            c4_metadata(
+                [
+                    ("sprite", get("sprite")),
+                    ("tags", get("tags")),
+                    ("link", get("link")),
+                ],
+                &mid_sep,
+            ),
             Role::Muted,
         );
         nodes.push(Contained {
@@ -707,10 +790,11 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
         max_per_row: shape_in_row,
         ..SiblingLayout::default()
     };
-    let mut rows = hierarchy.draw(&nodes, &layout, width);
+    let mut rows = hierarchy.draw(&nodes, &layout, width, glyphs);
     if !relations.is_empty() {
-        section(&mut rows, "Relations", width);
+        section(&mut rows, "Relations", width, glyphs);
     }
+    let h2 = format!("{}{}", glyphs.box_draw.h, glyphs.box_draw.h);
     for (index, (indexed, rel)) in relations.into_iter().enumerate() {
         let from = hierarchy
             .by_id
@@ -728,14 +812,15 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
             from.to_owned()
         };
         let rule = if rel.detail.is_empty() {
-            "──".to_owned()
+            h2.clone()
         } else {
-            format!("──[{}]──", single_line(&rel.detail))
+            format!("{h2}[{}]{h2}", single_line(&rel.detail))
         };
-        let arrow = if matches!(rel.arrow, "◀" | "←") {
-            format!("{}{rule}", rel.arrow)
+        let head = rel.arrow.render(glyphs);
+        let arrow = if matches!(rel.arrow, RelArrow::Back | RelArrow::Left) {
+            format!("{head}{rule}")
         } else {
-            format!("{rule}{}", rel.arrow)
+            format!("{rule}{head}")
         };
         emit(
             &mut rows,
@@ -743,33 +828,35 @@ fn c4(name: &str, lines: &[&str], width: usize) -> Diagram {
             Role::Edge,
             false,
             width,
+            glyphs,
         );
     }
-    Ok(titled(rows, title.as_deref(), width))
+    Ok(titled(rows, title.as_deref(), width, glyphs))
 }
 
-fn c4_metadata(fields: [(&str, String); 3]) -> String {
+fn c4_metadata(fields: [(&str, String); 3], sep: &str) -> String {
     fields
         .into_iter()
         .filter(|(_, value)| !value.is_empty())
         .map(|(key, value)| format!("{key}: {value}"))
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(sep)
 }
 
-fn arch_badge(icon: &str) -> String {
+fn arch_badge(icon: &str, glyphs: &DiagramGlyphs) -> String {
+    let b = &glyphs.badges;
     match icon.trim() {
         "" => String::new(),
-        "cloud" => "☁".into(),
-        "database" => "⛁".into(),
-        "disk" => "◎".into(),
-        "internet" => "⊕".into(),
-        "server" => "▣".into(),
+        "cloud" => b.cloud.to_string(),
+        "database" => b.database.to_string(),
+        "disk" => b.disk.to_string(),
+        "internet" => b.internet.to_string(),
+        "server" => b.server.to_string(),
         other => format!("[{other}]"),
     }
 }
 
-fn arch_node(kind: &str, input: &str) -> Option<Contained> {
+fn arch_node(kind: &str, input: &str, glyphs: &DiagramGlyphs) -> Option<Contained> {
     let id_end = input
         .find(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '['))
         .unwrap_or(input.len());
@@ -806,9 +893,9 @@ fn arch_node(kind: &str, input: &str) -> Option<Contained> {
     let group = kind == "group";
     let distinct_title = title != id;
     let badge = if kind == "junction" {
-        "◆".into()
+        glyphs.markers.anchor.to_string()
     } else {
-        arch_badge(icon)
+        arch_badge(icon, glyphs)
     };
     if !badge.is_empty() {
         title = format!("{badge} {title}");
@@ -848,12 +935,17 @@ struct Port<'a> {
     boundary: bool,
 }
 
-fn arch_link(line: &str) -> Option<(Port<'_>, &'static str, Port<'_>)> {
+fn arch_link(line: &str) -> Option<(Port<'_>, RelArrow, Port<'_>)> {
     let (at, op, arrow) = outside(line).find_map(|(at, _)| {
-        [("<-->", "↔"), ("-->", "─▶"), ("<--", "◀─"), ("--", "──")]
-            .into_iter()
-            .find(|(op, _)| line[at..].starts_with(op))
-            .map(|(op, arrow)| (at, op, arrow))
+        [
+            ("<-->", RelArrow::BiDir),
+            ("-->", RelArrow::SolidRight),
+            ("<--", RelArrow::SolidLeft),
+            ("--", RelArrow::SolidLine),
+        ]
+        .into_iter()
+        .find(|(op, _)| line[at..].starts_with(op))
+        .map(|(op, arrow)| (at, op, arrow))
     })?;
     let (left, left_port) = line[..at].rsplit_once(':')?;
     let (right_port, right) = line[at + op.len()..].split_once(':')?;
@@ -887,7 +979,7 @@ fn alignment_root(groups: &mut [usize], mut index: usize) -> usize {
     index
 }
 
-fn architecture(lines: &[&str], width: usize) -> Diagram {
+fn architecture(lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut nodes = Vec::new();
     let mut links = Vec::new();
     let mut alignments = Vec::new();
@@ -897,7 +989,9 @@ fn architecture(lines: &[&str], width: usize) -> Diagram {
         match kind {
             "" => (),
             "group" | "service" | "junction" => {
-                nodes.push(arch_node(kind, rest).ok_or_else(|| syntax("architecture", line))?);
+                nodes.push(
+                    arch_node(kind, rest, glyphs).ok_or_else(|| syntax("architecture", line))?,
+                );
             }
             "align" => {
                 let (axis, entries) = word(rest);
@@ -951,9 +1045,9 @@ fn architecture(lines: &[&str], width: usize) -> Diagram {
         }
     }
 
-    let mut rows = hierarchy.draw(&nodes, &layout, width);
+    let mut rows = hierarchy.draw(&nodes, &layout, width, glyphs);
     if !links.is_empty() {
-        section(&mut rows, "Connections", width);
+        section(&mut rows, "Connections", width, glyphs);
     }
     for (left, arrow, right) in links {
         let endpoint = |port: Port<'_>| -> Result<String, String> {
@@ -972,16 +1066,18 @@ fn architecture(lines: &[&str], width: usize) -> Diagram {
                 format!("{}:{}", port.id, port.port)
             })
         };
+        let arrow = arrow.render(glyphs);
         emit(
             &mut rows,
-            &link_line(&endpoint(left)?, arrow, &endpoint(right)?, ""),
+            &link_line(&endpoint(left)?, &arrow, &endpoint(right)?, ""),
             Role::Edge,
             false,
             width,
+            glyphs,
         );
     }
     if !alignments.is_empty() {
-        section(&mut rows, "Alignments", width);
+        section(&mut rows, "Alignments", width, glyphs);
         for (axis, ids) in alignments {
             emit(
                 &mut rows,
@@ -989,10 +1085,11 @@ fn architecture(lines: &[&str], width: usize) -> Diagram {
                 Role::Muted,
                 false,
                 width,
+                glyphs,
             );
         }
     }
-    Ok(titled(rows, title.as_deref(), width))
+    Ok(titled(rows, title.as_deref(), width, glyphs))
 }
 
 const REQ_FIELDS: &[&str] = &["id", "text", "risk", "verifymethod", "type", "docref"];
@@ -1088,7 +1185,7 @@ fn requirement_relation(input: &str) -> Option<Relation> {
     None
 }
 
-fn requirements(header: &str, lines: &[&str], width: usize) -> Diagram {
+fn requirements(header: &str, lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let source = lines
         .iter()
         .map(|line| comment(line))
@@ -1175,24 +1272,27 @@ fn requirements(header: &str, lines: &[&str], width: usize) -> Diagram {
             rows.extend(side_by_side(std::mem::take(&mut pending)));
             offset = 0;
         }
-        pending.push((offset, card.draw(card_width)));
+        pending.push((offset, card.draw(card_width, glyphs)));
         offset += card_width + 1;
     }
     rows.extend(side_by_side(pending));
     if !relations.is_empty() {
-        section(&mut rows, "Traceability Matrix", width);
+        section(&mut rows, "Traceability Matrix", width, glyphs);
     }
+    let h = &glyphs.box_draw.h;
+    let r = &glyphs.arrows.right;
     for rel in relations {
-        let arrow = format!("─[{}]─▶", rel.label);
+        let arrow = format!("{h}[{}]{h}{r}", rel.label);
         emit(
             &mut rows,
             &link_line(&rel.from, &arrow, &rel.to, ""),
             Role::Edge,
             false,
             width,
+            glyphs,
         );
     }
-    Ok(titled(rows, title.as_deref(), width))
+    Ok(titled(rows, title.as_deref(), width, glyphs))
 }
 
 #[derive(Default)]
@@ -1214,7 +1314,7 @@ fn positive_size(raw: &str) -> Option<usize> {
     raw.trim().parse::<usize>().ok().filter(|&n| n > 0)
 }
 
-fn block_spec(input: &str) -> Option<Block> {
+fn block_spec(input: &str, glyphs: &DiagramGlyphs) -> Option<Block> {
     let (input, class_span) = if let Some(at) = find(input, ":::") {
         let span = input[at + 3..]
             .rsplit_once(':')
@@ -1240,14 +1340,15 @@ fn block_spec(input: &str) -> Option<Block> {
         let (value, rest) = enclosed(arrow, '[', ']')?;
         let (dirs, rest) = enclosed(rest.trim_start().strip_prefix('>')?.trim_start(), '(', ')')?;
         title = label(value);
+        let a = &glyphs.arrows;
         for dir in dirs.split(',').map(str::trim) {
-            let glyph = match dir {
-                "right" => "→",
-                "left" => "←",
-                "up" => "↑",
-                "down" => "↓",
-                "x" => "↔",
-                "y" => "↕",
+            let glyph: &str = match dir {
+                "right" => &a.thin_right,
+                "left" => &a.thin_left,
+                "up" => &a.thin_up,
+                "down" => &a.thin_down,
+                "x" => &a.bi_lr,
+                "y" => &a.bi_ud,
                 _ => return None,
             };
             if !directions.is_empty() {
@@ -1311,14 +1412,14 @@ fn block_spec(input: &str) -> Option<Block> {
     })
 }
 
-fn block_group(token: &str, ordinal: usize) -> Option<Block> {
+fn block_group(token: &str, ordinal: usize, glyphs: &DiagramGlyphs) -> Option<Block> {
     let group = if classless(token) == "block" {
         None
     } else {
         Some(token.strip_prefix("block:")?)
     };
     let mut block = match group {
-        Some(value) if !value.starts_with(':') => block_spec(value)?,
+        Some(value) if !value.starts_with(':') => block_spec(value, glyphs)?,
         value => {
             let span = value.map_or(Some(1), |value| positive_size(value.strip_prefix(':')?))?;
             Block {
@@ -1340,9 +1441,12 @@ fn block_group(token: &str, ordinal: usize) -> Option<Block> {
     Some(block)
 }
 
-fn block_operator(input: &str, leading_marker: bool) -> Option<(usize, &'static str)> {
+fn block_operator(input: &str, leading_marker: bool) -> Option<(usize, RelArrow)> {
     if input.starts_with("~~~") {
-        return Some((input.bytes().take_while(|&ch| ch == b'~').count(), "···"));
+        return Some((
+            input.bytes().take_while(|&ch| ch == b'~').count(),
+            RelArrow::Dots,
+        ));
     }
     let bytes = input.as_bytes();
     let left = *bytes.first()?;
@@ -1377,29 +1481,29 @@ fn block_operator(input: &str, leading_marker: bool) -> Option<(usize, &'static 
     }
     let end = start + length + usize::from(right.is_some());
     let arrow = match (has_left.then_some(left), right) {
-        (Some(b'<'), Some(b'>')) => "↔",
-        (Some(b'<'), _) => "◀─",
-        (Some(b'o'), Some(b'o')) => "○─○",
-        (Some(b'x'), Some(b'x')) => "×─×",
-        (Some(b'o'), None) => "○─",
-        (Some(b'x'), None) => "×─",
-        (_, Some(b'o')) => "─○",
-        (_, Some(b'x')) => "─×",
+        (Some(b'<'), Some(b'>')) => RelArrow::BiDir,
+        (Some(b'<'), _) => RelArrow::SolidLeft,
+        (Some(b'o'), Some(b'o')) => RelArrow::CircleBoth,
+        (Some(b'x'), Some(b'x')) => RelArrow::CrossBoth,
+        (Some(b'o'), None) => RelArrow::CircleLeft,
+        (Some(b'x'), None) => RelArrow::CrossLeft,
+        (_, Some(b'o')) => RelArrow::CircleRight,
+        (_, Some(b'x')) => RelArrow::CrossRight,
         (_, Some(b'>')) => match pattern {
-            b'.' => "┄▶",
-            b'=' => "═▶",
-            _ => "─▶",
+            b'.' => RelArrow::DashedRight,
+            b'=' => RelArrow::DoubleRight,
+            _ => RelArrow::SolidRight,
         },
         _ => match pattern {
-            b'.' => "┄┄",
-            b'=' => "══",
-            _ => "──",
+            b'.' => RelArrow::DashedLine,
+            b'=' => RelArrow::DoubleLine,
+            _ => RelArrow::SolidLine,
         },
     };
     Some((end, arrow))
 }
 
-fn block_connector(line: &str) -> Option<(usize, usize, &'static str, String)> {
+fn block_connector(line: &str) -> Option<(usize, usize, RelArrow, String)> {
     for (at, _) in outside(line) {
         let input = &line[at..];
         let leading_marker = line[..at].ends_with(char::is_whitespace);
@@ -1436,12 +1540,17 @@ fn block_connector(line: &str) -> Option<(usize, usize, &'static str, String)> {
     None
 }
 
-fn block_link(line: &str, links: &mut Vec<Relation>, grid: &mut BlockGrid) -> Result<bool, String> {
+fn block_link(
+    line: &str,
+    links: &mut Vec<Relation>,
+    grid: &mut BlockGrid,
+    glyphs: &DiagramGlyphs,
+) -> Result<bool, String> {
     let Some((at, end, arrow, value)) = block_connector(line) else {
         return Ok(false);
     };
     let mut read = |source: &str| -> Result<String, String> {
-        let node = block_spec(source.trim()).ok_or_else(|| syntax("block link", line))?;
+        let node = block_spec(source.trim(), glyphs).ok_or_else(|| syntax("block link", line))?;
         let id = node.id.clone();
         grid.items.push(node);
         Ok(id)
@@ -1484,7 +1593,7 @@ fn block_token_positions(input: &str) -> Vec<&str> {
         .collect()
 }
 
-fn blocks(lines: &[&str], width: usize) -> Diagram {
+fn blocks(lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut root = BlockGrid::default();
     let mut groups = Vec::<Block>::new();
     let mut group_count = 0;
@@ -1499,7 +1608,7 @@ fn blocks(lines: &[&str], width: usize) -> Diagram {
             title = Some(value);
             continue;
         }
-        if block_link(line, &mut links, active_grid(&mut root, &mut groups))? {
+        if block_link(line, &mut links, active_grid(&mut root, &mut groups), glyphs)? {
             continue;
         }
         let mut tokens = block_token_positions(line).into_iter();
@@ -1522,7 +1631,7 @@ fn blocks(lines: &[&str], width: usize) -> Diagram {
                         return Err("block: too many nested groups".into());
                     }
                     group_count += 1;
-                    let group = block_group(token, group_count)
+                    let group = block_group(token, group_count, glyphs)
                         .ok_or_else(|| syntax("block group", token))?;
                     if !group_ids.insert(group.id.clone()) {
                         return Err(format!("block: duplicate group {}", group.id));
@@ -1531,7 +1640,7 @@ fn blocks(lines: &[&str], width: usize) -> Diagram {
                 }
                 _ if token.starts_with(":::") => (),
                 _ => {
-                    let block = block_spec(token).ok_or_else(|| syntax("block", token))?;
+                    let block = block_spec(token, glyphs).ok_or_else(|| syntax("block", token))?;
                     active_grid(&mut root, &mut groups).items.push(block);
                 }
             }
@@ -1543,21 +1652,23 @@ fn blocks(lines: &[&str], width: usize) -> Diagram {
     let mut labels = HashMap::new();
     collect_block_labels(&root, &mut labels);
     normalize_blocks(&mut root, &group_ids, &mut HashSet::new(), &labels);
-    let mut rows = draw_block_grid(&root, width.min(MAX_CARD_WIDTH))
-        .unwrap_or_else(|| stacked_blocks(&root, width.min(MAX_CARD_WIDTH)));
+    let mut rows = draw_block_grid(&root, width.min(MAX_CARD_WIDTH), glyphs)
+        .unwrap_or_else(|| stacked_blocks(&root, width.min(MAX_CARD_WIDTH), glyphs));
     if !links.is_empty() {
-        section(&mut rows, "Links", width);
+        section(&mut rows, "Links", width, glyphs);
     }
     for link in links {
+        let arrow = link.arrow.render(glyphs);
         emit(
             &mut rows,
-            &link_line(&link.from, link.arrow, &link.to, &link.label),
+            &link_line(&link.from, &arrow, &link.to, &link.label),
             Role::Edge,
             false,
             width,
+            glyphs,
         );
     }
-    Ok(titled(rows, title.as_deref(), width))
+    Ok(titled(rows, title.as_deref(), width, glyphs))
 }
 
 fn active_grid<'a>(root: &'a mut BlockGrid, groups: &'a mut [Block]) -> &'a mut BlockGrid {
@@ -1703,7 +1814,7 @@ fn block_preferred_width(block: &Block, max_w: usize) -> usize {
     base.max(inner + 4).min(max_w)
 }
 
-fn draw_block_grid(grid: &BlockGrid, width: usize) -> Option<Rows> {
+fn draw_block_grid(grid: &BlockGrid, width: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     let mut tracks = minimum_block_tracks(grid, width)?;
     let columns = tracks.len();
     let mut available = width - (tracks.iter().sum::<usize>() + columns - 1);
@@ -1758,13 +1869,13 @@ fn draw_block_grid(grid: &BlockGrid, width: usize) -> Option<Rows> {
         }
         let block_width = offsets[col + block.span] - offsets[col] - 1;
         let content = if let Some(child) = &block.content {
-            let mut inner = block.card.body(block_width - 4);
+            let mut inner = block.card.body(block_width - 4, glyphs);
             if !child.items.is_empty() {
-                inner.extend(draw_block_grid(child, block_width - 4)?);
+                inner.extend(draw_block_grid(child, block_width - 4, glyphs)?);
             }
-            frame(inner, block_width, block.card.shape)
+            frame(inner, block_width, block.card.shape, glyphs)
         } else {
-            block.card.draw(block_width)
+            block.card.draw(block_width, glyphs)
         };
         band.push((offsets[col], content));
     }
@@ -1782,55 +1893,58 @@ fn finish_block_row(rows: &mut Rows, band: Vec<(usize, Rows)>) {
     }
 }
 
-fn stacked_blocks(grid: &BlockGrid, width: usize) -> Rows {
+fn stacked_blocks(grid: &BlockGrid, width: usize, glyphs: &DiagramGlyphs) -> Rows {
     let mut rows = Vec::new();
     for (row, col, block) in grid.positions() {
         let position = format!("[{},{}]", row.saturating_add(1), col + 1);
         if block.gap {
             emit(
                 &mut rows,
-                &format!("{position} space ×{}", block.span),
+                &format!("{position} space {}{}", glyphs.punct.times, block.span),
                 Role::Guide,
                 false,
                 width,
+                glyphs,
             );
             continue;
         }
         let card_width = block.card.preferred_width().max(20).min(width);
         let body_width = card_width - 4;
-        let mut body = block.card.body(body_width);
+        let mut body = block.card.body(body_width, glyphs);
         let location = if block.span > 1 {
             format!("{position} span {}", block.span)
         } else {
             position
         };
-        emit(&mut body, &location, Role::Guide, false, body_width);
+        emit(&mut body, &location, Role::Guide, false, body_width, glyphs);
         if let Some(child) = &block.content {
             if width >= 20 {
-                let mut outer = block.card.body(width - 4);
-                emit(&mut outer, &location, Role::Guide, false, width - 4);
-                outer.extend(stacked_blocks(child, width - 4));
-                rows.extend(frame(outer, width, block.card.shape));
+                let mut outer = block.card.body(width - 4, glyphs);
+                emit(&mut outer, &location, Role::Guide, false, width - 4, glyphs);
+                outer.extend(stacked_blocks(child, width - 4, glyphs));
+                rows.extend(frame(outer, width, block.card.shape, glyphs));
                 continue;
             }
-            rows.extend(frame(body, card_width, block.card.shape));
+            rows.extend(frame(body, card_width, block.card.shape, glyphs));
             emit(
                 &mut rows,
                 &format!("Inside {}", block.card.title),
                 Role::Guide,
                 false,
                 width,
+                glyphs,
             );
-            rows.extend(stacked_blocks(child, width));
+            rows.extend(stacked_blocks(child, width, glyphs));
             emit(
                 &mut rows,
                 &format!("End {}", block.card.title),
                 Role::Guide,
                 false,
                 width,
+                glyphs,
             );
         } else {
-            rows.extend(frame(body, card_width, block.card.shape));
+            rows.extend(frame(body, card_width, block.card.shape, glyphs));
         }
     }
     rows
@@ -1976,7 +2090,7 @@ fn parse_timeframe(input: &str, reset: bool) -> Option<TimeFrame<'_>> {
     Some(frame)
 }
 
-fn events(lines: &[&str], width: usize) -> Diagram {
+fn events(lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let source = lines
         .iter()
         .map(|line| comment(line))
@@ -2037,11 +2151,12 @@ fn events(lines: &[&str], width: usize) -> Diagram {
             card.detail("Reset frame", Role::Muted);
         }
         let lane = frame.lane.swimlane(frame.entity);
+        let solid_right = RelArrow::SolidRight.render(glyphs);
         if !frame.reset
             && frame.references.is_empty()
             && let Some((_, id)) = recent.iter().flatten().find(|(key, _)| *key != lane)
         {
-            links.push(format!("{id} ─▶ {} (inferred)", frame.id));
+            links.push(format!("{id} {solid_right} {} (inferred)", frame.id));
         }
         if let Some(payload) = &frame.inline {
             payload.append_to(&mut card);
@@ -2058,21 +2173,21 @@ fn events(lines: &[&str], width: usize) -> Diagram {
             if !frame_ids.contains(reference) {
                 return Err(format!("eventmodeling: unknown frame {reference}"));
             }
-            links.push(format!("{reference} ─▶ {} (reference)", frame.id));
+            links.push(format!("{reference} {solid_right} {} (reference)", frame.id));
         }
-        rows.extend(card.draw(card.preferred_width().min(width)));
+        rows.extend(card.draw(card.preferred_width().min(width), glyphs));
         if recent[0].is_some_and(|(key, _)| key != lane) {
             recent[1] = recent[0];
         }
         recent[0] = Some((lane, frame.id));
     }
     if !links.is_empty() {
-        section(&mut rows, "Frame links", width);
+        section(&mut rows, "Frame links", width, glyphs);
         for link in links {
-            emit(&mut rows, &link, Role::Edge, false, width);
+            emit(&mut rows, &link, Role::Edge, false, width, glyphs);
         }
     }
-    Ok(titled(rows, title.as_deref(), width))
+    Ok(titled(rows, title.as_deref(), width, glyphs))
 }
 
 #[derive(Clone, Copy)]
@@ -2196,16 +2311,16 @@ fn map_stages(input: &str) -> Option<Vec<MapStage>> {
     )
 }
 
-fn map_link(line: &str) -> Option<Relation> {
+fn map_link(line: &str, glyphs: &DiagramGlyphs) -> Option<Relation> {
     let (at, op, arrow, flow_label) = outside(line).find_map(|(at, _)| {
         let tail = &line[at..];
         for (op, arrow) in [
-            ("-.->", "┄▶"),
-            ("-->", "─▶"),
-            ("->", "─▶"),
-            ("+<>", "↔"),
-            ("+>", "⇒"),
-            ("+<", "⇐"),
+            ("-.->", RelArrow::DashedRight),
+            ("-->", RelArrow::SolidRight),
+            ("->", RelArrow::SolidRight),
+            ("+<>", RelArrow::BiDir),
+            ("+>", RelArrow::FlowRight),
+            ("+<", RelArrow::FlowLeft),
         ] {
             if tail.starts_with(op) {
                 return Some((at, op.len(), arrow, String::new()));
@@ -2215,7 +2330,12 @@ fn map_link(line: &str) -> Option<Relation> {
         let end = quoted_end(&tail[1..], '\'')?;
         let remainder = tail.get(end + 1..)?.trim_start();
         let after = remainder.strip_prefix('>')?;
-        Some((at, tail.len() - after.len(), "⇒", label(&value[..end - 2])))
+        Some((
+            at,
+            tail.len() - after.len(),
+            RelArrow::FlowRight,
+            label(&value[..end - 2]),
+        ))
     })?;
     let (to, inline_note) = parts(&line[at + op..], &[';']).next().map(|to| {
         (
@@ -2227,11 +2347,12 @@ fn map_link(line: &str) -> Option<Relation> {
     if from.is_empty() || to.is_empty() {
         return None;
     }
+    let sep = format!(" {} ", glyphs.punct.mid_dot);
     let label = [flow_label, label(inline_note)]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ");
+        .join(&sep);
     Some(Relation {
         from,
         to,
@@ -2277,7 +2398,7 @@ fn map_note(kind: &str, input: &str) -> Option<MapNote> {
     Some(MapNote { description, point })
 }
 
-fn parse_wardley(lines: &[&str]) -> Result<WardleyMap, String> {
+fn parse_wardley(lines: &[&str], glyphs: &DiagramGlyphs) -> Result<WardleyMap, String> {
     let mut map = WardleyMap {
         title: None,
         dimensions: (1100.0, 600.0),
@@ -2346,7 +2467,7 @@ fn parse_wardley(lines: &[&str]) -> Result<WardleyMap, String> {
                         continue;
                     }
                 }
-                map.links.push(map_link(line).ok_or_else(invalid)?);
+                map.links.push(map_link(line, glyphs).ok_or_else(invalid)?);
             }
         }
     }
@@ -2376,6 +2497,7 @@ fn draw_wardley_map(
     map: &WardleyMap,
     by_name: &HashMap<&str, usize>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<MapPlot> {
     const LEFT: usize = 4;
     const TOP: usize = 1;
@@ -2411,10 +2533,20 @@ fn draw_wardley_map(
     canvas.label((0, TOP + height / 2), "0.5", Role::Guide);
     canvas.label((0, TOP + height), "0.0", Role::Guide);
     canvas.wire(&[(LEFT, TOP), (LEFT, baseline), (last, baseline)]);
-    canvas.label((LEFT, TOP), "↑", Role::Guide);
-    canvas.label((last, baseline), "▶", Role::Guide);
+    canvas.label((LEFT, TOP), &glyphs.arrows.thin_up, Role::Guide);
+    canvas.label((last, baseline), &glyphs.arrows.right, Role::Guide);
     canvas.label((LEFT + 1, baseline + 2), "Evolution (X)", Role::Node);
 
+    let single_right = if text::width(&glyphs.arrows.thin_right) == 1 {
+        glyphs.arrows.thin_right.as_ref()
+    } else {
+        glyphs.arrows.right.as_ref()
+    };
+    let single_left = if text::width(&glyphs.arrows.thin_left) == 1 {
+        glyphs.arrows.thin_left.as_ref()
+    } else {
+        glyphs.arrows.left.as_ref()
+    };
     for movement in &map.moves {
         let Some(&index) = by_name.get(movement.name.as_str()) else {
             continue;
@@ -2429,13 +2561,13 @@ fn draw_wardley_map(
             continue;
         }
         let arrow = if end_x > start_x {
-            "→"
+            single_right
         } else if end_x < start_x {
-            "←"
+            single_left
         } else if end_y < start_y {
-            "↑"
+            glyphs.arrows.thin_up.as_ref()
         } else {
-            "↓"
+            glyphs.arrows.thin_down.as_ref()
         };
         canvas.wire_stroke(
             &[(start_x, start_y), (start_x, end_y), (end_x, end_y)],
@@ -2449,9 +2581,9 @@ fn draw_wardley_map(
         let x = LEFT + 1 + (stage.end * (last - LEFT) as f64).round() as usize;
         if x < last {
             for y in TOP..baseline {
-                canvas.frame_cell((x, y), "┆", Role::Guide);
+                canvas.frame_cell((x, y), &glyphs.box_draw.dash_v, Role::Guide);
             }
-            canvas.label((x, baseline), "┬", Role::Guide);
+            canvas.label((x, baseline), &glyphs.box_draw.tee_top, Role::Guide);
         }
         edges.push(x.min(width));
     }
@@ -2503,14 +2635,24 @@ fn draw_wardley_map(
         }
     }
     Some(MapPlot {
-        rows: canvas.finish(),
+        rows: canvas.finish(glyphs),
         collisions,
         axis_names,
     })
 }
 
-fn emit_component(rows: &mut Rows, index: usize, component: &MapComponent, width: usize) {
-    let kind = if component.anchor { "◆ " } else { "" };
+fn emit_component(
+    rows: &mut Rows,
+    index: usize,
+    component: &MapComponent,
+    width: usize,
+    glyphs: &DiagramGlyphs,
+) {
+    let kind = if component.anchor {
+        format!("{} ", glyphs.markers.anchor)
+    } else {
+        String::new()
+    };
     let MapPoint { x, y } = component.point;
     emit(
         rows,
@@ -2522,6 +2664,7 @@ fn emit_component(rows: &mut Rows, index: usize, component: &MapComponent, width
         Role::Text,
         false,
         width,
+        glyphs,
     );
     if let Some(parent) = &component.pipeline {
         emit(
@@ -2530,6 +2673,7 @@ fn emit_component(rows: &mut Rows, index: usize, component: &MapComponent, width
             Role::Muted,
             false,
             width,
+            glyphs,
         );
     }
     if !component.attributes.is_empty() {
@@ -2539,12 +2683,13 @@ fn emit_component(rows: &mut Rows, index: usize, component: &MapComponent, width
             Role::Muted,
             false,
             width,
+            glyphs,
         );
     }
 }
 
-fn wardley(lines: &[&str], width: usize) -> Diagram {
-    let map = parse_wardley(lines)?;
+fn wardley(lines: &[&str], width: usize, glyphs: &DiagramGlyphs) -> Diagram {
+    let map = parse_wardley(lines, glyphs)?;
     let by_name: HashMap<_, _> = map
         .components
         .iter()
@@ -2553,17 +2698,24 @@ fn wardley(lines: &[&str], width: usize) -> Diagram {
         .collect();
     let mut rows = Vec::new();
     if !map.components.is_empty() || !map.notes.is_empty() {
-        if let Some(plot) = draw_wardley_map(&map, &by_name, width) {
+        if let Some(plot) = draw_wardley_map(&map, &by_name, width, glyphs) {
             rows = plot.rows;
             if !plot.axis_names {
-                section(&mut rows, "Evolution Stages", width);
+                section(&mut rows, "Evolution Stages", width, glyphs);
                 for (i, stage) in map.stages.iter().enumerate() {
                     emit(
                         &mut rows,
-                        &format!("[{}] {} → {}", i + 1, stage.name, stage.end),
+                        &format!(
+                            "[{}] {} {} {}",
+                            i + 1,
+                            stage.name,
+                            glyphs.arrows.thin_right,
+                            stage.end
+                        ),
                         Role::Guide,
                         false,
                         width,
+                        glyphs,
                     );
                 }
             }
@@ -2574,16 +2726,22 @@ fn wardley(lines: &[&str], width: usize) -> Diagram {
                     Role::Guide,
                     false,
                     width,
+                    glyphs,
                 );
             }
             if !map.components.is_empty() {
-                section(&mut rows, "Components", width);
+                section(&mut rows, "Components", width, glyphs);
                 for (i, component) in map.components.iter().enumerate() {
-                    emit_component(&mut rows, i, component, width);
+                    emit_component(&mut rows, i, component, width, glyphs);
                 }
             }
         } else {
-            section(&mut rows, "Visibility × Evolution", width);
+            section(
+                &mut rows,
+                &format!("Visibility {} Evolution", glyphs.punct.times),
+                width,
+                glyphs,
+            );
             let mut by_stage = vec![Vec::new(); map.stages.len()];
             for (i, component) in map.components.iter().enumerate() {
                 if let Some(stage) = by_stage.get_mut(
@@ -2598,40 +2756,44 @@ fn wardley(lines: &[&str], width: usize) -> Diagram {
                 if components.is_empty() {
                     continue;
                 }
-                section(&mut rows, &stage.name, width);
+                section(&mut rows, &stage.name, width, glyphs);
                 for (i, component) in components {
-                    emit_component(&mut rows, i, component, width);
+                    emit_component(&mut rows, i, component, width, glyphs);
                 }
             }
         }
     }
     if !map.links.is_empty() {
-        section(&mut rows, "Dependencies", width);
+        section(&mut rows, "Dependencies", width, glyphs);
         for link in &map.links {
+            let arrow = link.arrow.render(glyphs);
             emit(
                 &mut rows,
-                &link_line(&link.from, link.arrow, &link.to, &link.label),
+                &link_line(&link.from, &arrow, &link.to, &link.label),
                 Role::Edge,
                 false,
                 width,
+                glyphs,
             );
         }
     }
     if !map.moves.is_empty() {
-        section(&mut rows, "Evolution", width);
+        section(&mut rows, "Evolution", width, glyphs);
+        let dashed_right = RelArrow::DashedRight.render(glyphs);
+        let solid_right = RelArrow::SolidRight.render(glyphs);
         for movement in &map.moves {
             let from = &movement.name;
             let x = movement.x;
             let line = if let Some(y) = movement.y {
-                format!("{from} ┄▶ [visibility {y}, evolution {x}]")
+                format!("{from} {dashed_right} [visibility {y}, evolution {x}]")
             } else {
-                format!("{from} ─▶ evolution {x}")
+                format!("{from} {solid_right} evolution {x}")
             };
-            emit(&mut rows, &line, Role::Edge, false, width);
+            emit(&mut rows, &line, Role::Edge, false, width, glyphs);
         }
     }
     if !map.notes.is_empty() {
-        section(&mut rows, "Annotations", width);
+        section(&mut rows, "Annotations", width, glyphs);
         for (i, note) in map.notes.iter().enumerate() {
             let MapPoint { x, y } = note.point;
             emit(
@@ -2644,8 +2806,9 @@ fn wardley(lines: &[&str], width: usize) -> Diagram {
                 Role::Text,
                 false,
                 width,
+                glyphs,
             );
         }
     }
-    Ok(titled(rows, map.title.as_deref(), width))
+    Ok(titled(rows, map.title.as_deref(), width, glyphs))
 }

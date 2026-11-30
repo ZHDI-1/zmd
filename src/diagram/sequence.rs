@@ -7,7 +7,9 @@ use crate::{
 
 use super::{
     canvas::{Canvas, Shape, Stroke},
-    clean_label, valid_id, wrap_str,
+    clean_label,
+    glyphs::DiagramGlyphs,
+    valid_id, wrap_str,
 };
 
 const TRANSCRIPT_WIDTH: usize = 30;
@@ -180,37 +182,43 @@ impl Arrow {
         })
     }
 
-    fn tip(self, right: bool) -> &'static str {
+    fn tip<'a>(self, right: bool, glyphs: &'a DiagramGlyphs) -> &'a str {
+        let a = &glyphs.arrows;
         match (self.head, right) {
             (Head::None, _) => "",
-            (Head::Filled | Head::Both, true) => "▸",
-            (Head::Filled | Head::Both, false) => "◂",
-            (Head::Cross, _) => "×",
-            (Head::Open, true) => "›",
-            (Head::Open, false) => "‹",
+            (Head::Filled | Head::Both, true) => &a.right,
+            (Head::Filled | Head::Both, false) => &a.left,
+            (Head::Cross, _) => &a.seq_destroy,
+            (Head::Open, true) => &a.open_right,
+            (Head::Open, false) => &a.open_left,
             (Head::Half { top, stick: false }, _) => match (top, right) {
-                (true, true) => "◢",
-                (true, false) => "◣",
-                (false, true) => "◥",
-                (false, false) => "◤",
+                (true, true) => &a.half_upper_right,
+                (true, false) => &a.half_upper_left,
+                (false, true) => &a.half_lower_right,
+                (false, false) => &a.half_lower_left,
             },
-            (Head::Half { top, stick: true }, _) if top == right => "╲",
-            (Head::Half { stick: true, .. }, _) => "╱",
+            (Head::Half { top, stick: true }, _) if top == right => &a.stick_down,
+            (Head::Half { stick: true, .. }, _) => &a.stick_up,
         }
     }
 
-    fn transcript(self) -> String {
-        let shaft = if self.stroke == Stroke::Dashed {
-            "┄┄"
+    fn transcript(self, glyphs: &DiagramGlyphs) -> String {
+        let unit = if self.stroke == Stroke::Dashed {
+            glyphs.box_draw.dash_h.as_ref()
         } else {
-            "──"
+            glyphs.box_draw.h.as_ref()
         };
+        let shaft = format!("{unit}{unit}");
         let start = if self.reverse || matches!(self.head, Head::Both) {
-            self.tip(false)
+            self.tip(false, glyphs)
         } else {
             ""
         };
-        let end = if self.reverse { "" } else { self.tip(true) };
+        let end = if self.reverse {
+            ""
+        } else {
+            self.tip(true, glyphs)
+        };
         format!("{start}{shaft}{end}")
     }
 }
@@ -220,6 +228,7 @@ pub(super) fn render_family(
     raw_lines: &[&str],
     config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Result<Vec<Vec<Span>>, String> {
     let source = raw_lines.join("\n");
     let mut sequence = Sequence::default();
@@ -234,14 +243,14 @@ pub(super) fn render_family(
     }
 
     let mirror = enabled(config, "mirrorActors");
-    let mut rows = match sequence.draw(limit, mirror) {
+    let mut rows = match sequence.draw(limit, mirror, glyphs) {
         Ok(rows) => rows,
-        Err(_) if limit >= TRANSCRIPT_WIDTH => sequence.transcript(limit),
+        Err(_) if limit >= TRANSCRIPT_WIDTH => sequence.transcript(limit, glyphs),
         Err(err) => return Err(err),
     };
     if let Some(title) = sequence.title.as_ref().filter(|title| !title.is_empty()) {
         let mut titled = Vec::new();
-        transcript_row(&mut titled, title, Role::Node, 0, limit);
+        transcript_row(&mut titled, title, Role::Node, 0, limit, glyphs);
         for span in titled.iter_mut().flatten() {
             span.style.bold = true;
         }
@@ -1474,7 +1483,7 @@ fn label_width(s: &str) -> usize {
     s.split('\n').map(text::width).max().unwrap_or(0)
 }
 
-fn wrapped(s: &str, width: usize) -> Vec<String> {
+fn wrapped(s: &str, width: usize, fallback: &str) -> Vec<String> {
     let mut rows = Vec::new();
     for row in wrap_str(s, Some(width)) {
         let row = row.trim_end();
@@ -1486,7 +1495,7 @@ fn wrapped(s: &str, width: usize) -> Vec<String> {
         for glyph in &mut glyphs {
             // A grapheme wider than its entire line cannot be split across cells.
             if glyph.width() > width {
-                glyph.text = "�".into();
+                glyph.text = fallback.into();
                 glyph.set_width(1);
             }
         }
@@ -1516,7 +1525,7 @@ impl Sequence {
         max.max(1)
     }
 
-    fn layout(&self, limit: usize) -> Result<Layout, String> {
+    fn layout(&self, limit: usize, glyphs: &DiagramGlyphs) -> Result<Layout, String> {
         let count = self.lanes.len();
         let inset = self.frame_inset();
         // The first and last entries are the padding outside the participant boxes.
@@ -1643,7 +1652,7 @@ impl Sequence {
                     let layout = LaneLayout {
                         x,
                         width,
-                        labels: wrapped(&lane.label, width - padding),
+                        labels: wrapped(&lane.label, width - padding, &glyphs.punct.fallback_char),
                     };
                     x += width + gap;
                     layout
@@ -1654,7 +1663,7 @@ impl Sequence {
         Err(format!("too wide: need {required} cols, pane {limit}"))
     }
 
-    fn box_bands(&self, layout: &Layout) -> Vec<(usize, usize, Vec<String>)> {
+    fn box_bands(&self, layout: &Layout, glyphs: &DiagramGlyphs) -> Vec<(usize, usize, Vec<String>)> {
         let mut bands = Vec::new();
         for (group, run) in self
             .lanes
@@ -1669,7 +1678,11 @@ impl Sequence {
                 let left = layout.lanes[run.start].x;
                 let last = &layout.lanes[run.end - 1];
                 let width = last.x + last.width - left;
-                bands.push((left, width, wrapped(&self.boxes[group], width - 4)));
+                bands.push((
+                    left,
+                    width,
+                    wrapped(&self.boxes[group], width - 4, &glyphs.punct.fallback_char),
+                ));
             }
         }
         bands
@@ -1684,7 +1697,8 @@ struct VisualEvent {
 }
 
 impl VisualEvent {
-    fn new(event: &Event, layout: &Layout, row: usize) -> Self {
+    fn new(event: &Event, layout: &Layout, row: usize, glyphs: &DiagramGlyphs) -> Self {
+        let fallback = glyphs.punct.fallback_char.as_ref();
         let (left, width, lines) = match event {
             Event::Message(message) => {
                 let (left, width) = layout.message_bounds(message);
@@ -1709,7 +1723,7 @@ impl VisualEvent {
                 let lines = if caption.is_empty() {
                     Vec::new()
                 } else {
-                    wrapped(&caption, wider)
+                    wrapped(&caption, wider, fallback)
                 };
                 (left, wider, lines)
             }
@@ -1725,15 +1739,15 @@ impl VisualEvent {
                 } else {
                     4
                 };
-                (left, width, wrapped(label, width - padding))
+                (left, width, wrapped(label, width - padding, fallback))
             }
             Event::Open(label) | Event::Branch(label) => {
                 let width = layout.body_width();
-                (layout.left(), width, wrapped(label, width - 2))
+                (layout.left(), width, wrapped(label, width - 2, fallback))
             }
             Event::Comment(label) => {
                 let width = layout.body_width();
-                (layout.left(), width, wrapped(label, width))
+                (layout.left(), width, wrapped(label, width, fallback))
             }
             Event::Close | Event::Activation { .. } => (0, 0, Vec::new()),
         };
@@ -1796,9 +1810,15 @@ impl Sequence {
             .collect()
     }
 
-    fn draw(&self, limit: usize, mirror: bool) -> Result<Vec<Vec<Span>>, String> {
-        let layout = self.layout(limit)?;
-        let bands = self.box_bands(&layout);
+    fn draw(
+        &self,
+        limit: usize,
+        mirror: bool,
+        glyphs: &DiagramGlyphs,
+    ) -> Result<Vec<Vec<Span>>, String> {
+        let bx = &glyphs.box_draw;
+        let layout = self.layout(limit, glyphs)?;
+        let bands = self.box_bands(&layout, glyphs);
         let header = bands
             .iter()
             .map(|(_, _, labels)| labels.len())
@@ -1813,7 +1833,7 @@ impl Sequence {
         let mut next_y = header + headers_height + 2;
         let mut plans = Vec::new();
         for event in &self.events {
-            let plan = VisualEvent::new(event, &layout, next_y);
+            let plan = VisualEvent::new(event, &layout, next_y, glyphs);
             next_y += plan.height(event, &layout);
             if next_y > 600 {
                 return Err("sequence diagram too tall".into());
@@ -1827,11 +1847,18 @@ impl Sequence {
         )?;
         for (x, width, labels) in bands {
             for (row, label) in labels.iter().enumerate() {
-                draw_rule(&mut canvas, x, x + width - 1, row, label, ("╶", "─", "╴"));
+                draw_rule(
+                    &mut canvas,
+                    x,
+                    x + width - 1,
+                    row,
+                    label,
+                    (&bx.cap_left, &bx.h, &bx.cap_right),
+                );
             }
         }
         let mut lifelines = self.lifelines();
-        self.draw_headers(&mut canvas, &layout, &lifelines, header, headers_height);
+        self.draw_headers(&mut canvas, &layout, &lifelines, header, headers_height, glyphs);
         let mut depth = 0_usize;
         for (event, plan) in self.events.iter().zip(plans) {
             let end = plan.row + plan.height(event, &layout) - 1;
@@ -1848,12 +1875,16 @@ impl Sequence {
                     canvas.wire(&[(center, first - 1), (center, last)]);
                     for y in first..=last {
                         if state.depth != 0 {
-                            canvas.label((center, y), "┃", Role::Edge);
+                            canvas.label((center, y), &bx.thick_v, Role::Edge);
                         }
                         if state.depth > 1 {
                             canvas.label(
                                 (center + 1, y),
-                                if state.depth > 2 { "┃" } else { "│" },
+                                if state.depth > 2 {
+                                    bx.thick_v.as_ref()
+                                } else {
+                                    bx.v.as_ref()
+                                },
                                 Role::Edge,
                             );
                         }
@@ -1871,38 +1902,44 @@ impl Sequence {
             }
             match event {
                 Event::Message(message) => {
-                    self.draw_message(&mut canvas, &layout, &plan, message, &mut lifelines)
+                    self.draw_message(&mut canvas, &layout, &plan, message, &mut lifelines, glyphs)
                 }
                 Event::Note { .. } => {
                     let blank = " ".repeat(plan.width - 2);
                     for y in plan.row + 1..end {
                         canvas.label((plan.left + 1, y), &blank, Role::Text);
                     }
-                    canvas.rectangle((plan.left, plan.row), plan.width, &plan.lines, Shape::Note)
+                    canvas.rectangle(
+                        (plan.left, plan.row),
+                        plan.width,
+                        &plan.lines,
+                        Shape::Note,
+                        glyphs,
+                    )
                 }
                 Event::Activation { lane, start, .. } => {
                     let center = layout.lanes[*lane].center();
                     set_activation(&mut lifelines[*lane], *start);
                     let mark = if *start || lifelines[*lane].depth > 0 {
-                        "┃"
+                        bx.thick_v.as_ref()
                     } else {
-                        "╿"
+                        bx.thick_v_end.as_ref()
                     };
                     canvas.label((center, plan.row), mark, Role::Edge);
                 }
                 Event::Open(_) | Event::Branch(_) => {
                     let open = matches!(event, Event::Open(_));
                     let edge = if open { depth } else { depth.saturating_sub(1) };
-                    let rule = if open {
-                        ("╭", "─", "╮")
+                    let rule: (&str, &str, &str) = if open {
+                        (&bx.round_tl, &bx.h, &bx.round_tr)
                     } else {
-                        ("├", "┄", "┤")
+                        (&bx.tee_left, &bx.dash_h, &bx.tee_right)
                     };
                     for (offset, caption) in plan.lines.iter().enumerate() {
                         let rule = if offset == 0 {
                             rule
                         } else {
-                            ("│", " ", "│")
+                            (bx.v.as_ref(), " ", bx.v.as_ref())
                         };
                         draw_rule(
                             &mut canvas,
@@ -1922,7 +1959,7 @@ impl Sequence {
                         layout.cols - 1 - depth,
                         plan.row,
                         "",
-                        ("╰", "─", "╯"),
+                        (&bx.round_bl, &bx.h, &bx.round_br),
                     );
                 }
                 Event::Comment(_) => {
@@ -1931,15 +1968,10 @@ impl Sequence {
             }
         }
         if mirror {
-            self.draw_headers(&mut canvas, &layout, &lifelines, next_y, headers_height);
+            self.draw_headers(&mut canvas, &layout, &lifelines, next_y, headers_height, glyphs);
         }
-        let mut rows = canvas.finish();
+        let mut rows = canvas.finish_with_dash(glyphs, &bx.msg_dash_h);
         for row in &mut rows {
-            for span in row.iter_mut().filter(|span| span.style.role == Role::Edge) {
-                if span.text.contains('┄') {
-                    span.text = span.text.replace('┄', "╌");
-                }
-            }
             while let Some(last) = row.last_mut() {
                 last.text.truncate(last.text.trim_end().len());
                 if !last.text.is_empty() {
@@ -1958,12 +1990,19 @@ impl Sequence {
         lifelines: &[Lifeline],
         row: usize,
         height: usize,
+        glyphs: &DiagramGlyphs,
     ) {
         for ((lane, participant), state) in layout.lanes.iter().zip(&self.lanes).zip(lifelines) {
             if state.alive {
                 let mut labels = lane.labels.clone();
                 labels.resize(height, String::new());
-                canvas.rectangle((lane.x, row), lane.width, &labels, participant.shape);
+                canvas.rectangle(
+                    (lane.x, row),
+                    lane.width,
+                    &labels,
+                    participant.shape,
+                    glyphs,
+                );
             }
         }
     }
@@ -1975,6 +2014,7 @@ impl Sequence {
         plan: &VisualEvent,
         message: &Message,
         lifelines: &mut [Lifeline],
+        glyphs: &DiagramGlyphs,
     ) {
         paint_lines(canvas, plan, Role::Text);
         let (from, to) = (
@@ -2007,7 +2047,11 @@ impl Sequence {
             to + 1
         };
         if message.arrow.reverse || matches!(message.arrow.head, Head::Both) {
-            canvas.label((start_tip, y), message.arrow.tip(!away_right), Role::Edge);
+            canvas.label(
+                (start_tip, y),
+                message.arrow.tip(!away_right, glyphs),
+                Role::Edge,
+            );
         }
         let cross_at_destroyed = message.destroy == Some(message.to)
             && !message.arrow.reverse
@@ -2015,7 +2059,7 @@ impl Sequence {
         if !message.arrow.reverse && !cross_at_destroyed {
             canvas.label(
                 (end_tip, end_y),
-                message.arrow.tip(away_right != self_call),
+                message.arrow.tip(away_right != self_call, glyphs),
                 Role::Edge,
             );
         }
@@ -2023,28 +2067,33 @@ impl Sequence {
             let lane = if start { message.to } else { message.from };
             set_activation(&mut lifelines[lane], start);
             if start {
-                canvas.label((to, end_y), "┃", Role::Edge);
+                canvas.label((to, end_y), &glyphs.box_draw.thick_v, Role::Edge);
             }
         }
         if message.central.0 {
-            canvas.label((from, y), "○", Role::Edge);
+            canvas.label((from, y), &glyphs.arrows.seq_central, Role::Edge);
         }
         if message.central.1 {
-            canvas.label((to, end_y), "○", Role::Edge);
+            canvas.label((to, end_y), &glyphs.arrows.seq_central, Role::Edge);
         }
         if let Some(lane) = message.create {
             let header = &layout.lanes[lane];
-            canvas.label((header.center(), end_y), "⊕", Role::Node);
+            canvas.label((header.center(), end_y), &glyphs.arrows.seq_create, Role::Node);
             canvas.rectangle(
                 (header.x, end_y + 1),
                 header.width,
                 &header.labels,
                 self.lanes[lane].shape,
+                glyphs,
             );
             lifelines[lane].alive = true;
         }
         if let Some(lane) = message.destroy {
-            canvas.label((layout.lanes[lane].center(), end_y), "×", Role::Node);
+            canvas.label(
+                (layout.lanes[lane].center(), end_y),
+                &glyphs.arrows.seq_destroy,
+                Role::Node,
+            );
             lifelines[lane] = Lifeline {
                 alive: false,
                 depth: 0,
@@ -2091,9 +2140,9 @@ fn draw_rule(
 }
 
 impl Sequence {
-    fn transcript(&self, limit: usize) -> Vec<Vec<Span>> {
+    fn transcript(&self, limit: usize, glyphs: &DiagramGlyphs) -> Vec<Vec<Span>> {
         let mut rows = Vec::new();
-        transcript_row(&mut rows, "Sequence transcript", Role::Node, 0, limit);
+        transcript_row(&mut rows, "Sequence transcript", Role::Node, 0, limit, glyphs);
         let refs: Vec<_> = self
             .lanes
             .iter()
@@ -2122,7 +2171,7 @@ impl Sequence {
                 } else {
                     format!("Box {name}")
                 };
-                transcript_row(&mut rows, &title, Role::Node, 0, limit);
+                transcript_row(&mut rows, &title, Role::Node, 0, limit, glyphs);
             }
             let name = if lane.id.is_empty() || lane.id == lane.label || lane.id == refs[i] {
                 lane.label.clone()
@@ -2134,7 +2183,7 @@ impl Sequence {
             } else {
                 format!("{}  {name}", refs[i])
             };
-            transcript_row(&mut rows, &key, Role::Text, 2, limit);
+            transcript_row(&mut rows, &key, Role::Text, 2, limit, glyphs);
             previous_group = lane.group;
         }
         rows.push(Vec::new());
@@ -2149,32 +2198,40 @@ impl Sequence {
                     let to = &refs[message.to];
                     if let Some(lane) = message.create {
                         let label = format!("create {}", refs[lane]);
-                        transcript_row(&mut rows, &label, Role::Guide, at, limit);
+                        transcript_row(&mut rows, &label, Role::Guide, at, limit, glyphs);
                     }
                     let prefix = message
                         .number
                         .as_ref()
                         .map_or_else(String::new, |n| format!("{n}. "));
-                    let start = if message.central.0 { "○" } else { "" };
-                    let end = if message.central.1 { "○" } else { "" };
-                    let connector = message.arrow.transcript();
+                    let start = if message.central.0 {
+                        glyphs.arrows.seq_central.as_ref()
+                    } else {
+                        ""
+                    };
+                    let end = if message.central.1 {
+                        glyphs.arrows.seq_central.as_ref()
+                    } else {
+                        ""
+                    };
+                    let connector = message.arrow.transcript(glyphs);
                     let mut label = format!("{prefix}{from}{start} {connector} {end}{to}");
                     if !message.label.is_empty() {
                         label.push_str(": ");
                         label.push_str(&message.label);
                     }
-                    transcript_row(&mut rows, &label, Role::Text, at, limit);
+                    transcript_row(&mut rows, &label, Role::Text, at, limit, glyphs);
                     if let Some(start) = message.activation {
                         let label = if start {
                             format!("activate {to}")
                         } else {
                             format!("deactivate {from}")
                         };
-                        transcript_row(&mut rows, &label, Role::Guide, at, limit);
+                        transcript_row(&mut rows, &label, Role::Guide, at, limit, glyphs);
                     }
                     if let Some(lane) = message.destroy {
-                        let label = format!("destroy {} ×", refs[lane]);
-                        transcript_row(&mut rows, &label, Role::Guide, at, limit);
+                        let label = format!("destroy {} {}", refs[lane], glyphs.arrows.seq_destroy);
+                        transcript_row(&mut rows, &label, Role::Guide, at, limit, glyphs);
                     }
                 }
                 Event::Note {
@@ -2194,7 +2251,7 @@ impl Sequence {
                         format!("{}, {}", refs[*from], refs[*to])
                     };
                     let caption = format!("Note {placement} {endpoints}: {label}");
-                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit);
+                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit, glyphs);
                 }
                 Event::Activation { lane, start, call } => {
                     if *call && !start {
@@ -2202,13 +2259,13 @@ impl Sequence {
                     }
                     let verb = if *start { "activate" } else { "deactivate" };
                     let caption = format!("{verb} {}", refs[*lane]);
-                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit);
+                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit, glyphs);
                     if *call && *start {
                         depth += 1;
                     }
                 }
                 Event::Open(label) => {
-                    transcript_row(&mut rows, label, Role::Node, indent(depth), limit);
+                    transcript_row(&mut rows, label, Role::Node, indent(depth), limit, glyphs);
                     depth += 1;
                 }
                 Event::Branch(label) => {
@@ -2218,11 +2275,12 @@ impl Sequence {
                         Role::Node,
                         indent(depth.saturating_sub(1)),
                         limit,
+                        glyphs,
                     );
                 }
                 Event::Close => {
                     depth = depth.saturating_sub(1);
-                    transcript_row(&mut rows, "end", Role::Node, indent(depth), limit);
+                    transcript_row(&mut rows, "end", Role::Node, indent(depth), limit, glyphs);
                 }
                 Event::Comment(label) => {
                     let caption = label
@@ -2230,7 +2288,7 @@ impl Sequence {
                         .map(|line| format!("// {line}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit);
+                    transcript_row(&mut rows, &caption, Role::Guide, indent(depth), limit, glyphs);
                 }
             }
         }
@@ -2238,9 +2296,16 @@ impl Sequence {
     }
 }
 
-fn transcript_row(rows: &mut Vec<Vec<Span>>, s: &str, role: Role, indent: usize, limit: usize) {
+fn transcript_row(
+    rows: &mut Vec<Vec<Span>>,
+    s: &str,
+    role: Role,
+    indent: usize,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) {
     let width = limit.saturating_sub(indent);
-    for line in wrapped(s, width) {
+    for line in wrapped(s, width, &glyphs.punct.fallback_char) {
         if line.is_empty() {
             rows.push(Vec::new());
         } else {

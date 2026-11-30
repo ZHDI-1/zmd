@@ -1299,7 +1299,7 @@ impl Layout<'_> {
                 let outcome = if source || self.options.raw.is_some() {
                     Err(None)
                 } else {
-                    diagram::render_detailed(text, render_limit).map_err(Some)
+                    diagram::render_detailed_with(text, render_limit, &self.icons.diagram).map_err(Some)
                 };
                 self.figure(
                     doc,

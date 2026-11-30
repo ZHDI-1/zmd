@@ -442,7 +442,7 @@ fn diagram_families_directions_and_source_fallback() {
         (
             "flowchart TD\nA[开始] -->|read| B{解析}\nB --> C[Finish]",
             "解析",
-            "▾",
+            "▼",
         ),
         (
             "sequenceDiagram\nparticipant A as 客户端\nA->>B: Request\nB-->>A: 回复",
@@ -452,17 +452,17 @@ fn diagram_families_directions_and_source_fallback() {
         (
             "stateDiagram-v2\n[*] --> Idle\nIdle --> Work: request\nWork --> [*]",
             "request",
-            "◎",
+            "",
         ),
         (
             "classDiagram\nclass Doc {\n+String name\n}\nDoc --|> Base",
             "+String name",
-            "△",
+            "󰚶",
         ),
         (
             "erDiagram\nDOC ||--o{ SECTION : owns\nDOC {\nint id PK\n}",
             "int id PK",
-            "⋔",
+            "○{",
         ),
     ];
     for (source, label, edge) in examples {
@@ -1349,7 +1349,7 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            loop_text.contains("retry") && loop_text.contains('◂'),
+            loop_text.contains("retry") && loop_text.contains('◄'),
             "{dir}:\n{loop_text}"
         );
     }
@@ -1501,8 +1501,8 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
         .map(|r| r.iter().map(|s| s.text.as_str()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(er_text.contains("║") && er_text.contains("◯⋔"), "{er_text}");
-    assert!(!er_text.contains('▸'), "ER outline must not turn cardinality into ▸:\n{er_text}");
+    assert!(er_text.contains("║") && er_text.contains("○{"), "{er_text}");
+    assert!(!er_text.contains('►'), "ER outline must not turn cardinality into ►:\n{er_text}");
 
     // L2: Left-aligned cards share document margin (2 cols at width 52, 1 col at width 32).
     let left_card = headless(
@@ -1952,7 +1952,7 @@ flowchart TB
     }
     let out140 = headless(arch.into(), 140, &Config::default());
     assert!(out140.contains("╭─ 1. 统一接入与确定性快路径"), "{out140}");
-    assert!(out140.contains("▴"), "bidirectional <--> must render vertical ▴ head:\n{out140}");
+    assert!(out140.contains("▲"), "bidirectional <--> must render vertical ▲ head:\n{out140}");
     assert!(!out140.contains('‹'), "vertical <--> must not leak sideways ‹:\n{out140}");
 
     // Styling directives & inline :::class syntax parse cleanly without falling back to source.

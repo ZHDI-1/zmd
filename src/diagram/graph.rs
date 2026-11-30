@@ -9,8 +9,10 @@ use crate::{
 };
 
 use super::{
-    canvas::{Canvas, Point, Shape, Stroke},
-    clean_label, statements, wrap_lines, wrap_row, wrap_str,
+    canvas::{Canvas, Point, SEP_SOLID, Shape, Stroke},
+    clean_label,
+    glyphs::{ArrowDir, DiagramGlyphs},
+    statements, wrap_lines, wrap_row, wrap_str,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -49,34 +51,129 @@ impl Direction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StateEndpoint {
+    Start,
+    End,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum NodeBadge {
+    Custom(String),
+    StateKind(String),
+    Circle,
+    StateStart,
+    StateEnd,
+    Junction,
+    CrossCircle,
+    TriangleUp,
+    TriangleDown,
+    LeanRight,
+    LeanLeft,
+    ForkJoin,
+    Hourglass,
+    Bolt,
+}
+
+impl NodeBadge {
+    fn render<'a>(&'a self, glyphs: &'a DiagramGlyphs) -> Cow<'a, str> {
+        match self {
+            Self::Custom(text) => Cow::Borrowed(text.as_str()),
+            Self::StateKind(kind) => Cow::Owned(format!(
+                "{} {kind} {}",
+                glyphs.box_draw.thick_h, glyphs.box_draw.thick_h
+            )),
+            Self::Circle => Cow::Borrowed(glyphs.uml.lollipop.as_ref()),
+            Self::StateStart => Cow::Borrowed(glyphs.markers.state_start.as_ref()),
+            Self::StateEnd => Cow::Borrowed(glyphs.markers.state_end.as_ref()),
+            Self::Junction => Cow::Owned(format!("{} junction", glyphs.badges.junction)),
+            Self::CrossCircle => Cow::Borrowed(glyphs.markers.cross_circle.as_ref()),
+            Self::TriangleUp => Cow::Borrowed(glyphs.uml.hollow_up.as_ref()),
+            Self::TriangleDown => Cow::Borrowed(glyphs.uml.hollow_down.as_ref()),
+            Self::LeanRight => Cow::Owned(format!(
+                "{} {}",
+                glyphs.box_draw.diag_up, glyphs.arrows.thin_right
+            )),
+            Self::LeanLeft => Cow::Owned(format!(
+                "{} {}",
+                glyphs.arrows.thin_left, glyphs.box_draw.diag_down
+            )),
+            Self::ForkJoin => Cow::Borrowed(glyphs.box_draw.thick_h.as_ref()),
+            Self::Hourglass => Cow::Borrowed(glyphs.badges.hourglass.as_ref()),
+            Self::Bolt => Cow::Borrowed(glyphs.badges.bolt.as_ref()),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MemberLine {
+    Plain(String),
+    Annotated(String, String),
+}
+
+impl MemberLine {
+    fn render(&self, glyphs: &DiagramGlyphs) -> String {
+        match self {
+            Self::Plain(text) => text.clone(),
+            Self::Annotated(field, comment) => {
+                format!("{field} {} {comment}", glyphs.punct.em_dash)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Node {
     title: String,
+    endpoint: Option<StateEndpoint>,
     explicit_title: bool,
-    members: Vec<String>,
+    members: Vec<MemberLine>,
     methods: Vec<String>,
     annotations: Vec<String>,
     generic: String,
-    badge: Option<String>,
+    badge: Option<NodeBadge>,
     badge_below: bool,
     shape: Shape,
 }
 
 impl Node {
-    fn labels(&self) -> Vec<String> {
-        let mut result = self.annotations.clone();
-        if !self.badge_below {
-            result.extend(self.badge.iter().cloned());
+    fn display_title<'a>(&'a self, glyphs: &'a DiagramGlyphs) -> Cow<'a, str> {
+        match self.endpoint {
+            Some(StateEndpoint::Start) => Cow::Borrowed(glyphs.markers.state_start.as_ref()),
+            Some(StateEndpoint::End) => Cow::Borrowed(glyphs.markers.state_end.as_ref()),
+            None => Cow::Borrowed(self.title.as_str()),
         }
-        result.push(format!("{}{}", self.title, self.generic));
-        if self.badge_below {
-            result.extend(self.badge.iter().cloned());
+    }
+
+    fn labels(&self, glyphs: &DiagramGlyphs) -> Vec<String> {
+        let mut result: Vec<String> = self
+            .annotations
+            .iter()
+            .map(|name| {
+                format!(
+                    "{}{name}{}",
+                    glyphs.punct.guillemet_open, glyphs.punct.guillemet_close
+                )
+            })
+            .collect();
+        if !self.badge_below
+            && let Some(badge) = &self.badge
+        {
+            result.push(badge.render(glyphs).into_owned());
         }
-        for compartment in [&self.members, &self.methods] {
-            if !compartment.is_empty() {
-                result.push("──".into());
-                result.extend(compartment.iter().cloned());
-            }
+        result.push(format!("{}{}", self.display_title(glyphs), self.generic));
+        if self.badge_below
+            && let Some(badge) = &self.badge
+        {
+            result.push(badge.render(glyphs).into_owned());
+        }
+        if !self.members.is_empty() {
+            result.push(SEP_SOLID.into());
+            result.extend(self.members.iter().map(|m| m.render(glyphs)));
+        }
+        if !self.methods.is_empty() {
+            result.push(SEP_SOLID.into());
+            result.extend(self.methods.iter().cloned());
         }
         result
             .iter()
@@ -96,13 +193,14 @@ impl Node {
         if member.contains('(') {
             self.methods.push(member);
         } else if !member.is_empty() {
-            self.members.push(member);
+            self.members.push(MemberLine::Plain(member));
         }
     }
 
     fn apply_metadata(&mut self, data: &Metadata) -> bool {
         if let Some(label) = metadata_text(data, "label") {
             self.title = clean_label(label);
+            self.endpoint = None;
         }
         if let Some(shape) = metadata_text(data, "shape") {
             let Some((resolved, badge)) = metadata_shape(shape) else {
@@ -116,10 +214,10 @@ impl Node {
                 Some("circle" | "rounded") => Shape::Round,
                 _ => Shape::Square,
             };
-            self.badge = Some(format!("[icon: {}]", clean_label(icon)));
+            self.badge = Some(NodeBadge::Custom(format!("[icon: {}]", clean_label(icon))));
         } else if metadata_text(data, "img").is_some() {
             self.shape = Shape::Note;
-            self.badge = Some("[image]".into());
+            self.badge = Some(NodeBadge::Custom("[image]".into()));
         }
         if let Some(pos) = metadata_text(data, "pos") {
             self.badge_below = pos == "b";
@@ -130,10 +228,67 @@ impl Node {
 
 type Metadata = serde_yaml::Mapping;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EdgeHead {
+    Arrow,
+    Cross,
+    OpenDiamond,
+    FilledDiamond,
+    HollowTriangle,
+    Lollipop,
+    ErOnlyOne,
+    ErZeroOrOne,
+    ErOneOrMore,
+    ErZeroOrMore,
+    ErUnknown,
+}
+
+impl EdgeHead {
+    fn canvas_glyph(self, dir: ArrowDir, is_start: bool, glyphs: &DiagramGlyphs) -> Cow<'_, str> {
+        let u = &glyphs.uml;
+        match self {
+            Self::Arrow => Cow::Borrowed(glyphs.arrows.head(dir)),
+            Self::HollowTriangle => Cow::Borrowed(u.hollow(dir)),
+            Self::Cross => Cow::Borrowed(u.cross.as_ref()),
+            Self::OpenDiamond => Cow::Borrowed(u.open_diamond.as_ref()),
+            Self::FilledDiamond => Cow::Borrowed(u.filled_diamond.as_ref()),
+            Self::Lollipop => Cow::Borrowed(u.lollipop.as_ref()),
+            Self::ErOnlyOne => Cow::Borrowed(u.er_double_one.as_ref()),
+            Self::ErZeroOrOne => Cow::Owned(if is_start {
+                format!("{}{}", u.er_one, u.er_zero)
+            } else {
+                format!("{}{}", u.er_zero, u.er_one)
+            }),
+            Self::ErOneOrMore => Cow::Owned(if is_start {
+                format!("{}{}", u.er_crow_left, u.er_one)
+            } else {
+                format!("{}{}", u.er_one, u.er_crow_right)
+            }),
+            Self::ErZeroOrMore => Cow::Owned(if is_start {
+                format!("{}{}", u.er_crow_left, u.er_zero)
+            } else {
+                format!("{}{}", u.er_zero, u.er_crow_right)
+            }),
+            Self::ErUnknown => Cow::Borrowed("u"),
+        }
+    }
+
+    fn outline_glyph(self, dir: ArrowDir, is_start: bool, glyphs: &DiagramGlyphs) -> String {
+        let mark = self.canvas_glyph(dir, is_start, glyphs);
+        match self {
+            Self::ErOnlyOne => format!("{mark} 1 "),
+            Self::ErZeroOrOne => format!("{mark} 0..1 "),
+            Self::ErOneOrMore => format!("{mark} 1..* "),
+            Self::ErZeroOrMore => format!("{mark} 0..* "),
+            _ => mark.into_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Connector {
-    start: Option<&'static str>,
-    end: Option<&'static str>,
+    start: Option<EdgeHead>,
+    end: Option<EdgeHead>,
     stroke: Stroke,
     span: usize,
 }
@@ -143,8 +298,9 @@ struct Edge {
     from: usize,
     to: usize,
     label: String,
-    start: Option<&'static str>,
-    end: Option<&'static str>,
+    multiplicities: (Option<String>, Option<String>),
+    start: Option<EdgeHead>,
+    end: Option<EdgeHead>,
     stroke: Stroke,
     span: usize,
     id: Option<String>,
@@ -159,11 +315,18 @@ enum NoteSide {
 }
 
 impl Edge {
-    fn new(from: usize, to: usize, connector: Connector, label: String) -> Self {
+    fn new(
+        from: usize,
+        to: usize,
+        connector: Connector,
+        label: String,
+        multiplicities: (Option<String>, Option<String>),
+    ) -> Self {
         Self {
             from,
             to,
             label,
+            multiplicities,
             start: connector.start,
             end: connector.end,
             stroke: connector.stroke,
@@ -172,6 +335,31 @@ impl Edge {
             metadata: Metadata::new(),
             attachment: None,
         }
+    }
+
+    fn has_label(&self) -> bool {
+        !self.label.is_empty()
+            || self.multiplicities.0.is_some()
+            || self.multiplicities.1.is_some()
+    }
+
+    fn display_label(&self, glyphs: &DiagramGlyphs) -> String {
+        if self.multiplicities.0.is_none() && self.multiplicities.1.is_none() {
+            return self.label.clone();
+        }
+        let mut parts = Vec::new();
+        if let Some(source) = &self.multiplicities.0 {
+            parts.push(format!("[{source}]"));
+        }
+        if !self.label.is_empty() {
+            parts.push(self.label.clone());
+        } else if self.multiplicities.1.is_some() && !parts.is_empty() {
+            parts.push(glyphs.punct.mid_dot.to_string());
+        }
+        if let Some(target) = &self.multiplicities.1 {
+            parts.push(format!("[{target}]"));
+        }
+        parts.join(" ")
     }
 
     fn note_and_target(&self) -> Option<(usize, usize)> {
@@ -189,19 +377,25 @@ impl Edge {
         }
     }
 
-    fn outline(&self, target: &str) -> String {
-        let wire = match self.stroke {
-            Stroke::Solid => "─",
-            Stroke::Dashed => "╌",
-            Stroke::Thick => "━",
+    fn outline(&self, target: &str, glyphs: &DiagramGlyphs) -> String {
+        let bx = &glyphs.box_draw;
+        let wire: &str = match self.stroke {
+            Stroke::Solid => &bx.h,
+            Stroke::Dashed => &bx.msg_dash_h,
+            Stroke::Thick => &bx.thick_h,
             Stroke::Invisible => " ",
         };
-        let start = outline_marker(self.start, "◂");
-        let end = outline_marker(self.end, "▸");
-        if self.label.is_empty() {
+        let start = self
+            .start
+            .map_or_else(String::new, |head| head.outline_glyph(ArrowDir::Left, true, glyphs));
+        let end = self
+            .end
+            .map_or_else(String::new, |head| head.outline_glyph(ArrowDir::Right, false, glyphs));
+        let display = self.display_label(glyphs);
+        if display.is_empty() {
             format!("{start}{wire}{wire}{end} {target}")
         } else {
-            let label = self.label.replace('\n', " ");
+            let label = display.replace('\n', " ");
             format!("{start}{wire}({label}){wire}{end} {target}")
         }
     }
@@ -271,6 +465,7 @@ impl Graph {
         self.nodes.push(Node {
             explicit_title: title.is_some(),
             title: title.unwrap_or_else(|| id.into()),
+            endpoint: None,
             members: Vec::new(),
             methods: Vec::new(),
             annotations: Vec::new(),
@@ -339,12 +534,14 @@ impl Graph {
         if family == Family::State
             && let Some(tail) = input.strip_prefix("[*]")
         {
-            let label = if start { "●" } else { "◎" };
             let id = format!("\0state:{group:?}:{start}");
-            return Some((
-                self.node(&id, Some(label.into()), Shape::Round, group),
-                tail,
-            ));
+            let idx = self.node(&id, Some("[*]".into()), Shape::Round, group);
+            self.nodes[idx].endpoint = Some(if start {
+                StateEndpoint::Start
+            } else {
+                StateEndpoint::End
+            });
+            return Some((idx, tail));
         }
         let (id, mut rest) = operand_id(input, family)?;
         let mut generic = None;
@@ -373,7 +570,7 @@ impl Graph {
         };
         let node = self.node(id, title, shape, group);
         if let Some(badge) = legacy_badge {
-            self.nodes[node].badge = Some(badge.to_owned());
+            self.nodes[node].badge = Some(badge);
         }
         let mut tail = tail;
         if let Some(generic) = generic {
@@ -468,7 +665,7 @@ impl Graph {
                 }
                 Family::State => (
                     Connector {
-                        end: Some(">"),
+                        end: Some(EdgeHead::Arrow),
                         ..Connector::default()
                     },
                     rest.strip_prefix("-->")?,
@@ -497,26 +694,11 @@ impl Graph {
             } else if family == Family::Er {
                 return None;
             }
-            if multiplicities.0.is_some() || multiplicities.1.is_some() {
-                let mut parts = Vec::new();
-                if let Some(source) = multiplicities.0 {
-                    parts.push(format!("[{source}]"));
-                }
-                if !label.is_empty() {
-                    parts.push(label);
-                } else if multiplicities.1.is_some() && !parts.is_empty() {
-                    parts.push("·".into());
-                }
-                if let Some(target) = multiplicities.1 {
-                    parts.push(format!("[{target}]"));
-                }
-                label = parts.join(" ");
-            }
             if self.edges.len() + lefts.len() * rights.len() > 200 {
                 return None;
             }
-            let lollipop_start = connector.start == Some("○");
-            let lollipop_end = connector.end == Some("○");
+            let lollipop_start = connector.start == Some(EdgeHead::Lollipop);
+            let lollipop_end = connector.end == Some(EdgeHead::Lollipop);
             for (i, &left) in lefts.iter().enumerate() {
                 for (j, &right) in rights.iter().enumerate() {
                     let from = if lollipop_start {
@@ -529,7 +711,7 @@ impl Graph {
                     } else {
                         right
                     };
-                    let mut edge = Edge::new(from, to, connector, label.clone());
+                    let mut edge = Edge::new(from, to, connector, label.clone(), multiplicities.clone());
                     if i + 1 == lefts.len() && j == 0 {
                         edge.id = edge_id.map(str::to_owned);
                     }
@@ -566,7 +748,7 @@ impl Graph {
                 stroke: Stroke::Dashed,
                 ..Connector::default()
             };
-            let mut edge = Edge::new(from, to, connector, String::new());
+            let mut edge = Edge::new(from, to, connector, String::new(), (None, None));
             edge.attachment = Some(if left {
                 NoteSide::Left
             } else {
@@ -767,7 +949,7 @@ impl Graph {
                             Shape::DoubleSquare
                         };
                         if kind != "choice" {
-                            graph.nodes[node].badge = Some(format!("━ {kind} ━"));
+                            graph.nodes[node].badge = Some(NodeBadge::StateKind(kind.to_owned()));
                         }
                     }
                 }
@@ -1205,7 +1387,11 @@ impl Graph {
         }
     }
 
-    pub(super) fn draw(&self, limit: usize) -> Result<Vec<Vec<Span>>, String> {
+    pub(super) fn draw(
+        &self,
+        limit: usize,
+        glyphs: &DiagramGlyphs,
+    ) -> Result<Vec<Vec<Span>>, String> {
         let structured = self.subgraphs.iter().any(|sg| {
             sg.parent.is_some()
                 || sg.direction.is_some()
@@ -1217,12 +1403,12 @@ impl Graph {
                 || self.layered_with_subgraphs(self.direction).is_none()));
         let rows = if structured {
             let groups = GroupLayout::new(self);
-            groups.draw_scope(None, self.direction, limit)?
+            groups.draw_scope(None, self.direction, limit, glyphs)?
         } else {
-            self.draw_layout(limit)?
+            self.draw_layout(limit, glyphs)?
         };
 
-        Ok(bounded_rows(rows, limit))
+        Ok(bounded_rows(rows, limit, &glyphs.punct.fallback_char))
     }
 
     fn place_notes(&self, layers: &mut [Vec<usize>]) {
@@ -1248,11 +1434,15 @@ impl Graph {
         }
     }
 
-    fn draw_layout(&self, limit: usize) -> Result<Vec<Vec<Span>>, String> {
+    fn draw_layout(
+        &self,
+        limit: usize,
+        glyphs: &DiagramGlyphs,
+    ) -> Result<Vec<Vec<Span>>, String> {
         let mut last_err = String::new();
         let has_subgraphs = self.subgraphs.iter().any(|sg| !sg.nodes.is_empty());
         if self.direction.horizontal() && !has_subgraphs {
-            match self.draw_horizontal(self.direction, limit) {
+            match self.draw_horizontal(self.direction, limit, glyphs) {
                 Ok(rows) => return Ok(rows),
                 Err(err) => last_err = err,
             }
@@ -1262,7 +1452,7 @@ impl Graph {
             Direction::Left => Direction::Up,
             other => other,
         };
-        let has_labels = self.edges.iter().any(|e| !e.label.is_empty());
+        let has_labels = self.edges.iter().any(Edge::has_label);
         // Progressive compaction ladder: airy unwrapped -> wrapped intermediate-rank edge labels
         // -> [1] callout badges + legend below diagram.
         let attempts: &[(Option<usize>, Option<usize>, usize, usize, bool)] = &[
@@ -1281,18 +1471,19 @@ impl Graph {
                 continue;
             }
             match self.draw_vertical(
-                vertical, limit, node_wrap, edge_wrap, cross_gap, box_pad, legend,
+                vertical, limit, node_wrap, edge_wrap, cross_gap, box_pad, legend, glyphs,
             ) {
                 Ok(rows) => return Ok(rows),
                 Err(err) => last_err = err,
             }
         }
         if limit >= 12 {
-            return Ok(self.draw_outline(limit));
+            return Ok(self.draw_outline(limit, glyphs));
         }
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_vertical(
         &self,
         direction: Direction,
@@ -1302,6 +1493,7 @@ impl Graph {
         cross_gap: usize,
         box_pad: usize,
         use_legend: bool,
+        glyphs: &DiagramGlyphs,
     ) -> Result<Vec<Vec<Span>>, String> {
         let (mut layers, bands) = self
             .layered_with_subgraphs(direction)
@@ -1326,7 +1518,7 @@ impl Graph {
         let labels: Vec<Vec<String>> = self
             .nodes
             .iter()
-            .map(|node| wrap_lines(&node.labels(), node_wrap))
+            .map(|node| wrap_lines(&node.labels(glyphs), node_wrap))
             .collect();
         let sizes: Vec<(usize, usize)> = labels
             .iter()
@@ -1343,16 +1535,17 @@ impl Graph {
         let mut legend_items: Vec<(String, String, String, String)> = Vec::new();
         for edge in &self.edges {
             let is_skip = edge.from != edge.to && rank_of[edge.from].abs_diff(rank_of[edge.to]) > 1;
-            if edge.label.is_empty() {
+            let edge_label = edge.display_label(glyphs);
+            if edge_label.is_empty() {
                 edge_display.push(Vec::new());
-            } else if is_skip || (use_legend && text::width(&edge.label) > 10) {
+            } else if is_skip || (use_legend && text::width(&edge_label) > 10) {
                 let badge = format!("[{}]", legend_items.len() + 1);
-                let from_t = self.nodes[edge.from].title.replace('\n', " ");
-                let to_t = self.nodes[edge.to].title.replace('\n', " ");
-                legend_items.push((badge.clone(), from_t, to_t, edge.label.replace('\n', " ")));
+                let from_t = self.nodes[edge.from].display_title(glyphs).replace('\n', " ");
+                let to_t = self.nodes[edge.to].display_title(glyphs).replace('\n', " ");
+                legend_items.push((badge.clone(), from_t, to_t, edge_label.replace('\n', " ")));
                 edge_display.push(if is_skip { Vec::new() } else { vec![badge] });
             } else {
-                edge_display.push(wrap_str(&edge.label, edge_wrap));
+                edge_display.push(wrap_str(&edge_label, edge_wrap));
             }
         }
 
@@ -1866,7 +2059,7 @@ impl Graph {
             let (w, h) = sizes[edge.from];
             let (a, b) = (xs[edge.to], ys[edge.to]);
             let (s, t) = sizes[edge.to];
-            let (points, arrow, rev_arrow) = if edge.from == edge.to {
+            let (points, end_dir, start_dir) = if edge.from == edge.to {
                 let k = loop_seen[edge.from];
                 loop_seen[edge.from] += 1;
                 let begin = (x + w, y + 1);
@@ -1879,8 +2072,8 @@ impl Graph {
                         (outer, return_y),
                         (x + w, return_y),
                     ],
-                    "◂",
-                    "▸",
+                    ArrowDir::Left,
+                    ArrowDir::Right,
                 )
             } else if rank_of[edge.from] == rank_of[edge.to] {
                 let right = x < a;
@@ -1889,8 +2082,8 @@ impl Graph {
                 let mid = (from.0 + to.0) / 2;
                 (
                     vec![from, (mid, from.1), (mid, to.1), to],
-                    if right { "▸" } else { "◂" },
-                    if right { "◂" } else { "▸" },
+                    if right { ArrowDir::Right } else { ArrowDir::Left },
+                    if right { ArrowDir::Left } else { ArrowDir::Right },
                 )
             } else {
                 let (slot, total) = edge_pair_slot[ei];
@@ -1917,8 +2110,8 @@ impl Graph {
                     };
                     (
                         pts,
-                        if down { "▾" } else { "▴" },
-                        if down { "▴" } else { "▾" },
+                        if down { ArrowDir::Down } else { ArrowDir::Up },
+                        if down { ArrowDir::Up } else { ArrowDir::Down },
                     )
                 } else {
                     // Multi-rank skip / back edge: route along right gutter to avoid crossing boxes.
@@ -1947,35 +2140,39 @@ impl Graph {
                     let lane = edge_skip_lane[ei].min(cols.saturating_sub(1));
                     (
                         vec![from, (from.0, y1), (lane, y1), (lane, y2), (to.0, y2), to],
-                        if down { "▾" } else { "▴" },
-                        if down { "▴" } else { "▾" },
+                        if down { ArrowDir::Down } else { ArrowDir::Up },
+                        if down { ArrowDir::Up } else { ArrowDir::Down },
                     )
                 }
             };
             edge.wire(&mut canvas, &points);
             if let Some(start) = edge.start {
-                canvas.label(
-                    points[0],
-                    if start == "<" { rev_arrow } else { start },
-                    Role::Edge,
-                );
+                let mark = start.canvas_glyph(start_dir, true, glyphs);
+                canvas.label(points[0], &mark, Role::Edge);
             }
             if let Some(end) = edge.end {
                 if let Some(&last) = points.last() {
-                    canvas.label(last, if end == ">" { arrow } else { end }, Role::Edge);
+                    let mark = end.canvas_glyph(end_dir, false, glyphs);
+                    canvas.label(last, &mark, Role::Edge);
                 }
             }
         }
 
         // Draw boxes on top of wires.
         for i in 0..self.nodes.len() {
-            canvas.rectangle((xs[i], ys[i]), sizes[i].0, &labels[i], self.nodes[i].shape);
+            canvas.rectangle(
+                (xs[i], ys[i]),
+                sizes[i].0,
+                &labels[i],
+                self.nodes[i].shape,
+                glyphs,
+            );
         }
 
         // Draw subgraph swimlane frames where wires don't cross, keeping titles always crisp.
         for (bi, &(g, _, _)) in bands.iter().enumerate() {
             let (top, bot) = band_y[bi];
-            canvas.subgraph_frame(0, frame_right, top, bot, &self.subgraphs[g].title);
+            canvas.subgraph_frame(0, frame_right, top, bot, &self.subgraphs[g].title, glyphs);
         }
 
         // Draw self-loop labels cleanly to the right of each loop's outermost wire.
@@ -2019,7 +2216,7 @@ impl Graph {
             }
         }
 
-        let mut out = canvas.finish();
+        let mut out = canvas.finish(glyphs);
         if !legend_items.is_empty() {
             out.push(Vec::new());
             out.push(vec![Span::styled("Edges", Role::Muted)]);
@@ -2027,7 +2224,7 @@ impl Graph {
             let first_budget = limit.saturating_sub(1).max(1);
             let cont_budget = limit.saturating_sub(cont_pad.len()).max(1);
             for (badge, from_t, to_t, label) in legend_items {
-                let text = format!("{badge} {from_t} → {to_t}: {label}");
+                let text = format!("{badge} {from_t} {} {to_t}: {label}", glyphs.arrows.thin_right);
                 let glyphs = text::glyphs(&[Span::new(&text)], false);
                 let first_parts = text::wrap(&glyphs, first_budget);
                 let Some(first) = first_parts.first().cloned() else {
@@ -2057,6 +2254,7 @@ impl Graph {
         &self,
         direction: Direction,
         limit: usize,
+        glyphs: &DiagramGlyphs,
     ) -> Result<Vec<Vec<Span>>, String> {
         let mut layers = self.layers_for(direction);
         self.order_layers(&mut layers);
@@ -2077,7 +2275,8 @@ impl Graph {
         if max_parallel > 2 || (max_parallel == 2 && layers.iter().any(|l| l.len() > 1)) {
             return Err("parallel edges: use vertical layout".into());
         }
-        let labels: Vec<Vec<String>> = self.nodes.iter().map(Node::labels).collect();
+        let labels: Vec<Vec<String>> = self.nodes.iter().map(|n| n.labels(glyphs)).collect();
+        let edge_labels: Vec<String> = self.edges.iter().map(|e| e.display_label(glyphs)).collect();
         let sizes: Vec<_> = labels
             .iter()
             .map(|lines| {
@@ -2089,9 +2288,14 @@ impl Graph {
             .map(|n| {
                 self.edges
                     .iter()
-                    .filter(|e| e.from == n && e.to == n)
-                    .map(|e| {
-                        let lw = e.label.split('\n').map(text::width).max().unwrap_or(0);
+                    .enumerate()
+                    .filter(|(_, e)| e.from == n && e.to == n)
+                    .map(|(ei, _)| {
+                        let lw = edge_labels[ei]
+                            .split('\n')
+                            .map(text::width)
+                            .max()
+                            .unwrap_or(0);
                         3 + if lw > 0 { 2 + lw } else { 0 }
                     })
                     .max()
@@ -2101,15 +2305,21 @@ impl Graph {
         let label_width = self
             .edges
             .iter()
-            .filter(|e| e.from != e.to)
-            .map(|edge| edge.label.split('\n').map(text::width).max().unwrap_or(0))
+            .enumerate()
+            .filter(|(_, e)| e.from != e.to)
+            .map(|(ei, _)| {
+                edge_labels[ei]
+                    .split('\n')
+                    .map(text::width)
+                    .max()
+                    .unwrap_or(0)
+            })
             .max()
             .unwrap_or(0);
-        let max_label_lines = self
-            .edges
+        let max_label_lines = edge_labels
             .iter()
-            .filter(|e| !e.label.is_empty())
-            .map(|edge| edge.label.split('\n').count())
+            .filter(|l| !l.is_empty())
+            .map(|l| l.split('\n').count())
             .max()
             .unwrap_or(1);
         let span = self.edges.iter().map(|edge| edge.span).max().unwrap_or(1);
@@ -2134,8 +2344,9 @@ impl Graph {
                         let loop_lines = self
                             .edges
                             .iter()
-                            .filter(|e| e.from == i && e.to == i && !e.label.is_empty())
-                            .map(|e| e.label.split('\n').count())
+                            .enumerate()
+                            .filter(|(ei, e)| e.from == i && e.to == i && !edge_labels[*ei].is_empty())
+                            .map(|(ei, _)| edge_labels[ei].split('\n').count())
                             .max()
                             .unwrap_or(0);
                         sizes[i].1.max(1 + loop_lines)
@@ -2168,7 +2379,7 @@ impl Graph {
         }
         let mut pair_seen: HashMap<(usize, usize), usize> = HashMap::new();
         let mut pending_labels: Vec<(usize, usize, Vec<String>)> = Vec::new();
-        for edge in &self.edges {
+        for (ei, edge) in self.edges.iter().enumerate() {
             let (x, y) = positions[edge.from];
             let (w, h) = sizes[edge.from];
             let (a, b) = positions[edge.to];
@@ -2181,17 +2392,17 @@ impl Graph {
             } else {
                 0
             };
-            let label_lines: Vec<String> = if edge.label.is_empty() {
+            let label_lines: Vec<String> = if edge_labels[ei].is_empty() {
                 Vec::new()
             } else {
-                edge.label.split('\n').map(str::to_owned).collect()
+                edge_labels[ei].split('\n').map(str::to_owned).collect()
             };
             let max_lw = label_lines
                 .iter()
                 .map(|l| text::width(l))
                 .max()
                 .unwrap_or(0);
-            let (points, label_origin, arrow, rev_arrow) = if edge.from == edge.to {
+            let (points, label_origin, end_dir, start_dir) = if edge.from == edge.to {
                 let begin = (x + w, y + 1);
                 let return_y = (y + h.saturating_sub(2)).max(y + 2);
                 let outer = x + w + 2;
@@ -2203,8 +2414,8 @@ impl Graph {
                         (x + w, return_y),
                     ],
                     (outer + 2, y + 1),
-                    "◂",
-                    "▸",
+                    ArrowDir::Left,
+                    ArrowDir::Right,
                 )
             } else if x + w <= a || a + s <= x {
                 let right = x < a;
@@ -2217,8 +2428,8 @@ impl Graph {
                     (
                         vec![from, (from.0, bypass_y), (to.0, bypass_y), to],
                         (lx, bypass_y + 1),
-                        "▴",
-                        "▴",
+                        ArrowDir::Up,
+                        ArrowDir::Up,
                     )
                 } else {
                     let from = (if right { x + w } else { x - 1 }, y + h / 2);
@@ -2235,8 +2446,8 @@ impl Graph {
                     (
                         vec![from, (mid, from.1), (mid, to.1), to],
                         (lx, ly),
-                        if right { "▸" } else { "◂" },
-                        if right { "◂" } else { "▸" },
+                        if right { ArrowDir::Right } else { ArrowDir::Left },
+                        if right { ArrowDir::Left } else { ArrowDir::Right },
                     )
                 }
             } else {
@@ -2247,8 +2458,8 @@ impl Graph {
                 (
                     vec![from, (from.0, mid), (to.0, mid), to],
                     (from.0.max(to.0) + 1, mid),
-                    if down { "▾" } else { "▴" },
-                    if down { "▴" } else { "▾" },
+                    if down { ArrowDir::Down } else { ArrowDir::Up },
+                    if down { ArrowDir::Up } else { ArrowDir::Down },
                 )
             };
             edge.wire(&mut canvas, &points);
@@ -2262,33 +2473,32 @@ impl Graph {
                 pending_labels.push((label_origin.0, label_origin.1, label_lines));
             }
             if let Some(start) = edge.start {
-                canvas.label(
-                    points[0],
-                    if start == "<" { rev_arrow } else { start },
-                    Role::Edge,
-                );
+                let mark = start.canvas_glyph(start_dir, true, glyphs);
+                canvas.label(points[0], &mark, Role::Edge);
             }
             if let Some(end) = edge.end {
                 let last = *points.last().ok_or_else(|| "empty edge route".to_owned())?;
-                canvas.label(last, if end == ">" { arrow } else { end }, Role::Edge);
+                let mark = end.canvas_glyph(end_dir, false, glyphs);
+                canvas.label(last, &mark, Role::Edge);
             }
         }
         for (i, &point) in positions.iter().enumerate() {
-            canvas.rectangle(point, sizes[i].0, &labels[i], self.nodes[i].shape);
+            canvas.rectangle(point, sizes[i].0, &labels[i], self.nodes[i].shape, glyphs);
         }
         for (lx, ly, lines) in pending_labels {
             for (li, text_line) in lines.iter().enumerate() {
                 canvas.label((lx, ly + li), text_line, Role::Edge);
             }
         }
-        Ok(canvas.finish())
+        Ok(canvas.finish(glyphs))
     }
 
     /// Tier 4 graceful degradation: structured topological flow outline when a dense graph
     /// genuinely cannot fit inside an ultra-narrow viewport.
-    fn draw_outline(&self, limit: usize) -> Vec<Vec<Span>> {
+    fn draw_outline(&self, limit: usize, glyphs: &DiagramGlyphs) -> Vec<Vec<Span>> {
+        let long_header = format!("Flow outline (narrow pane {} Enter zoom)", glyphs.punct.mid_dot);
         let header = [
-            "Flow outline (narrow pane · Enter zoom)",
+            long_header.as_str(),
             "Flow outline (Enter zoom)",
             "Flow outline",
         ]
@@ -2307,38 +2517,53 @@ impl Graph {
         for &(g, s, _) in &bands {
             band_starts.insert(s, g);
         }
+        let h2 = format!("{}{}", glyphs.box_draw.h, glyphs.box_draw.h);
         for (rank, layer) in layers.into_iter().enumerate() {
             if let Some(&group) = band_starts.get(&rank) {
-                let heading = format!("── {} ──", self.subgraphs[group].title.replace('\n', " / "));
+                let heading = format!(
+                    "{h2} {} {h2}",
+                    self.subgraphs[group].title.replace('\n', " / ")
+                );
                 out.extend(wrap_row(&heading, Role::Muted, limit));
             }
             for node in layer {
-                let mark = match self.nodes[node].shape {
-                    Shape::Diamond => "◇ ",
-                    Shape::Round => "● ",
-                    Shape::Stadium => "◯ ",
-                    Shape::Cylinder => "⛁ ",
-                    Shape::Hexagon => "⬡ ",
-                    Shape::DoubleSquare => "▣ ",
-                    Shape::Asymmetric => "▷ ",
-                    Shape::Note => "✎ ",
-                    Shape::Square => "▪ ",
+                let mark_glyph: &str = match self.nodes[node].shape {
+                    Shape::Diamond => &glyphs.uml.open_diamond,
+                    Shape::Round => &glyphs.markers.state_start,
+                    Shape::Stadium => &glyphs.markers.outline_stadium,
+                    Shape::Cylinder => &glyphs.badges.database,
+                    Shape::Hexagon => &glyphs.badges.hexagon,
+                    Shape::DoubleSquare => &glyphs.badges.subproc,
+                    Shape::Asymmetric => &glyphs.uml.hollow_right,
+                    Shape::Note => &glyphs.badges.note,
+                    Shape::Square => &glyphs.markers.outline_square,
                 };
-                for (line, label) in self.nodes[node].labels().iter().enumerate() {
-                    let prefix = if line == 0 { mark } else { "  " };
-                    out.extend(wrap_row(&format!("{prefix}{label}"), Role::Node, limit));
+                let mark = format!("{mark_glyph} ");
+                let cont = " ".repeat(text::width(&mark));
+                for (line, label) in self.nodes[node].labels(glyphs).iter().enumerate() {
+                    let prefix = if line == 0 {
+                        mark.as_str()
+                    } else {
+                        cont.as_str()
+                    };
+                    let text = if label == SEP_SOLID {
+                        h2.as_str()
+                    } else {
+                        label.as_str()
+                    };
+                    out.extend(wrap_row(&format!("{prefix}{text}"), Role::Node, limit));
                 }
                 for (i, edge) in adj[node].iter().enumerate() {
-                    if edge.stroke == Stroke::Invisible && edge.label.is_empty() {
+                    if edge.stroke == Stroke::Invisible && !edge.has_label() {
                         continue;
                     }
-                    let branch = if i + 1 == adj[node].len() {
-                        "└"
+                    let branch: &str = if i + 1 == adj[node].len() {
+                        &glyphs.box_draw.bl
                     } else {
-                        "├"
+                        &glyphs.box_draw.tee_left
                     };
-                    let target = self.nodes[edge.to].title.replace('\n', " / ");
-                    let line = format!("  {branch}{}", edge.outline(&target));
+                    let target = self.nodes[edge.to].display_title(glyphs).replace('\n', " / ");
+                    let line = format!("  {branch}{}", edge.outline(&target, glyphs));
                     out.extend(wrap_row(&line, Role::Edge, limit));
                 }
             }
@@ -2389,6 +2614,7 @@ impl<'a> GroupLayout<'a> {
         scope: Option<usize>,
         direction: Direction,
         limit: usize,
+        glyphs: &DiagramGlyphs,
     ) -> Result<Vec<Vec<Span>>, String> {
         let graph = self.graph;
         let mut local = Graph {
@@ -2421,15 +2647,15 @@ impl<'a> GroupLayout<'a> {
                 local_edge.to = to;
                 local.edges.push(local_edge);
             } else if self.common_scope(from, to) == scope && edge.stroke != Stroke::Invisible {
-                let from = self.endpoint_name(from, scope);
-                let to = self.endpoint_name(to, scope);
-                relations.push(format!("{from} {}", edge.outline(&to)));
+                let from = self.endpoint_name(from, scope, glyphs);
+                let to = self.endpoint_name(to, scope, glyphs);
+                relations.push(format!("{from} {}", edge.outline(&to, glyphs)));
             }
         }
         let mut rows = if local.nodes.is_empty() {
             Vec::new()
         } else {
-            local.draw_layout(limit)?
+            local.draw_layout(limit, glyphs)?
         };
         for (group, sg) in graph.subgraphs.iter().enumerate() {
             if sg.parent != scope || sg.collapsed {
@@ -2437,8 +2663,8 @@ impl<'a> GroupLayout<'a> {
             }
             let inner_limit = if limit >= 16 { limit - 4 } else { limit };
             let child_direction = sg.direction.unwrap_or(direction);
-            let child = self.draw_scope(Some(group), child_direction, inner_limit)?;
-            append_group(&mut rows, child, sg, limit, inner_limit);
+            let child = self.draw_scope(Some(group), child_direction, inner_limit, glyphs)?;
+            append_group(&mut rows, child, sg, limit, inner_limit, glyphs);
         }
         if !relations.is_empty() {
             if !rows.is_empty() {
@@ -2467,8 +2693,17 @@ impl<'a> GroupLayout<'a> {
         None
     }
 
-    fn endpoint_name(&self, node: usize, scope: Option<usize>) -> String {
-        let mut path = vec![self.graph.nodes[node].title.replace('\n', " / ")];
+    fn endpoint_name(
+        &self,
+        node: usize,
+        scope: Option<usize>,
+        glyphs: &DiagramGlyphs,
+    ) -> String {
+        let mut path = vec![
+            self.graph.nodes[node]
+                .display_title(glyphs)
+                .replace('\n', " / "),
+        ];
         let mut ancestor = self.graph.node_group[node];
         while ancestor != scope {
             let Some(group) = ancestor else { break };
@@ -2487,11 +2722,13 @@ fn append_group(
     group: &Subgraph,
     limit: usize,
     inner_limit: usize,
+    glyphs: &DiagramGlyphs,
 ) {
+    let bx = &glyphs.box_draw;
     if !out.is_empty() {
         out.push(Vec::new());
     }
-    let line = if group.region { "┄" } else { "─" };
+    let line: &str = if group.region { &bx.dash_h } else { &bx.h };
     let title = group.title.replace('\n', " / ");
     if inner_limit == limit {
         out.extend(wrap_row(
@@ -2512,28 +2749,37 @@ fn append_group(
         .unwrap_or(0)
         .min(inner_limit);
     let bar = line.repeat(width + 2);
-    out.push(vec![Span::styled(format!("╭{bar}╮"), Role::Guide)]);
+    out.push(vec![Span::styled(
+        format!("{}{bar}{}", bx.round_tl, bx.round_tr),
+        Role::Guide,
+    )]);
     for (i, row) in rows.into_iter().enumerate() {
         if i == title_rows {
-            out.push(vec![Span::styled(format!("├{bar}┤"), Role::Guide)]);
+            out.push(vec![Span::styled(
+                format!("{}{bar}{}", bx.tee_left, bx.tee_right),
+                Role::Guide,
+            )]);
         }
         let padding = width.saturating_sub(row_width(&row));
-        let mut framed = vec![Span::styled("│ ", Role::Guide)];
+        let mut framed = vec![Span::styled(format!("{} ", bx.v), Role::Guide)];
         framed.extend(row);
         framed.push(Span::styled(
-            format!("{} │", " ".repeat(padding)),
+            format!("{} {}", " ".repeat(padding), bx.v),
             Role::Guide,
         ));
         out.push(framed);
     }
-    out.push(vec![Span::styled(format!("╰{bar}╯"), Role::Guide)]);
+    out.push(vec![Span::styled(
+        format!("{}{bar}{}", bx.round_bl, bx.round_br),
+        Role::Guide,
+    )]);
 }
 
 fn row_width(row: &[Span]) -> usize {
     row.iter().map(|span| text::width(&span.text)).sum()
 }
 
-fn bounded_rows(rows: Vec<Vec<Span>>, limit: usize) -> Vec<Vec<Span>> {
+fn bounded_rows(rows: Vec<Vec<Span>>, limit: usize, fallback: &str) -> Vec<Vec<Span>> {
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         for span in &mut row {
@@ -2555,7 +2801,7 @@ fn bounded_rows(rows: Vec<Vec<Span>>, limit: usize) -> Vec<Vec<Span>> {
         let mut glyphs = text::glyphs(&row, false);
         for glyph in &mut glyphs {
             if glyph.width() > limit {
-                glyph.text = "�".into();
+                glyph.text = fallback.into();
                 glyph.set_width(1);
             }
         }
@@ -2755,13 +3001,13 @@ fn skip_classes(mut tail: &str) -> &str {
     tail
 }
 
-type LegacyShape<'a> = (Option<String>, Shape, Option<&'static str>, &'a str);
+type LegacyShape<'a> = (Option<String>, Shape, Option<NodeBadge>, &'a str);
 
 fn legacy_shape(input: &str) -> Option<Option<LegacyShape<'_>>> {
     let input = input.trim_start();
-    let candidates: &[(&str, &str, Shape, Option<&'static str>)] = &[
-        ("(((", ")))", Shape::DoubleSquare, Some("◎")),
-        ("((", "))", Shape::Round, Some("○")),
+    let candidates: &[(&str, &str, Shape, Option<fn() -> NodeBadge>)] = &[
+        ("(((", ")))", Shape::DoubleSquare, Some(|| NodeBadge::StateEnd)),
+        ("((", "))", Shape::Round, Some(|| NodeBadge::Circle)),
         ("([", "])", Shape::Stadium, None),
         ("(-", "-)", Shape::Round, None),
         ("[[", "]]", Shape::DoubleSquare, None),
@@ -2788,7 +3034,7 @@ fn legacy_shape(input: &str) -> Option<Option<LegacyShape<'_>>> {
         .filter(|(candidate, _, _, _)| candidate == open)
         .filter_map(|(_, close, shape, badge)| {
             let (label, tail) = delimited_label(body, close)?;
-            Some((label, tail, *shape, *badge))
+            Some((label, tail, *shape, badge.map(|f| f())))
         })
         .min_by_key(|(label, _, _, _)| label.len())?;
     let label = if *open == "[" {
@@ -2839,79 +3085,89 @@ fn metadata_text<'a>(map: &'a Metadata, key: &str) -> Option<&'a str> {
     map.get(key)?.as_str()
 }
 
-fn metadata_shape(alias: &str) -> Option<(Shape, Option<String>)> {
+fn metadata_shape(alias: &str) -> Option<(Shape, Option<NodeBadge>)> {
+    use NodeBadge::*;
     use Shape::*;
+    let custom = |s: &str| Some(Custom(clean_label(s)));
     let (shape, badge) = match alias {
-        "rect" | "proc" | "process" | "rectangle" | "squareRect" => (Square, ""),
-        "rounded" | "event" | "roundedRect" => (Round, ""),
-        "stadium" | "terminal" | "pill" => (Stadium, ""),
+        "rect" | "proc" | "process" | "rectangle" | "squareRect" => (Square, None),
+        "rounded" | "event" | "roundedRect" => (Round, None),
+        "stadium" | "terminal" | "pill" => (Stadium, None),
         "fr-rect" | "subprocess" | "subproc" | "framed-rectangle" | "subroutine" => {
-            (DoubleSquare, "")
+            (DoubleSquare, None)
         }
-        "circle" | "circ" => (Round, "○"),
-        "dbl-circ" | "double-circle" | "doublecircle" => (DoubleSquare, "double circle"),
-        "sm-circ" | "start" | "small-circle" | "stateStart" => (Round, "●"),
-        "fr-circ" | "stop" | "framed-circle" | "stateEnd" => (DoubleSquare, "◎"),
-        "f-circ" | "junction" | "filled-circle" => (Round, "● junction"),
-        "cross-circ" | "summary" | "crossed-circle" => (Round, "⊗"),
-        "diam" | "decision" | "diamond" | "question" | "choice" => (Diamond, ""),
-        "hex" | "hexagon" | "prepare" => (Hexagon, ""),
-        "cyl" | "db" | "database" | "cylinder" => (Cylinder, ""),
-        "h-cyl" | "das" | "horizontal-cylinder" => (Cylinder, "DAS"),
-        "lin-cyl" | "disk" | "lined-cylinder" => (Cylinder, "disk"),
-        "datastore" | "data-store" => (Cylinder, "data store"),
-        "lean-r" | "lean-right" | "in-out" | "lean_right" => (Asymmetric, "╱ →"),
-        "lean-l" | "lean-left" | "out-in" | "lean_left" => (Asymmetric, "← ╲"),
-        "trap-b" | "priority" | "trapezoid-bottom" | "trapezoid" => (Asymmetric, "trapezoid"),
+        "circle" | "circ" => (Round, Some(Circle)),
+        "dbl-circ" | "double-circle" | "doublecircle" => (DoubleSquare, custom("double circle")),
+        "sm-circ" | "start" | "small-circle" | "stateStart" => (Round, Some(StateStart)),
+        "fr-circ" | "stop" | "framed-circle" | "stateEnd" => (DoubleSquare, Some(StateEnd)),
+        "f-circ" | "junction" | "filled-circle" => (Round, Some(Junction)),
+        "cross-circ" | "summary" | "crossed-circle" => (Round, Some(CrossCircle)),
+        "diam" | "decision" | "diamond" | "question" | "choice" => (Diamond, None),
+        "hex" | "hexagon" | "prepare" => (Hexagon, None),
+        "cyl" | "db" | "database" | "cylinder" => (Cylinder, None),
+        "h-cyl" | "das" | "horizontal-cylinder" => (Cylinder, custom("DAS")),
+        "lin-cyl" | "disk" | "lined-cylinder" => (Cylinder, custom("disk")),
+        "datastore" | "data-store" => (Cylinder, custom("data store")),
+        "lean-r" | "lean-right" | "in-out" | "lean_right" => (Asymmetric, Some(LeanRight)),
+        "lean-l" | "lean-left" | "out-in" | "lean_left" => (Asymmetric, Some(LeanLeft)),
+        "trap-b" | "priority" | "trapezoid-bottom" | "trapezoid" => {
+            (Asymmetric, custom("trapezoid"))
+        }
         "trap-t" | "manual" | "trapezoid-top" | "inv-trapezoid" | "inv_trapezoid" => {
-            (Asymmetric, "inverse trapezoid")
+            (Asymmetric, custom("inverse trapezoid"))
         }
-        "curv-trap" | "curved-trapezoid" | "display" => (Asymmetric, "display"),
-        "sl-rect" | "manual-input" | "sloped-rectangle" => (Asymmetric, "manual input"),
-        "odd" | "rect_left_inv_arrow" => (Asymmetric, ""),
-        "tri" | "extract" | "triangle" => (Asymmetric, "△"),
-        "flip-tri" | "manual-file" | "flipped-triangle" => (Asymmetric, "▽"),
-        "delay" | "half-rounded-rectangle" => (Asymmetric, "delay"),
-        "doc" | "document" => (Note, "document"),
-        "lin-doc" | "lined-document" => (Note, "lined document"),
-        "docs" | "documents" | "st-doc" | "stacked-document" => (Note, "documents"),
-        "tag-doc" | "tagged-document" => (Note, "tagged document"),
-        "brace" | "comment" | "brace-l" => (Note, "{"),
-        "brace-r" => (Note, "}"),
-        "braces" => (Note, "{ }"),
-        "notch-rect" | "card" | "notched-rectangle" => (Asymmetric, "card"),
-        "notch-pent" | "loop-limit" | "notched-pentagon" => (Asymmetric, "loop limit"),
+        "curv-trap" | "curved-trapezoid" | "display" => (Asymmetric, custom("display")),
+        "sl-rect" | "manual-input" | "sloped-rectangle" => (Asymmetric, custom("manual input")),
+        "odd" | "rect_left_inv_arrow" => (Asymmetric, None),
+        "tri" | "extract" | "triangle" => (Asymmetric, Some(TriangleUp)),
+        "flip-tri" | "manual-file" | "flipped-triangle" => (Asymmetric, Some(TriangleDown)),
+        "delay" | "half-rounded-rectangle" => (Asymmetric, custom("delay")),
+        "doc" | "document" => (Note, custom("document")),
+        "lin-doc" | "lined-document" => (Note, custom("lined document")),
+        "docs" | "documents" | "st-doc" | "stacked-document" => (Note, custom("documents")),
+        "tag-doc" | "tagged-document" => (Note, custom("tagged document")),
+        "brace" | "comment" | "brace-l" => (Note, custom("{")),
+        "brace-r" => (Note, custom("}")),
+        "braces" => (Note, custom("{ }")),
+        "notch-rect" | "card" | "notched-rectangle" => (Asymmetric, custom("card")),
+        "notch-pent" | "loop-limit" | "notched-pentagon" => (Asymmetric, custom("loop limit")),
         "div-rect" | "div-proc" | "divided-rectangle" | "divided-process" => {
-            (DoubleSquare, "divided")
+            (DoubleSquare, custom("divided"))
         }
         "lin-rect" | "lined-rectangle" | "lined-process" | "lin-proc" | "shaded-process" => {
-            (DoubleSquare, "lined")
+            (DoubleSquare, custom("lined"))
         }
-        "st-rect" | "procs" | "processes" | "stacked-rectangle" => (DoubleSquare, "stacked"),
-        "tag-rect" | "tagged-rectangle" | "tag-proc" | "tagged-process" => (DoubleSquare, "tagged"),
-        "bow-rect" | "stored-data" | "bow-tie-rectangle" => (Asymmetric, "stored data"),
-        "win-pane" | "internal-storage" | "window-pane" => (DoubleSquare, "window"),
-        "flag" | "paper-tape" => (Note, "paper tape"),
-        "folder" | "directory" => (Asymmetric, "folder"),
-        "fork" | "join" | "forkJoin" => (DoubleSquare, "━"),
-        "hourglass" | "collate" => (Diamond, "⌛"),
-        "bolt" | "com-link" | "lightning-bolt" => (Asymmetric, "⚡"),
-        "bang" => (Hexagon, "!"),
-        "browser" => (Square, "browser"),
-        "bucket" => (Cylinder, "bucket"),
-        "cloud" => (Round, "cloud"),
-        "console" => (DoubleSquare, "console"),
-        "person" => (Round, "person"),
-        "text" => (Note, ""),
-        "state" | "usecaseEllipse" | "iconRounded" | "iconCircle" | "mindmapCircle" => (Round, ""),
-        "note" => (Note, ""),
-        "composite" | "collapsedGroup" => (DoubleSquare, ""),
+        "st-rect" | "procs" | "processes" | "stacked-rectangle" => {
+            (DoubleSquare, custom("stacked"))
+        }
+        "tag-rect" | "tagged-rectangle" | "tag-proc" | "tagged-process" => {
+            (DoubleSquare, custom("tagged"))
+        }
+        "bow-rect" | "stored-data" | "bow-tie-rectangle" => (Asymmetric, custom("stored data")),
+        "win-pane" | "internal-storage" | "window-pane" => (DoubleSquare, custom("window")),
+        "flag" | "paper-tape" => (Note, custom("paper tape")),
+        "folder" | "directory" => (Asymmetric, custom("folder")),
+        "fork" | "join" | "forkJoin" => (DoubleSquare, Some(ForkJoin)),
+        "hourglass" | "collate" => (Diamond, Some(Hourglass)),
+        "bolt" | "com-link" | "lightning-bolt" => (Asymmetric, Some(Bolt)),
+        "bang" => (Hexagon, custom("!")),
+        "browser" => (Square, custom("browser")),
+        "bucket" => (Cylinder, custom("bucket")),
+        "cloud" => (Round, custom("cloud")),
+        "console" => (DoubleSquare, custom("console")),
+        "person" => (Round, custom("person")),
+        "text" => (Note, None),
+        "state" | "usecaseEllipse" | "iconRounded" | "iconCircle" | "mindmapCircle" => {
+            (Round, None)
+        }
+        "note" => (Note, None),
+        "composite" | "collapsedGroup" => (DoubleSquare, None),
         "rectWithTitle" | "labelRect" | "block_arrow" | "iconSquare" | "icon" | "imageSquare"
         | "anchor" | "kanbanItem" | "defaultMindmapNode" | "classBox" | "erBox"
-        | "requirementBox" => (Square, ""),
+        | "requirementBox" => (Square, None),
         _ => return None,
     };
-    Some((shape, (!badge.is_empty()).then(|| clean_label(badge))))
+    Some((shape, badge))
 }
 
 fn group_title(input: &str, family: Family) -> Option<(Option<String>, String)> {
@@ -2984,7 +3240,7 @@ fn state_kind(input: &str) -> Option<Option<&str>> {
 fn stereotype(input: &str) -> Option<(String, &str)> {
     let input = input.trim_start().strip_prefix("<<")?;
     let (name, rest) = input.split_once(">>")?;
-    Some((format!("«{}»", clean_label(name)), rest))
+    Some((clean_label(name), rest))
 }
 
 fn generic_suffix(input: &str) -> Option<(String, &str)> {
@@ -3100,7 +3356,7 @@ fn er_attribute_token(input: &str) -> Option<(&str, &str)> {
     (!token.is_empty() && token.chars().any(char::is_alphanumeric)).then_some((token, tail))
 }
 
-fn er_attributes(mut input: &str) -> Option<Vec<String>> {
+fn er_attributes(mut input: &str) -> Option<Vec<MemberLine>> {
     let mut fields = Vec::new();
     while !input.trim().is_empty() {
         let (kind, tail) = er_attribute_token(input)?;
@@ -3123,22 +3379,22 @@ fn er_attributes(mut input: &str) -> Option<Vec<String>> {
             }
         }
         if let Some((comment, tail)) = quoted(input, '"') {
-            field.push_str(" — ");
-            field.push_str(&clean_label(comment));
+            fields.push(MemberLine::Annotated(field, clean_label(comment)));
             input = tail;
+        } else {
+            fields.push(MemberLine::Plain(field));
         }
-        fields.push(field);
     }
     Some(fields)
 }
 
-fn flow_marker(input: &str, left: bool) -> (Option<&'static str>, &str) {
+fn flow_marker(input: &str, left: bool) -> (Option<EdgeHead>, &str) {
     if let Some(tail) = input.strip_prefix(if left { '<' } else { '>' }) {
-        (Some(if left { "<" } else { ">" }), tail)
+        (Some(EdgeHead::Arrow), tail)
     } else if let Some(tail) = input.strip_prefix('o') {
-        (Some("◇"), tail)
+        (Some(EdgeHead::OpenDiamond), tail)
     } else if let Some(tail) = input.strip_prefix('x') {
-        (Some("×"), tail)
+        (Some(EdgeHead::Cross), tail)
     } else {
         (None, input)
     }
@@ -3228,9 +3484,9 @@ fn flow_connection(input: &str) -> Option<(Connector, &str, String)> {
                     && (left.is_none()
                         || matches!(
                             (left, connector.end),
-                            (Some("<"), Some(">"))
-                                | (Some("◇"), Some("◇"))
-                                | (Some("×"), Some("×"))
+                            (Some(EdgeHead::Arrow), Some(EdgeHead::Arrow))
+                                | (Some(EdgeHead::OpenDiamond), Some(EdgeHead::OpenDiamond))
+                                | (Some(EdgeHead::Cross), Some(EdgeHead::Cross))
                         ))
                 {
                     connector.start = left;
@@ -3269,12 +3525,18 @@ fn class_connection(input: &str) -> Option<(Connector, &str)> {
     ))
 }
 
-fn class_marker(input: &str, left: bool) -> (Option<&'static str>, &str) {
-    let arrow = if left { ("<", "<") } else { (">", ">") };
+fn class_marker(input: &str, left: bool) -> (Option<EdgeHead>, &str) {
+    let arrow = if left { "<" } else { ">" };
     let triangle = if left { "<|" } else { "|>" };
-    for (syntax, mark) in [(triangle, "△"), ("()", "○"), ("*", "◆"), ("o", "◇"), arrow] {
+    for (syntax, head) in [
+        (triangle, EdgeHead::HollowTriangle),
+        ("()", EdgeHead::Lollipop),
+        ("*", EdgeHead::FilledDiamond),
+        ("o", EdgeHead::OpenDiamond),
+        (arrow, EdgeHead::Arrow),
+    ] {
         if let Some(tail) = input.strip_prefix(syntax) {
-            return (Some(mark), tail);
+            return (Some(head), tail);
         }
     }
     (None, input)
@@ -3298,45 +3560,45 @@ fn phrase<'a>(input: &'a str, value: &str) -> Option<&'a str> {
     (!input.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')).then_some(input)
 }
 
-fn cardinality(input: &str, left: bool) -> Option<(&'static str, &str)> {
+fn cardinality(input: &str) -> Option<(EdgeHead, &str)> {
     let input = input.trim_start();
-    for (symbol, lhs, rhs) in [
-        ("||", "║", "║"),
-        ("|o", "│◯", "◯│"),
-        ("o|", "│◯", "◯│"),
-        ("}|", "⋔│", "│⋔"),
-        ("|{", "⋔│", "│⋔"),
-        ("}o", "⋔◯", "◯⋔"),
-        ("o{", "⋔◯", "◯⋔"),
+    for (symbol, head) in [
+        ("||", EdgeHead::ErOnlyOne),
+        ("|o", EdgeHead::ErZeroOrOne),
+        ("o|", EdgeHead::ErZeroOrOne),
+        ("}|", EdgeHead::ErOneOrMore),
+        ("|{", EdgeHead::ErOneOrMore),
+        ("}o", EdgeHead::ErZeroOrMore),
+        ("o{", EdgeHead::ErZeroOrMore),
     ] {
         if let Some(tail) = input.strip_prefix(symbol) {
-            return Some((if left { lhs } else { rhs }, tail));
+            return Some((head, tail));
         }
     }
     let aliases = [
-        ("zero or one", "│◯", "◯│"),
-        ("one or zero", "│◯", "◯│"),
-        ("one or more", "⋔│", "│⋔"),
-        ("one or many", "⋔│", "│⋔"),
-        ("zero or more", "⋔◯", "◯⋔"),
-        ("zero or many", "⋔◯", "◯⋔"),
-        ("only one", "║", "║"),
-        ("many(1)", "⋔│", "│⋔"),
-        ("many(0)", "⋔◯", "◯⋔"),
-        ("many", "⋔◯", "◯⋔"),
-        ("one", "║", "║"),
-        ("1+", "⋔│", "│⋔"),
-        ("0+", "⋔◯", "◯⋔"),
-        ("1", "║", "║"),
-        ("u", "u", "u"),
+        ("zero or one", EdgeHead::ErZeroOrOne),
+        ("one or zero", EdgeHead::ErZeroOrOne),
+        ("one or more", EdgeHead::ErOneOrMore),
+        ("one or many", EdgeHead::ErOneOrMore),
+        ("zero or more", EdgeHead::ErZeroOrMore),
+        ("zero or many", EdgeHead::ErZeroOrMore),
+        ("only one", EdgeHead::ErOnlyOne),
+        ("many(1)", EdgeHead::ErOneOrMore),
+        ("many(0)", EdgeHead::ErZeroOrMore),
+        ("many", EdgeHead::ErZeroOrMore),
+        ("one", EdgeHead::ErOnlyOne),
+        ("1+", EdgeHead::ErOneOrMore),
+        ("0+", EdgeHead::ErZeroOrMore),
+        ("1", EdgeHead::ErOnlyOne),
+        ("u", EdgeHead::ErUnknown),
     ];
-    aliases.into_iter().find_map(|(name, lhs, rhs)| {
-        phrase(input, name).map(|tail| (if left { lhs } else { rhs }, tail))
-    })
+    aliases
+        .into_iter()
+        .find_map(|(name, head)| phrase(input, name).map(|tail| (head, tail)))
 }
 
 fn er_connection(input: &str) -> Option<(Connector, &str)> {
-    let (start, tail) = cardinality(input, true)?;
+    let (start, tail) = cardinality(input)?;
     let tail = tail.trim_start();
     let (stroke, tail) = if let Some(tail) = tail.strip_prefix("--").or_else(|| phrase(tail, "to"))
     {
@@ -3348,7 +3610,7 @@ fn er_connection(input: &str) -> Option<(Connector, &str)> {
             .or_else(|| phrase(tail, "optionally to"))?;
         (Stroke::Dashed, tail)
     };
-    let (end, tail) = cardinality(tail, false)?;
+    let (end, tail) = cardinality(tail)?;
     Some((
         Connector {
             start: Some(start),
@@ -3358,16 +3620,4 @@ fn er_connection(input: &str) -> Option<(Connector, &str)> {
         },
         tail,
     ))
-}
-
-fn outline_marker(mark: Option<&str>, arrow: &str) -> String {
-    match mark {
-        Some("<" | ">") => arrow.into(),
-        Some("║") => "║ 1 ".into(),
-        Some(mark @ ("│◯" | "◯│")) => format!("{mark} 0..1 "),
-        Some(mark @ ("⋔│" | "│⋔")) => format!("{mark} 1..* "),
-        Some(mark @ ("⋔◯" | "◯⋔")) => format!("{mark} 0..* "),
-        Some(mark) => mark.into(),
-        None => String::new(),
-    }
 }
