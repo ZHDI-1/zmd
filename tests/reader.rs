@@ -773,6 +773,39 @@ fn links_and_path_state_round_trip() {
 }
 
 #[test]
+fn reopening_restores_the_character_in_a_wrapped_paragraph() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("paragraph.md");
+    let state = temp.path().join("positions.json");
+    let source = (0..24)
+        .map(|i| format!("Section{i:02} has a short sentence."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(&path, &source).unwrap();
+    let open = |width| {
+        App::new(
+            source.clone(),
+            Some(path.clone()),
+            None,
+            Config::default(),
+            Capabilities::default(),
+            (width, 20),
+            Positions::new(Some(state.clone())),
+        )
+    };
+    let mut app = open(54);
+    app.start_search("Section23");
+    let saved = app.cursor;
+    assert!(saved.row > 0);
+    app.save().unwrap();
+    assert_eq!(open(54).cursor, saved);
+    let mut wider = open(72);
+    let restored = wider.cursor;
+    wider.start_search("Section23");
+    assert_eq!(restored, wider.cursor);
+}
+
+#[test]
 fn raw_code_panning_wrapping_and_semantic_tabs() {
     let mut app = reader(
         "# Code\n\n~~~rust demo.rs\n\t// a very long line in code 1234567890abcdefghijklmnopqrstuvwxyz01\n\tlet x = 14;\n~~~\n",
