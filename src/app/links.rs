@@ -43,10 +43,21 @@ impl App {
         range: Option<RangeInclusive<usize>>,
         config: &Config,
     ) -> Document {
+        let icons = crate::icons::IconSet::from_config(config);
+        Self::parse_input_with_icons(source, path, range, config, &icons)
+    }
+
+    pub fn parse_input_with_icons(
+        source: String,
+        path: Option<&Path>,
+        range: Option<RangeInclusive<usize>>,
+        config: &Config,
+        icons: &crate::icons::IconSet,
+    ) -> Document {
         if let Some(path) = path.filter(|path| !navigation::markdown_path(path)) {
             Document::from_source_file(source, path, range)
         } else {
-            Document::parse_with_config(source, config)
+            Document::parse_with_icons(source, config, icons)
         }
     }
 
@@ -150,10 +161,10 @@ impl App {
                 if location.is_source {
                     Document::from_source_file(source, path, location.highlight_lines.clone())
                 } else {
-                    Document::parse_with_config(source, &self.config)
+                    Document::parse_with_icons(source, &self.config, &self.icons)
                 }
             } else if let Some((source, _)) = &self.stdin {
-                Document::parse_with_config(source.clone(), &self.config)
+                Document::parse_with_icons(source.clone(), &self.config, &self.icons)
             } else {
                 return Err(io::Error::other("standard input is no longer available"));
             };
@@ -221,6 +232,7 @@ impl App {
         self.overlay = None;
         self.pending_reload = None;
         self.cursor = Cursor::default();
+        self.curswant = None;
         self.top = 0;
         self.load_position();
         self.watch();
@@ -240,7 +252,13 @@ impl App {
                 return;
             }
         };
-        let doc = Self::parse_input(source, Some(&path), range.clone(), &self.config);
+        let doc = Self::parse_input_with_icons(
+            source,
+            Some(&path),
+            range.clone(),
+            &self.config,
+            &self.icons,
+        );
         let line = if let Some(fragment) = fragment {
             let Some(line) = navigation::anchor_line(&doc, &fragment) else {
                 self.status = format!("Anchor not found: {fragment}");
@@ -306,6 +324,7 @@ impl App {
         self.view = View::Footnote;
         self.source_blocks.clear();
         self.cursor = Cursor::default();
+        self.curswant = None;
         self.top = 0;
         self.pan.clear();
         self.rebuild();
@@ -419,7 +438,7 @@ impl App {
         self.active_line().target(self.cursor.col).cloned()
     }
 
-    fn glyph_at_cursor(&self) -> Option<&Glyph> {
+    pub(super) fn glyph_at_cursor(&self) -> Option<&Glyph> {
         let mut col = 0;
         self.active_line().content.iter().find(|glyph| {
             col += glyph.width();
@@ -579,7 +598,9 @@ impl App {
     fn focus_link(&mut self, cursor: Cursor) {
         self.move_to(cursor.row);
         self.cursor.col = cursor.col;
+        self.curswant = Some(cursor.col);
         self.reveal_column();
+        self.clamp_pan();
     }
 
     pub(super) fn preview(&mut self) {
@@ -838,7 +859,11 @@ impl App {
             });
             let label = &mut occurrences[index].4;
             if label.len() < 240 {
-                label.push_str(&span.text);
+                if let Some(media) = &span.media {
+                    label.push_str(&self.icons.format_media(media));
+                } else {
+                    label.push_str(&span.text);
+                }
             }
         }
         occurrences.sort_by_key(|(id, _, source, _, _)| (*source, *id));

@@ -423,10 +423,12 @@ impl App {
         }
         if let Some((cursor, end)) = self.query.positions[index] {
             self.cursor = cursor;
+            self.curswant = Some(cursor.col);
             self.follow();
             self.reveal_columns(end);
         } else {
             self.move_to(layout::closest(&self.lines, source));
+            self.curswant = Some(self.cursor.col);
         }
         self.query.index = Some(index);
         let suffix = if self.query.truncated { "+" } else { "" };

@@ -931,7 +931,9 @@ pub fn anchor_line(doc: &Document, fragment: &str) -> Option<usize> {
             let slug = comrak::Anchorizer::new().anchorize(stripped.to_owned());
             doc.sections.iter().find_map(|section| {
                 let fold = &doc.folds[section.fold];
-                (section.slug == slug || fold.key.title.eq_ignore_ascii_case(stripped))
+                (section.slug == slug
+                    || fold.title.eq_ignore_ascii_case(stripped)
+                    || fold.key.title.eq_ignore_ascii_case(stripped))
                     .then_some(*fold.lines.start())
             })
         })

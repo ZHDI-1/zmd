@@ -17,7 +17,7 @@ use crate::{
     theme::{Role, Surface},
 };
 
-pub(super) const HELP_LEN: usize = 37;
+pub(super) const HELP_LEN: usize = 38;
 
 fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] {
     [
@@ -28,7 +28,8 @@ fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] 
             )),
             "Move one visual line",
         ),
-        (Cow::Borrowed("h / l"), "Pan or move by character"),
+        (Cow::Borrowed("h / l"), "Move by character (auto-pan)"),
+        (Cow::Borrowed("zh / zl"), "Pan wide block left / right"),
         (Cow::Borrowed("Ctrl-d / Ctrl-u"), "Move half a page"),
         (
             Cow::Borrowed("Ctrl-f / Ctrl-b / Space"),
@@ -478,6 +479,11 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         horizontal + line.x
     };
     let cursor = if let Some(col) = line.cursor_x {
+        let col = if line.surface == Some(Surface::Code) && line.block.is_some() {
+            col.max(line.x + prefix_width)
+        } else {
+            col
+        };
         (horizontal + col).min(horizontal + pane.saturating_sub(1))
     } else {
         (x + prefix_width + app.cursor.col.saturating_sub(pan))
@@ -700,7 +706,7 @@ fn header(app: &App, row: &mut Row) {
             .doc
             .section_chain(app.active_line().section)
             .into_iter()
-            .map(|section| &app.doc.folds[app.doc.sections[section].fold].key.title[..])
+            .map(|section| &app.doc.folds[app.doc.sections[section].fold].title[..])
             .collect(),
     };
     let right_width = text::width(&right).min(app.width);
@@ -862,7 +868,7 @@ fn footer(app: &App, row: &mut Row, y: usize) {
                 } else {
                     format!(" column {position}")
                 },
-                "h/l Pan  Esc Return ".into(),
+                "h/l Move  zh/zl Pan  Esc Return ".into(),
                 true,
             )
         }
@@ -1032,7 +1038,7 @@ fn sidebar(app: &App, rows: &mut [Row], body: Range<usize>) {
                 "  ".into()
             };
             let title_budget = (width - 1).saturating_sub(text::width(&lead) + text::width(&fold_mark));
-            let title = ellipsis(&fold.key.title, title_budget, ell);
+            let title = ellipsis(&fold.title, title_budget, ell);
             let mut rail_style = Style::role(Role::Link);
             rail_style.bold = active;
             let mut title_style = Style::role(if active { Role::Link } else { Role::Text });
@@ -1319,7 +1325,7 @@ pub(super) fn overlay_fits(width: usize, height: usize, kind: super::OverlayKind
 }
 
 fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
-    let quick = [15, 16, 8, 11, 20, 24, 30];
+    let quick = [16, 17, 9, 12, 21, 25, 31];
     let all = help_items(&app.icons);
     let source: Vec<(&str, &str)> = if compact {
         quick
@@ -1463,7 +1469,7 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
                     .enumerate()
                     .map(|(i, id)| {
                         let section = &app.doc.sections[id];
-                        let title = &app.doc.folds[section.fold].key.title;
+                        let title = &app.doc.folds[section.fold].title;
                         (
                             format!(
                                 "{}{title}",
@@ -1878,5 +1884,80 @@ mod tests {
         app.key("Esc");
         app.key("y"); // yank operator footer
         assert_ascii_frame(&app, "yank");
+    }
+
+    #[test]
+    fn scheme_a_hardware_cursor_tracks_mermaid_canvas_empty_figure_rows_and_auto_pan() {
+        // 1. Mermaid diagram: hardware cursor moves right cell-by-cell with `l`,
+        //    and empty figure rows align with column 0 of canvas rows (never card border).
+        let mut app = reader(
+            "```mermaid\n---\ntitle: Demo\n---\nflowchart TD\n    A[AlphaNode] --> B[BetaNode]\n```\n".into(),
+            Default::default(),
+            (90, 22),
+        );
+        let top_row = app
+            .lines
+            .iter()
+            .position(|l| l.plain(0, 200).contains("AlphaNode"))
+            .unwrap();
+        while app.cursor.row < top_row {
+            app.key("j");
+        }
+        let (_, (x0, y0)) = frame(&app);
+        app.key("l");
+        let (_, (x1, y1)) = frame(&app);
+        assert_eq!(y1, y0);
+        assert_eq!(x1, x0 + 1, "hardware cursor must move right 1 cell on Mermaid canvas");
+        app.key("h");
+        let (_, (x_back, _)) = frame(&app);
+        assert_eq!(x_back, x0);
+
+        // Verify empty rows inside the figure align their hardware cursor with `x0` (canvas left).
+        let block = app.active_line().block;
+        let mut saw_empty = false;
+        for row_idx in 0..app.lines.len() {
+            if app.lines[row_idx].block == block && app.lines[row_idx].content.is_empty() {
+                saw_empty = true;
+                app.cursor.row = row_idx;
+                app.cursor.col = 0;
+                let (_, (empty_x, _)) = frame(&app);
+                assert_eq!(
+                    empty_x, x0,
+                    "empty figure row {row_idx} hardware cursor ({empty_x}) must align with canvas left ({x0})"
+                );
+            }
+        }
+        assert!(saw_empty, "expected an empty row inside titled Mermaid figure");
+
+        // 2. Wide code line: hardware cursor pins at right edge while auto-panning, and help lists zh/zl.
+        let mut wide = reader(
+            "```text\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n```\n".into(),
+            Default::default(),
+            (32, 12),
+        );
+        let code_row = wide
+            .lines
+            .iter()
+            .position(|l| l.plain(0, 200).contains("0123456789"))
+            .unwrap();
+        while wide.cursor.row < code_row {
+            wide.key("j");
+        }
+        let (_, (start_x, _)) = frame(&wide);
+        wide.key("$");
+        assert!(wide.pan_offset() > 0);
+        let (_, (end_x, _)) = frame(&wide);
+        assert!(end_x > start_x && end_x < 32);
+        wide.key("0");
+        assert_eq!(wide.pan_offset(), 0);
+        let (_, (reset_x, _)) = frame(&wide);
+        assert_eq!(reset_x, start_x);
+
+        wide.resize(80, 24);
+        wide.key("F1");
+        let (rows, _) = frame(&wide);
+        let help_text: String = rows.iter().map(|r| r.base.as_str()).collect();
+        assert!(help_text.contains("auto-pan"), "help must describe h/l auto-pan");
+        assert!(help_text.contains("zh / zl"), "help must list zh / zl");
     }
 }

@@ -46,6 +46,7 @@ pub enum FoldKind {
 #[derive(Clone, Debug)]
 pub struct Fold {
     pub key: HeadingKey,
+    pub title: String,
     pub kind: FoldKind,
     pub block: BlockId,
     pub parent: Option<FoldId>,
@@ -266,14 +267,25 @@ impl Document {
     }
 
     pub fn parse_with_config(source: String, config: &Config) -> Self {
-        Self::parse_markdown(source, config, true)
+        let icons = IconSet::from_config(config);
+        Self::parse_markdown(source, config, &icons, true)
+    }
+
+    pub fn parse_with_icons(source: String, config: &Config, icons: &IconSet) -> Self {
+        Self::parse_markdown(source, config, icons, true)
     }
 
     pub(crate) fn parse_headless(source: String, config: &Config) -> Self {
-        Self::parse_markdown(source, config, false)
+        let icons = IconSet::from_config(config);
+        Self::parse_markdown(source, config, &icons, false)
     }
 
-    fn parse_markdown(source: String, config: &Config, retain_table_source: bool) -> Self {
+    fn parse_markdown(
+        source: String,
+        config: &Config,
+        icons: &IconSet,
+        retain_table_source: bool,
+    ) -> Self {
         let mut options = Options::default();
         options.extension.strikethrough = true;
         options.extension.table = true;
@@ -300,8 +312,7 @@ impl Document {
         let input = prepass::Input::new(&source, &starts, &options);
         let arena = Arena::new();
         let root = parse_document(&arena, &input.text, &options);
-        let icons = IconSet::from_config(config);
-        let mut builder = Builder::new(&input, &options, &icons, retain_table_source);
+        let mut builder = Builder::new(&input, &options, icons, retain_table_source);
         let mut context = Context::default();
         if let Some((title, end, ref values)) = input.frontmatter {
             let fold = builder.fold(
@@ -332,9 +343,8 @@ impl Document {
                 } else {
                     note.ix.to_string()
                 };
-                if let Some(mark) = text::superscript(&label)
-                    && let Some(footnote) = builder.doc.footnotes.get_mut(&note.name)
-                {
+                let mark = icons.footnote_mark(&label);
+                if let Some(footnote) = builder.doc.footnotes.get_mut(&note.name) {
                     footnote.mark = mark;
                 }
             }
@@ -758,15 +768,28 @@ impl<'a> Builder<'a> {
         lines: RangeInclusive<usize>,
         closed: bool,
     ) -> FoldId {
-        let occurrence = self.occurrences.entry(title.clone()).or_default();
+        self.fold_with_key(title.clone(), title, kind, ctx, lines, closed)
+    }
+
+    fn fold_with_key(
+        &mut self,
+        key_title: String,
+        display_title: String,
+        kind: FoldKind,
+        ctx: &Context,
+        lines: RangeInclusive<usize>,
+        closed: bool,
+    ) -> FoldId {
+        let occurrence = self.occurrences.entry(key_title.clone()).or_default();
         let key = HeadingKey {
-            title,
+            title: key_title,
             occurrence: *occurrence,
         };
         *occurrence += 1;
         let id = self.doc.folds.len();
         self.doc.folds.push(Fold {
             key,
+            title: display_title,
             kind,
             block: self.doc.blocks.len(),
             parent: ctx.owner,
@@ -915,8 +938,9 @@ impl<'a> Builder<'a> {
                         let title = self.inlines(child);
                         let title = self.heading_title(title, start);
                         let label = text::plain(&title);
-                        let anchor_label = canonical_heading_label(&title, self.icons);
-                        let fold = self.fold(
+                        let anchor_label = canonical_heading_label(&title);
+                        let fold = self.fold_with_key(
+                            anchor_label.clone(),
                             label,
                             FoldKind::Heading(level),
                             &ctx,
@@ -983,6 +1007,7 @@ impl<'a> Builder<'a> {
                             self.doc.folds.insert(
                                 before_folds,
                                 Fold {
+                                    title: key.title.clone(),
                                     key,
                                     kind,
                                     block: before_blocks,
@@ -1381,9 +1406,7 @@ impl<'a> Builder<'a> {
                     note.name.clone(),
                     Footnote {
                         source: start,
-                        mark: text::superscript(&note.name).unwrap_or_else(|| {
-                            self.icons.typo.footnote_fallback.as_ref().to_owned()
-                        }),
+                        mark: self.icons.footnote_mark(&note.name),
                         text: footnote_text(&body.doc.blocks, self.icons),
                         blocks: body.doc.blocks,
                         folds: body.doc.folds,
@@ -1596,7 +1619,7 @@ impl<'a> Builder<'a> {
                 inline.style.role = Role::Link;
                 inline.target = Some(Target::Footnote(note.name.clone()));
                 inline.link_id = Some(self.link_id());
-                text::superscript(&label)
+                Some(self.icons.footnote_mark(&label))
             }
             NodeValue::Strong => {
                 inline.style.bold = true;
@@ -1671,6 +1694,7 @@ impl Inline {
             link_id: self.link_id,
             title: self.title.clone(),
             spoiler: self.spoiler,
+            media: None,
             source,
             decoration: false,
         }
@@ -1722,6 +1746,7 @@ impl Inline {
         for matched in EXTENSIONS.captures_iter(value) {
             let whole = matched.get(0).unwrap();
             let mut inline = self.clone();
+            let mut media = None;
             let rendered = if let Some(mark) = matched.get(1) {
                 if mark.as_str().trim().is_empty()
                     || value[..whole.start()].ends_with('=')
@@ -1751,19 +1776,25 @@ impl Inline {
                 };
                 inline.link(Target::Embed(target.into()), None, *next_link);
                 *next_link += 1;
-                format!(
-                    "{} {label}",
-                    if image {
-                        icons.media.image.as_ref()
-                    } else {
-                        icons.media.embed.as_ref()
+                let kind = if image {
+                    text::MediaKind::EmbedImage {
+                        label: label.to_owned(),
                     }
-                )
+                } else {
+                    text::MediaKind::EmbedDoc {
+                        label: label.to_owned(),
+                    }
+                };
+                let formatted = icons.format_media(&kind);
+                media = Some(kind);
+                formatted
             };
             if last < whole.start() {
                 output.push(self.span(&value[last..whole.start()], source));
             }
-            output.push(inline.span(&rendered, source));
+            let mut span = inline.span(&rendered, source);
+            span.media = media;
+            output.push(span);
             last = whole.end();
         }
         if last < value.len() {
@@ -1928,41 +1959,29 @@ fn code_info(info: &str) -> CodeInfo {
     spec
 }
 
-/// Canonicalize rendered media placeholders inside a heading so generated
-/// anchors stay invariant across icon presets and custom `IconOverrides`.
-fn canonical_heading_label(title: &[Span], icons: &IconSet) -> String {
-    let img_prefix = format!("{} ", icons.media.image);
-    let embed_prefix = format!("{} ", icons.media.embed);
+/// Canonicalize semantic media placeholders inside a heading so generated
+/// anchors and persisted fold keys stay invariant across icon presets and
+/// custom `IconOverrides` without misclassifying ordinary links.
+fn canonical_heading_label(title: &[Span]) -> String {
     let mut out = String::new();
     for span in title {
-        match &span.target {
-            Some(Target::Link(url)) => {
-                let suffix = format!(" {} {}", icons.typo.em_dash, text::safe(url));
-                if let Some(rest) = span.text.strip_prefix(&img_prefix)
-                    && let Some(alt) = rest.strip_suffix(&suffix)
-                {
-                    out.push_str("[IMG] ");
-                    out.push_str(alt);
-                    out.push_str("  ");
-                    out.push_str(&text::safe(url));
-                    continue;
-                }
+        match &span.media {
+            Some(text::MediaKind::Image { alt, url }) => {
+                out.push_str("[IMG] ");
+                out.push_str(if alt.is_empty() { "Image" } else { alt });
+                out.push_str(" \u{2014} ");
+                out.push_str(&text::safe(url));
             }
-            Some(Target::Embed(_)) => {
-                if let Some(rest) = span.text.strip_prefix(&img_prefix) {
-                    out.push_str("[IMG] ");
-                    out.push_str(rest);
-                    continue;
-                }
-                if let Some(rest) = span.text.strip_prefix(&embed_prefix) {
-                    out.push_str("[EMBED] ");
-                    out.push_str(rest);
-                    continue;
-                }
+            Some(text::MediaKind::EmbedImage { label }) => {
+                out.push_str("[IMG] ");
+                out.push_str(label);
             }
-            _ => {}
+            Some(text::MediaKind::EmbedDoc { label }) => {
+                out.push_str("[EMBED] ");
+                out.push_str(label);
+            }
+            None => out.push_str(&span.text),
         }
-        out.push_str(&span.text);
     }
     out
 }
@@ -1975,17 +1994,14 @@ pub struct TextImage;
 
 impl TextImage {
     pub fn render_with(&self, icons: &IconSet, alt: &str, url: &str) -> Span {
+        let media = text::MediaKind::Image {
+            alt: alt.to_owned(),
+            url: url.to_owned(),
+        };
         Span {
             target: Some(Target::Link(url.into())),
-            ..Span::styled(
-                format!(
-                    "{} {} {} {url}",
-                    icons.media.image,
-                    if alt.is_empty() { "Image" } else { alt },
-                    icons.typo.em_dash,
-                ),
-                Role::Link,
-            )
+            media: Some(media.clone()),
+            ..Span::styled(icons.format_media(&media), Role::Link)
         }
     }
 }

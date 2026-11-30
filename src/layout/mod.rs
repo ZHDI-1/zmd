@@ -160,6 +160,24 @@ pub struct LayoutOptions<'a> {
     pub revealed_spoilers: Option<&'a HashSet<usize>>,
 }
 
+pub(crate) fn glyphs_with_icons(icons: &IconSet, spans: &[Span], pangu: bool) -> Vec<Glyph> {
+    if spans.iter().any(|span| span.media.is_some()) {
+        let resolved: Vec<Span> = spans
+            .iter()
+            .map(|span| match &span.media {
+                Some(media) => Span {
+                    text: icons.format_media(media),
+                    ..span.clone()
+                },
+                None => span.clone(),
+            })
+            .collect();
+        text::glyphs(&resolved, pangu)
+    } else {
+        text::glyphs(spans, pangu)
+    }
+}
+
 pub fn document_margins(width: usize) -> usize {
     usize::from(width >= 12) + usize::from(width >= 40)
 }
@@ -1299,7 +1317,8 @@ impl Layout<'_> {
                 let outcome = if source || self.options.raw.is_some() {
                     Err(None)
                 } else {
-                    diagram::render_detailed_with(text, render_limit, &self.icons.diagram).map_err(Some)
+                    diagram::render_detailed_with(text, render_limit, &self.icons.diagram)
+                        .map_err(Some)
                 };
                 self.figure(
                     doc,
@@ -1378,6 +1397,10 @@ impl Layout<'_> {
         self.lines.extend(lines);
     }
 
+    pub(crate) fn glyphs(&self, spans: &[Span], pangu: bool) -> Vec<Glyph> {
+        glyphs_with_icons(&self.icons, spans, pangu)
+    }
+
     fn prose_lines<'b>(
         &mut self,
         ctx: &'b LineContext,
@@ -1385,7 +1408,7 @@ impl Layout<'_> {
         surface: Option<Surface>,
         width: Option<usize>,
     ) -> impl Iterator<Item = Line> + use<'b> {
-        let glyphs = text::glyphs(spans, self.options.config.pangu);
+        let glyphs = self.glyphs(spans, self.options.config.pangu);
         let rendered = text::wrap(&glyphs, width.unwrap_or_else(|| ctx.limit()));
         self.logical += 1;
         let logical = self.logical;
@@ -1971,7 +1994,8 @@ impl Layout<'_> {
                         .count();
                     glyphs.drain(..strip);
                 }
-                if target_left > 0 && !glyphs.is_empty() {
+                let added_left = target_left > 0 && (!glyphs.is_empty() || !self.options.headless);
+                if added_left {
                     line.prefix.extend(text::glyphs(
                         &[Span::decoration(" ".repeat(target_left), Role::Guide)],
                         false,
@@ -1979,7 +2003,7 @@ impl Layout<'_> {
                 }
                 line.content = glyphs;
                 if let Some((tag, column, _)) = inline_tag.filter(|_| index == middle) {
-                    let left = if line.content.is_empty() { 0 } else { target_left };
+                    let left = if added_left { target_left } else { 0 };
                     let padding = column.saturating_sub(left + line.content_width());
                     line.decorate(" ".repeat(padding), Role::Code);
                     line.decorate(tag, Role::Muted);
