@@ -51,6 +51,7 @@ enum PromptKind {
 }
 
 struct Prompt {
+    scan_note: Option<String>,
     kind: PromptKind,
     input: String,
     choice: usize,
@@ -1327,20 +1328,26 @@ impl App {
         if !self.can_open_overlay(OverlayKind::Prompt(kind)) {
             return;
         }
-        let entries = match kind {
-            PromptKind::Files => self.session_entries(),
-            PromptKind::Links => self.link_entries(),
+        let (entries, scan_note) = match kind {
+            PromptKind::Files => (self.session_entries(), None),
+            PromptKind::Links => (self.link_entries(), None),
             PromptKind::Backlinks => self.backlink_entries(),
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
-        self.open_picker(kind, entries);
+        self.open_picker(kind, entries, scan_note);
     }
 
-    fn open_picker(&mut self, kind: PromptKind, entries: Vec<links::PickerEntry>) {
+    fn open_picker(
+        &mut self,
+        kind: PromptKind,
+        entries: Vec<links::PickerEntry>,
+        scan_note: Option<String>,
+    ) {
         if !self.can_open_overlay(OverlayKind::Prompt(kind)) {
             return;
         }
         self.overlay = Some(Overlay::Prompt(Prompt {
+            scan_note,
             kind,
             input: String::new(),
             choice: if kind == PromptKind::Toc {

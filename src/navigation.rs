@@ -971,7 +971,14 @@ pub struct Backlink {
 }
 
 pub fn backlinks(target: &Path, files: &[PathBuf], root: Option<&Path>) -> Vec<Backlink> {
-    backlinks_with_config(target, files, root, &Config::default())
+    backlinks_with_config(target, files, root, &Config::default()).links
+}
+
+#[derive(Default)]
+pub(crate) struct BacklinkScan {
+    pub links: Vec<Backlink>,
+    pub skipped_files: usize,
+    pub limited: bool,
 }
 
 pub(crate) fn backlinks_with_config(
@@ -979,21 +986,23 @@ pub(crate) fn backlinks_with_config(
     files: &[PathBuf],
     root: Option<&Path>,
     config: &Config,
-) -> Vec<Backlink> {
+) -> BacklinkScan {
     let target = canonical_path(target);
-    let mut links = Vec::new();
+    let mut scan = BacklinkScan::default();
     let mut scanned = 0;
-    for path in files.iter().filter(|path| markdown_path(path)).take(4096) {
-        if scanned >= 8 * 1024 * 1024 || links.len() >= 1024 {
-            break;
-        }
-        let Some(source) = small_text(path) else {
-            continue;
-        };
-        scanned += source.len();
+    for (index, path) in files.iter().filter(|path| markdown_path(path)).enumerate() {
         if canonical_path(path) == target {
             continue;
         }
+        if index >= 4096 || scanned >= 8 * 1024 * 1024 || scan.links.len() >= 1024 {
+            scan.limited = true;
+            break;
+        }
+        let Some(source) = small_text(path) else {
+            scan.skipped_files += 1;
+            continue;
+        };
+        scanned += source.len();
         let doc = Document::parse_with_config(source, config);
         let mut lines = std::collections::BTreeSet::new();
         let mut seen = std::collections::HashSet::new();
@@ -1016,8 +1025,10 @@ pub(crate) fn backlinks_with_config(
                 lines.insert(line);
             }
         }
-        for line_number in lines.into_iter().take(1024 - links.len()) {
-            links.push(Backlink {
+        let remaining = 1024 - scan.links.len();
+        scan.limited |= lines.len() > remaining;
+        for line_number in lines.into_iter().take(remaining) {
+            scan.links.push(Backlink {
                 source_path: path.clone(),
                 line_number,
                 snippet: crate::text::clip(doc.source_range(line_number, line_number).trim(), 160)
@@ -1025,7 +1036,7 @@ pub(crate) fn backlinks_with_config(
             });
         }
     }
-    links
+    scan
 }
 
 fn escaped_vim_filename(path: &std::ffi::OsStr) -> String {

@@ -392,7 +392,7 @@ impl App {
                         target: Pick::Path(path, fragment.clone()),
                     })
                     .collect();
-                self.open_picker(PromptKind::Disambiguate, entries);
+                self.open_picker(PromptKind::Disambiguate, entries, None);
             }
             Destination::Editor(path, line) => {
                 let range = navigation::editor_target_range(target.label(), &path);
@@ -430,7 +430,7 @@ impl App {
                     target: Pick::Path(file, None),
                 })
                 .collect();
-            self.open_picker(PromptKind::Files, entries);
+            self.open_picker(PromptKind::Files, entries, None);
         }
     }
 
@@ -819,28 +819,37 @@ impl App {
             .collect()
     }
 
-    pub(super) fn backlink_entries(&mut self) -> Vec<PickerEntry> {
+    pub(super) fn backlink_entries(&mut self) -> (Vec<PickerEntry>, Option<String>) {
         self.files.take();
         let Some(path) = &self.path else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        navigation::backlinks_with_config(
+        let scan = navigation::backlinks_with_config(
             path,
             self.inventory(),
             self.root.as_deref(),
             &self.config,
-        )
-        .into_iter()
-        .map(|link| PickerEntry {
-            label: format!(
-                "{}:{}  {}",
-                self.display_path(&link.source_path),
-                link.line_number,
-                link.snippet
-            ),
-            target: Pick::Backlink(link),
-        })
-        .collect()
+        );
+        let note = match (scan.skipped_files, scan.limited) {
+            (_, true) => Some("Scan limit reached".into()),
+            (0, false) => None,
+            (1, false) => Some("1 file skipped".into()),
+            (count, false) => Some(format!("{count} files skipped")),
+        };
+        let entries = scan
+            .links
+            .into_iter()
+            .map(|link| PickerEntry {
+                label: format!(
+                    "{}:{}  {}",
+                    self.display_path(&link.source_path),
+                    link.line_number,
+                    link.snippet
+                ),
+                target: Pick::Backlink(link),
+            })
+            .collect();
+        (entries, note)
     }
 
     pub(super) fn link_entries(&self) -> Vec<PickerEntry> {
