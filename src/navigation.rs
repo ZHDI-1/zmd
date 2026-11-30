@@ -192,6 +192,8 @@ pub fn fuzzy(query: &str, item: &str) -> Option<usize> {
 #[serde(default)]
 pub struct Position {
     pub anchor: Anchor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_byte: Option<usize>,
     pub folds: Vec<(HeadingKey, bool)>,
     pub marks: BTreeMap<char, Anchor>,
     pub theme: Option<Theme>,
