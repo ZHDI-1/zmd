@@ -69,8 +69,8 @@ fn tty_keeps_a2_cursor_gutter_marker_and_dynamic_footnote_preview() {
     pty.until("\x1b[c");
     pty.send("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[0n\x1b[?62;1c");
     let f1 = String::from_utf8(pty.until("\x1b[?2026l")).unwrap();
-    // Footnote preview shows dynamic ² instead of hardcoded ¹.
-    assert!(f1.contains(" ²  Second footnote text."), "{f1:?}");
+    // Footnote preview shows dynamic ² with Nerd Font bookmark icon instead of hardcoded ¹.
+    assert!(f1.contains("󰃀 ²  Second footnote text."), "{f1:?}");
     // Cursor starts on prose at col 3, gutter marker ▏ at row 2 col 1.
     assert!(f1.contains("\x1b[2;1H"), "{f1:?}");
     assert!(f1.ends_with("\x1b[2;3H\x1b[?2026l"), "{f1:?}");
