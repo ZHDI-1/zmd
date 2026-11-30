@@ -13,7 +13,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{Config, Icons},
+    config::Config,
+    icons::{CalloutKind, IconSet, TaskState},
     layout::code,
     math,
     text::{self, Span, Style, Target},
@@ -76,8 +77,10 @@ impl FoldState {
 
 fn blank_list_prefixes(prefixes: &mut [Prefix]) {
     for prefix in prefixes {
-        if let Prefix::List(marker) = prefix {
-            *marker = " ".repeat(text::width(marker));
+        match prefix {
+            Prefix::List(marker) => *marker = " ".repeat(text::width(marker)),
+            Prefix::Bullet { shown, .. } | Prefix::Task { shown, .. } => *shown = false,
+            Prefix::Quote | Prefix::Callout(_) | Prefix::Description => (),
         }
     }
 }
@@ -87,6 +90,8 @@ pub enum Prefix {
     Quote,
     Callout(u8),
     List(String),
+    Bullet { depth: usize, shown: bool },
+    Task { state: TaskState, shown: bool },
     Description,
 }
 
@@ -94,18 +99,12 @@ pub enum Prefix {
 pub struct Callout {
     pub name: &'static str,
     pub color: u8,
-    pub icon: &'static str,
-    pub nerd: &'static str,
-    pub ascii: &'static str,
+    pub kind: CalloutKind,
 }
 
 impl Callout {
-    pub fn icon(self, style: Icons) -> &'static str {
-        match style {
-            Icons::Unicode => self.icon,
-            Icons::Nerd => self.nerd,
-            Icons::Ascii => self.ascii,
-        }
+    pub fn icon(self, icons: &IconSet) -> &str {
+        icons.callout(self.kind)
     }
 
     pub fn lookup(name: &str) -> Self {
@@ -121,45 +120,43 @@ impl Callout {
 }
 
 macro_rules! callout {
-    ($name:literal, $color:literal, $icon:literal, $nerd:literal, $ascii:literal) => {
+    ($name:literal, $color:literal, $kind:ident) => {
         Callout {
             name: $name,
             color: $color,
-            icon: $icon,
-            nerd: $nerd,
-            ascii: $ascii,
+            kind: CalloutKind::$kind,
         }
     };
 }
 
 pub const CALLOUTS: [Callout; 27] = [
-    callout!("Note", 1, "▪", "󰎚", "i"),
-    callout!("Tip", 2, "★", "󰌶", "+"),
-    callout!("Important", 3, "◆", "󰓎", "!"),
-    callout!("Warning", 4, "▲", "󰀪", "!"),
-    callout!("Caution", 0, "!", "󰳦", "!"),
-    callout!("Abstract", 1, "≡", "󰨸", "="),
-    callout!("Summary", 1, "≡", "󰨸", "="),
-    callout!("TLDR", 1, "≡", "󰨸", "="),
-    callout!("Info", 1, "●", "󰋽", "i"),
-    callout!("Todo", 1, "☐", "󰄱", "-"),
-    callout!("Hint", 2, "★", "󰌶", "+"),
-    callout!("Success", 2, "✓", "󰄬", "+"),
-    callout!("Check", 2, "✓", "󰄬", "+"),
-    callout!("Done", 2, "✓", "󰄬", "+"),
-    callout!("Question", 4, "?", "󰘥", "?"),
-    callout!("Help", 4, "?", "󰘥", "?"),
-    callout!("FAQ", 4, "?", "󰘥", "?"),
-    callout!("Attention", 4, "▲", "󰀪", "!"),
-    callout!("Failure", 0, "×", "󰅖", "x"),
-    callout!("Fail", 0, "×", "󰅖", "x"),
-    callout!("Missing", 0, "×", "󰅖", "x"),
-    callout!("Danger", 0, "!", "󱐋", "!"),
-    callout!("Error", 0, "×", "󱐋", "!"),
-    callout!("Bug", 0, "◆", "󰃤", "!"),
-    callout!("Example", 3, "◇", "󰉹", "*"),
-    callout!("Quote", 5, "»", "󱆨", ">"),
-    callout!("Cite", 5, "»", "󱆨", ">"),
+    callout!("Note", 1, Note),
+    callout!("Tip", 2, Tip),
+    callout!("Important", 3, Important),
+    callout!("Warning", 4, Warning),
+    callout!("Caution", 0, Caution),
+    callout!("Abstract", 1, Abstract),
+    callout!("Summary", 1, Abstract),
+    callout!("TLDR", 1, Abstract),
+    callout!("Info", 1, Info),
+    callout!("Todo", 1, Todo),
+    callout!("Hint", 2, Tip),
+    callout!("Success", 2, Success),
+    callout!("Check", 2, Success),
+    callout!("Done", 2, Success),
+    callout!("Question", 4, Question),
+    callout!("Help", 4, Question),
+    callout!("FAQ", 4, Question),
+    callout!("Attention", 4, Warning),
+    callout!("Failure", 0, Failure),
+    callout!("Fail", 0, Failure),
+    callout!("Missing", 0, Failure),
+    callout!("Danger", 0, Danger),
+    callout!("Error", 0, Danger),
+    callout!("Bug", 0, Bug),
+    callout!("Example", 3, Example),
+    callout!("Quote", 5, Quote),
+    callout!("Cite", 5, Quote),
 ];
 
 #[derive(Clone, Debug)]
@@ -303,7 +300,8 @@ impl Document {
         let input = prepass::Input::new(&source, &starts, &options);
         let arena = Arena::new();
         let root = parse_document(&arena, &input.text, &options);
-        let mut builder = Builder::new(&input, &options, retain_table_source);
+        let icons = IconSet::from_config(config);
+        let mut builder = Builder::new(&input, &options, &icons, retain_table_source);
         let mut context = Context::default();
         if let Some((title, end, ref values)) = input.frontmatter {
             let fold = builder.fold(
@@ -615,6 +613,7 @@ struct Builder<'a> {
     doc: Document,
     input: &'a Input<'a>,
     options: &'a Options<'a>,
+    icons: &'a IconSet,
     retain_table_source: bool,
     occurrences: HashMap<String, usize>,
     slug_counts: HashMap<String, usize>,
@@ -625,11 +624,17 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(input: &'a Input<'a>, options: &'a Options<'a>, retain_table_source: bool) -> Self {
+    fn new(
+        input: &'a Input<'a>,
+        options: &'a Options<'a>,
+        icons: &'a IconSet,
+        retain_table_source: bool,
+    ) -> Self {
         Self {
             doc: Document::empty(),
             input,
             options,
+            icons,
             retain_table_source,
             occurrences: HashMap::new(),
             slug_counts: HashMap::new(),
@@ -910,15 +915,16 @@ impl<'a> Builder<'a> {
                         let title = self.inlines(child);
                         let title = self.heading_title(title, start);
                         let label = text::plain(&title);
+                        let anchor_label = canonical_heading_label(&title, self.icons);
                         let fold = self.fold(
-                            label.clone(),
+                            label,
                             FoldKind::Heading(level),
                             &ctx,
                             start..=end.max(start),
                             false,
                         );
                         let section = self.doc.sections.len();
-                        let slug = self.heading_slug(&label, start);
+                        let slug = self.heading_slug(&anchor_label, start);
                         self.doc.sections.push(Section {
                             fold,
                             level,
@@ -1229,7 +1235,12 @@ impl<'a> Builder<'a> {
                 let depth = ctx
                     .prefixes
                     .iter()
-                    .filter(|p| matches!(p, Prefix::List(_)))
+                    .filter(|p| {
+                        matches!(
+                            p,
+                            Prefix::List(_) | Prefix::Bullet { .. } | Prefix::Task { .. }
+                        )
+                    })
                     .count();
                 let mut prev_item_end: Option<usize> = None;
                 for (i, item) in node.children().enumerate() {
@@ -1252,26 +1263,22 @@ impl<'a> Builder<'a> {
                             NodeValue::TaskItem(done) => Some(done),
                             _ => None,
                         });
-                    let mark = match task {
-                        Some(None) => "☐ ".into(),
-                        Some(Some('x' | 'X')) => "☑ ".into(),
-                        Some(Some('-')) => "⊟ ".into(),
-                        Some(Some('/')) => "◒ ".into(),
-                        Some(Some('?')) => "⍰ ".into(),
-                        Some(Some('!')) => "◈ ".into(),
-                        Some(Some('>')) => "▸ ".into(),
-                        Some(Some(other)) => format!("[{other}] "),
+                    let prefix = match task {
+                        Some(marker) => Prefix::Task {
+                            state: TaskState::from_marker(marker),
+                            shown: true,
+                        },
                         None if list.list_type == ListType::Ordered => {
-                            format!("{}. ", list.start + i)
+                            Prefix::List(format!("{}. ", list.start + i))
                         }
-                        _ => ["● ", "○ ", "◆ ", "◇ "][depth % 4].into(),
+                        None => Prefix::Bullet { depth, shown: true },
                     };
                     let mut inside = ctx.clone();
                     if i > 0 {
                         blank_list_prefixes(&mut inside.prefixes);
                     }
                     inside.separated = item_separated;
-                    inside.prefixes.push(Prefix::List(mark));
+                    inside.prefixes.push(prefix);
                     inside.list_path.push((list_id, i));
                     let item_children: Vec<_> = item.children().collect();
                     let container_fold = if item_children.len() >= 2 {
@@ -1339,7 +1346,12 @@ impl<'a> Builder<'a> {
             NodeValue::ThematicBreak => self.push(Kind::Rule, start, ctx, None),
             NodeValue::HtmlBlock(html) => self.html_blocks(&html.literal, start, ctx),
             NodeValue::FootnoteDefinition(note) => {
-                let mut body = Self::new(self.input, self.options, self.retain_table_source);
+                let mut body = Self::new(
+                    self.input,
+                    self.options,
+                    self.icons,
+                    self.retain_table_source,
+                );
                 body.next_spoiler = self.next_spoiler;
                 body.next_link = self.next_link;
                 body.doc.github_slugs = std::mem::take(&mut self.doc.github_slugs);
@@ -1369,8 +1381,10 @@ impl<'a> Builder<'a> {
                     note.name.clone(),
                     Footnote {
                         source: start,
-                        mark: text::superscript(&note.name).unwrap_or_else(|| "¹".into()),
-                        text: footnote_text(&body.doc.blocks),
+                        mark: text::superscript(&note.name).unwrap_or_else(|| {
+                            self.icons.typo.footnote_fallback.as_ref().to_owned()
+                        }),
+                        text: footnote_text(&body.doc.blocks, self.icons),
                         blocks: body.doc.blocks,
                         folds: body.doc.folds,
                     },
@@ -1495,7 +1509,7 @@ impl<'a> Builder<'a> {
             NodeValue::Text(value)
                 if extensions && inline.style.role != Role::Code && inline.target.is_none() =>
             {
-                inline.extensions(value, line, output, &mut self.next_link);
+                inline.extensions(value, line, output, &mut self.next_link, self.icons);
                 return;
             }
             NodeValue::Text(value) | NodeValue::Raw(value) => Some(value.clone()),
@@ -1569,6 +1583,7 @@ impl<'a> Builder<'a> {
                     title(&link.title),
                     line,
                     self.link_id(),
+                    self.icons,
                 ));
                 return;
             }
@@ -1671,8 +1686,16 @@ impl Inline {
         }
     }
 
-    fn image(&self, alt: &str, src: &str, title: Option<String>, source: usize, id: usize) -> Span {
-        let mut span = TextImage.render(alt, src);
+    fn image(
+        &self,
+        alt: &str,
+        src: &str,
+        title: Option<String>,
+        source: usize,
+        id: usize,
+        icons: &IconSet,
+    ) -> Span {
+        let mut span = TextImage.render_with(icons, alt, src);
         span.text = text::safe(&span.text);
         span.style = Style {
             role: Role::Link,
@@ -1691,6 +1714,7 @@ impl Inline {
         source: usize,
         output: &mut Vec<Span>,
         next_link: &mut usize,
+        icons: &IconSet,
     ) {
         static EXTENSIONS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"==([^=\n]+)==|!\[\[([^\[\]\n]+)\]\]").unwrap());
@@ -1727,7 +1751,14 @@ impl Inline {
                 };
                 inline.link(Target::Embed(target.into()), None, *next_link);
                 *next_link += 1;
-                format!("{} {label}", if image { "[IMG]" } else { "[EMBED]" })
+                format!(
+                    "{} {label}",
+                    if image {
+                        icons.media.image.as_ref()
+                    } else {
+                        icons.media.embed.as_ref()
+                    }
+                )
             };
             if last < whole.start() {
                 output.push(self.span(&value[last..whole.start()], source));
@@ -1777,7 +1808,7 @@ fn math_labels(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn footnote_text(blocks: &[Block]) -> String {
+fn footnote_text(blocks: &[Block], icons: &IconSet) -> String {
     blocks
         .iter()
         .filter_map(|block| {
@@ -1802,7 +1833,28 @@ fn footnote_text(blocks: &[Block]) -> String {
             for part in &block.prefixes {
                 match part {
                     Prefix::List(mark) => prefix.push_str(mark),
-                    Prefix::Quote | Prefix::Callout(_) => prefix.push_str("› "),
+                    Prefix::Bullet { depth, shown: true } => {
+                        prefix.push_str(&icons.bullet_prefix(*depth));
+                    }
+                    Prefix::Bullet {
+                        depth,
+                        shown: false,
+                    } => {
+                        prefix.push_str(&" ".repeat(icons.bullet_indent_width(*depth)));
+                    }
+                    Prefix::Task { state, shown: true } => {
+                        prefix.push_str(&icons.task_prefix(*state));
+                    }
+                    Prefix::Task {
+                        state,
+                        shown: false,
+                    } => {
+                        prefix.push_str(&" ".repeat(icons.task_indent_width(*state)));
+                    }
+                    Prefix::Quote | Prefix::Callout(_) => {
+                        prefix.push_str(&icons.typo.quote_inline);
+                        prefix.push(' ');
+                    }
                     Prefix::Description => prefix.push_str("  "),
                 }
             }
@@ -1876,23 +1928,70 @@ fn code_info(info: &str) -> CodeInfo {
     spec
 }
 
+/// Canonicalize rendered media placeholders inside a heading so generated
+/// anchors stay invariant across icon presets and custom `IconOverrides`.
+fn canonical_heading_label(title: &[Span], icons: &IconSet) -> String {
+    let img_prefix = format!("{} ", icons.media.image);
+    let embed_prefix = format!("{} ", icons.media.embed);
+    let mut out = String::new();
+    for span in title {
+        match &span.target {
+            Some(Target::Link(url)) => {
+                let suffix = format!(" {} {}", icons.typo.em_dash, text::safe(url));
+                if let Some(rest) = span.text.strip_prefix(&img_prefix)
+                    && let Some(alt) = rest.strip_suffix(&suffix)
+                {
+                    out.push_str("[IMG] ");
+                    out.push_str(alt);
+                    out.push_str("  ");
+                    out.push_str(&text::safe(url));
+                    continue;
+                }
+            }
+            Some(Target::Embed(_)) => {
+                if let Some(rest) = span.text.strip_prefix(&img_prefix) {
+                    out.push_str("[IMG] ");
+                    out.push_str(rest);
+                    continue;
+                }
+                if let Some(rest) = span.text.strip_prefix(&embed_prefix) {
+                    out.push_str("[EMBED] ");
+                    out.push_str(rest);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push_str(&span.text);
+    }
+    out
+}
+
 pub trait ImageRenderer {
     fn render(&self, alt: &str, url: &str) -> Span;
 }
 
 pub struct TextImage;
 
-impl ImageRenderer for TextImage {
-    fn render(&self, alt: &str, url: &str) -> Span {
+impl TextImage {
+    pub fn render_with(&self, icons: &IconSet, alt: &str, url: &str) -> Span {
         Span {
             target: Some(Target::Link(url.into())),
             ..Span::styled(
                 format!(
-                    "[IMG] {} — {url}",
-                    if alt.is_empty() { "Image" } else { alt }
+                    "{} {} {} {url}",
+                    icons.media.image,
+                    if alt.is_empty() { "Image" } else { alt },
+                    icons.typo.em_dash,
                 ),
                 Role::Link,
             )
         }
+    }
+}
+
+impl ImageRenderer for TextImage {
+    fn render(&self, alt: &str, url: &str) -> Span {
+        self.render_with(&IconSet::default(), alt, url)
     }
 }

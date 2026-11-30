@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
@@ -8,6 +9,7 @@ use crossterm::style::Color;
 
 use super::{App, Overlay, PromptKind, View};
 use crate::{
+    icons::{ChromeKind, IconSet},
     layout::{LargeHeading, Line},
     navigation::{self, Destination},
     terminal::{self, ColorMode, Row, position},
@@ -15,51 +17,97 @@ use crate::{
     theme::{Role, Surface},
 };
 
-pub const HELP: &[(&str, &str)] = &[
-    ("j / k  ↑ / ↓", "Move one visual line"),
-    ("h / l", "Pan or move by character"),
-    ("Ctrl-d / Ctrl-u", "Move half a page"),
-    ("Ctrl-f / Ctrl-b / Space", "Move a full page"),
-    ("gg / G", "Go to start or end"),
-    ("H / M / L", "Go to a viewport row"),
-    ("Ctrl-e / Ctrl-y", "Scroll the viewport"),
-    ("zt / zz / zb", "Place cursor at top/mid/bottom"),
-    ("Tab / za", "Toggle the current fold"),
-    ("zc / zo  zC / zO", "Close or open a fold"),
-    (
-        "zM / zR  zm / zr  1–6",
-        "Fold all, more or less, or by level",
-    ),
-    ("t / T  r", "Outline, sidebar, files"),
-    ("]] / [[  ]h / [h", "Jump between headings"),
-    ("ma / 'a", "Set or jump to a mark"),
-    ("Ctrl-o / Ctrl-i", "History (Alt-i also forward)"),
-    ("/ / ?", "Find forward or backward"),
-    ("n / N", "Next or previous match"),
-    ("re: / \\v  * / #", "Regex or find the word"),
-    ("f / Enter / K", "Hint, open or preview links"),
-    ("v / V  o", "Visual select and swap anchor"),
-    ("w W b B e E ge", "Word / WORD motions (in v / y)"),
-    ("iw aw iW ip i\" i(", "Text objects (in v / y)"),
-    ("f F t T ; , %", "Character find in v / y, or match bracket"),
-    ("yy y{motion} / yt / yc", "Yank line, motion, TSV or CSV"),
-    ("c / Y", "Copy code/figure or section"),
-    ("Enter / T", "Zoom table or show cards"),
-    ("R / W  #", "Raw code, wrap, line numbers"),
-    ("A / zi / zp", "Width, Org guides, spacing"),
-    ("zS / zB / zf", "Table separators, border, focus"),
-    ("C / s / e", "Theme, source, editor"),
-    ("F1 / Esc / q", "Keys, close, quit"),
-    ("0 / ^ / $ / g_", "Line start, non-blank, or end"),
-    ("{ / }", "Previous or next block"),
-    ("]l / [l", "Focus next or previous link"),
-    (
-        "gf / gx / gl / gy",
-        "Follow path, open outside, pick, or yank link",
-    ),
-    ("gb / gs", "Find backlinks or toggle spoiler"),
-    ("raw:", "Search source text"),
-];
+pub(super) const HELP_LEN: usize = 37;
+
+fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] {
+    [
+        (
+            Cow::Owned(format!(
+                "j / k  {} / {}",
+                icons.typo.arrow_up, icons.typo.arrow_down
+            )),
+            "Move one visual line",
+        ),
+        (Cow::Borrowed("h / l"), "Pan or move by character"),
+        (Cow::Borrowed("Ctrl-d / Ctrl-u"), "Move half a page"),
+        (
+            Cow::Borrowed("Ctrl-f / Ctrl-b / Space"),
+            "Move a full page",
+        ),
+        (Cow::Borrowed("gg / G"), "Go to start or end"),
+        (Cow::Borrowed("H / M / L"), "Go to a viewport row"),
+        (Cow::Borrowed("Ctrl-e / Ctrl-y"), "Scroll the viewport"),
+        (
+            Cow::Borrowed("zt / zz / zb"),
+            "Place cursor at top/mid/bottom",
+        ),
+        (Cow::Borrowed("Tab / za"), "Toggle the current fold"),
+        (Cow::Borrowed("zc / zo  zC / zO"), "Close or open a fold"),
+        (
+            Cow::Owned(format!("zM / zR  zm / zr  1{}6", icons.typo.en_dash)),
+            "Fold all, more or less, or by level",
+        ),
+        (Cow::Borrowed("t / T  r"), "Outline, sidebar, files"),
+        (Cow::Borrowed("]] / [[  ]h / [h"), "Jump between headings"),
+        (Cow::Borrowed("ma / 'a"), "Set or jump to a mark"),
+        (
+            Cow::Borrowed("Ctrl-o / Ctrl-i"),
+            "History (Alt-i also forward)",
+        ),
+        (Cow::Borrowed("/ / ?"), "Find forward or backward"),
+        (Cow::Borrowed("n / N"), "Next or previous match"),
+        (Cow::Borrowed("re: / \\v  * / #"), "Regex or find the word"),
+        (
+            Cow::Borrowed("f / Enter / K"),
+            "Hint, open or preview links",
+        ),
+        (
+            Cow::Borrowed("v / V  o"),
+            "Visual select and swap anchor",
+        ),
+        (
+            Cow::Borrowed("w W b B e E ge"),
+            "Word / WORD motions (in v / y)",
+        ),
+        (
+            Cow::Borrowed("iw aw iW ip i\" i("),
+            "Text objects (in v / y)",
+        ),
+        (
+            Cow::Borrowed("f F t T ; , %"),
+            "Character find in v / y, or match bracket",
+        ),
+        (
+            Cow::Borrowed("yy y{motion} / yt / yc"),
+            "Yank line, motion, TSV or CSV",
+        ),
+        (Cow::Borrowed("c / Y"), "Copy code/figure or section"),
+        (Cow::Borrowed("Enter / T"), "Zoom table or show cards"),
+        (Cow::Borrowed("R / W  #"), "Raw code, wrap, line numbers"),
+        (Cow::Borrowed("A / zi / zp"), "Width, Org guides, spacing"),
+        (
+            Cow::Borrowed("zS / zB / zf"),
+            "Table separators, border, focus",
+        ),
+        (Cow::Borrowed("C / s / e"), "Theme, source, editor"),
+        (Cow::Borrowed("F1 / Esc / q"), "Keys, close, quit"),
+        (
+            Cow::Borrowed("0 / ^ / $ / g_"),
+            "Line start, non-blank, or end",
+        ),
+        (Cow::Borrowed("{ / }"), "Previous or next block"),
+        (Cow::Borrowed("]l / [l"), "Focus next or previous link"),
+        (
+            Cow::Borrowed("gf / gx / gl / gy"),
+            "Follow path, open outside, pick, or yank link",
+        ),
+        (
+            Cow::Borrowed("gb / gs"),
+            "Find backlinks or toggle spoiler",
+        ),
+        (Cow::Borrowed("raw:"), "Search source text"),
+    ]
+}
 
 fn sgr_color(out: &mut String, color: Color, background: bool, mode: ColorMode) {
     if mode == ColorMode::None {
@@ -374,7 +422,15 @@ fn marker(app: &App, y: usize, x: usize, selected: bool, row: &mut Row) {
         } else {
             x - 1
         };
-        label(&mut row.base, app, (col, y), 1, "▏", Role::Link, None);
+        label(
+            &mut row.base,
+            app,
+            (col, y),
+            1,
+            &app.icons.rails.clean_cursor,
+            Role::Link,
+            None,
+        );
     }
 }
 
@@ -542,17 +598,21 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
     }
 }
 
-fn ellipsis(value: &str, width: usize) -> String {
+fn ellipsis(value: &str, width: usize, mark: &str) -> String {
     if width == 0 {
         return String::new();
     }
     if text::width(value) <= width {
         return value.to_owned();
     }
-    format!("{}…", text::clip(value, width - 1))
+    let mark_w = text::width(mark);
+    if width <= mark_w {
+        return text::clip(mark, width).to_owned();
+    }
+    format!("{}{mark}", text::clip(value, width - mark_w))
 }
 
-fn last_cells(value: &str, width: usize) -> String {
+fn last_cells(value: &str, width: usize, mark: &str) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     if text::width(value) <= width {
         return value.to_owned();
@@ -560,7 +620,11 @@ fn last_cells(value: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let mut used = 1;
+    let mark_w = text::width(mark);
+    if width <= mark_w {
+        return text::clip(mark, width).to_owned();
+    }
+    let mut used = mark_w;
     let mut start = value.len();
     for (index, glyph) in value.grapheme_indices(true).rev() {
         used += text::grapheme_width(glyph);
@@ -569,24 +633,27 @@ fn last_cells(value: &str, width: usize) -> String {
         }
         start = index;
     }
-    format!("…{}", &value[start..])
+    format!("{mark}{}", &value[start..])
 }
 
-fn breadcrumb(chain: &[&str], width: usize) -> String {
-    const DIVIDER: &str = " › ";
+fn breadcrumb(chain: &[&str], width: usize, icons: &IconSet) -> String {
+    let divider = format!(" {} ", icons.typo.breadcrumb_sep);
+    let divider_w = text::width(&divider);
+    let ell = icons.typo.ellipsis.as_ref();
+    let ell_w = text::width(ell);
     let Some((current, parents)) = chain.split_last() else {
         return String::new();
     };
-    let mut title = ellipsis(current, width);
+    let mut title = ellipsis(current, width, ell);
     for parent in parents.iter().rev() {
-        let remaining = width.saturating_sub(text::width(&title) + 3);
+        let remaining = width.saturating_sub(text::width(&title) + divider_w);
         if text::width(parent) > remaining {
-            if remaining > 0 {
-                title = format!("…{DIVIDER}{title}");
+            if remaining >= ell_w {
+                title = format!("{ell}{divider}{title}");
             }
             break;
         }
-        title = format!("{parent}{DIVIDER}{title}");
+        title = format!("{parent}{divider}{title}");
     }
     title
 }
@@ -601,10 +668,11 @@ fn header(app: &App, row: &mut Row) {
     } else {
         format!("{}m left", seconds.div_ceil(60))
     };
+    let dot = app.icons.typo.mid_dot.as_ref();
     let right = if app.width >= 58 {
-        format!("{percent}% · L{source} · {time} ")
+        format!("{percent}% {dot} L{source} {dot} {time} ")
     } else if app.width >= 24 {
-        format!("{percent}% · L{source} ")
+        format!("{percent}% {dot} L{source} ")
     } else if app.width >= 12 {
         format!("L{source} ")
     } else {
@@ -616,9 +684,11 @@ fn header(app: &App, row: &mut Row) {
         .and_then(std::path::Path::file_name)
         .map_or_else(|| "stdin".into(), |file| file.to_string_lossy());
     let footnote_crumb = (app.view == View::Footnote).then(|| {
-        app.footnote
+        let base = app
+            .footnote
             .as_ref()
-            .map_or_else(|| "Footnote".to_owned(), |ctx| format!("Footnote {}", ctx.name))
+            .map_or_else(|| "Footnote".to_owned(), |ctx| format!("Footnote {}", ctx.name));
+        app.icons.format_title(ChromeKind::Footnote, &base)
     });
     let chain: Vec<&str> = match app.view {
         View::Zoom(id) => match app.doc.blocks.get(id).map(|b| &b.kind) {
@@ -643,11 +713,16 @@ fn header(app: &App, row: &mut Row) {
     } else {
         available
     };
-    let name = ellipsis(&name, name_room);
+    let name = ellipsis(&name, name_room, &app.icons.typo.ellipsis);
     let surface = Some(Surface::Chrome);
     if chain_visible {
-        let trail = breadcrumb(&chain, available.saturating_sub(text::width(&name) + 3));
-        let (parents, current) = match trail.rsplit_once(" › ") {
+        let sep = format!(" {} ", app.icons.typo.breadcrumb_sep);
+        let trail = breadcrumb(
+            &chain,
+            available.saturating_sub(text::width(&name) + text::width(&sep)),
+            &app.icons,
+        );
+        let (parents, current) = match trail.rsplit_once(sep.as_str()) {
             Some((head, tail)) => (Some(head), tail),
             None => (None, trail.as_str()),
         };
@@ -656,11 +731,11 @@ fn header(app: &App, row: &mut Row) {
         let lead = format!(" {name}");
         let mut parts: Vec<(&str, Style)> = vec![
             (&lead, Style::role(Role::Muted)),
-            (" › ", Style::role(Role::Rule)),
+            (&sep, Style::role(Role::Rule)),
         ];
         if let Some(head) = parents {
             parts.push((head, Style::role(Role::Muted)));
-            parts.push((" › ", Style::role(Role::Rule)));
+            parts.push((&sep, Style::role(Role::Rule)));
         }
         parts.push((current, current_style));
         label_styled(&mut row.base, app, (0, 0), left, &parts, surface);
@@ -687,37 +762,42 @@ fn header(app: &App, row: &mut Row) {
 }
 
 fn search_footer(app: &App, input: &str, back: bool) -> (String, String, usize) {
+    let ell = app.icons.typo.ellipsis.as_ref();
     let info = if app.pending_reload.is_some() && app.width >= 26 {
         "Reload pending ".into()
     } else if !app.status.is_empty() && app.width >= 26 {
-        format!("{} ", ellipsis(&app.status, app.width / 2 - 2))
+        format!("{} ", ellipsis(&app.status, app.width / 2 - 2, ell))
     } else if app.width >= 35 {
         "Enter Find  Esc Cancel ".into()
     } else {
         String::new()
     };
-    let shown = last_cells(input, app.width.saturating_sub(text::width(&info) + 4));
+    let shown = last_cells(
+        input,
+        app.width.saturating_sub(text::width(&info) + 4),
+        ell,
+    );
     let field = format!(" {}{shown}", if back { '?' } else { '/' });
     let cursor = text::width(&field);
     (field, info, cursor)
 }
 
-fn context_hint(app: &App) -> &'static str {
+fn context_hint(app: &App) -> String {
     use crate::document::Kind;
+    let dot = app.icons.typo.mid_dot.as_ref();
     match app.current_kind() {
-        Some(Kind::Table(_)) => "Enter Zoom",
-        Some(Kind::Code { .. }) => "R Raw · za Fold",
-        Some(Kind::Diagram { .. }) => "Enter Zoom · s Source · za Fold",
-        Some(Kind::Math { .. }) => "s Source · za Fold",
-        _ => "",
+        Some(Kind::Table(_)) => "Enter Zoom".into(),
+        Some(Kind::Code { .. }) => format!("R Raw {dot} za Fold"),
+        Some(Kind::Diagram { .. }) => format!("Enter Zoom {dot} s Source {dot} za Fold"),
+        Some(Kind::Math { .. }) => format!("s Source {dot} za Fold"),
+        _ => String::new(),
     }
 }
 
 fn footer(app: &App, row: &mut Row, y: usize) {
     let detail_text = || {
         if app.status.is_empty() {
-            app.automatic_preview()
-                .unwrap_or_else(|| context_hint(app).to_owned())
+            app.automatic_preview().unwrap_or_else(|| context_hint(app))
         } else {
             app.status.clone()
         }
@@ -731,19 +811,20 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             }
             PromptKind::Toc => (" OUTLINE ".into(), "".into(), popup_escape.into(), true),
             kind => (
-                format!(" {} ", picker_title(kind).to_uppercase()),
+                format!(" {} ", picker_name(kind).to_uppercase()),
                 "".into(),
                 popup_escape.into(),
                 true,
             ),
         },
         (Some(Overlay::Hint { links, .. }), _, _) => {
+            let dash = app.icons.typo.en_dash.as_ref();
             let (title, help) = if links.is_empty() {
-                (" COPY HINTS ", "a–z Copy  Esc Close ")
+                (" COPY HINTS ", format!("a{dash}z Copy  Esc Close "))
             } else {
-                (" LINK HINTS ", "a–z Open  Esc Close ")
+                (" LINK HINTS ", format!("a{dash}z Open  Esc Close "))
             };
-            (title.into(), "".into(), help.into(), true)
+            (title.into(), "".into(), help, true)
         }
         (Some(Overlay::Help(_)), _, _) => (" KEYS ".into(), "".into(), popup_escape.into(), true),
         (Some(Overlay::Preview { .. }), _, _) => {
@@ -759,7 +840,10 @@ fn footer(app: &App, row: &mut Row, y: usize) {
         }
         _ if app.operator.is_some() => (
             " YANK ".into(),
-            "motion or text object (yy, ye, yw, yiw…)".into(),
+            format!(
+                "motion or text object (yy, ye, yw, yiw{})",
+                app.icons.typo.ellipsis
+            ),
             "Esc Cancel ".into(),
             true,
         ),
@@ -790,10 +874,11 @@ fn footer(app: &App, row: &mut Row, y: usize) {
         ),
         _ => {
             let mode = if app.focus { " FOCUS " } else { "" };
+            let dot = app.icons.typo.mid_dot.as_ref();
             let right = if app.width >= 54 {
-                "/ Find · t Outline · F1 Keys ".into()
+                format!("/ Find {dot} t Outline {dot} F1 Keys ")
             } else if app.width >= 28 {
-                "/ Find · F1 Keys ".into()
+                format!("/ Find {dot} F1 Keys ")
             } else {
                 "F1 Keys ".into()
             };
@@ -820,7 +905,10 @@ fn footer(app: &App, row: &mut Row, y: usize) {
     let detail_line = if detail.is_empty() || detail_room < 3 {
         String::new()
     } else {
-        format!(" {} ", ellipsis(detail.trim(), detail_room - 2))
+        format!(
+            " {} ",
+            ellipsis(detail.trim(), detail_room - 2, &app.icons.typo.ellipsis)
+        )
     };
     let surface = Some(Surface::Chrome);
     label(
@@ -846,14 +934,15 @@ fn footer(app: &App, row: &mut Row, y: usize) {
         key_style.bold = true;
         let muted = Style::role(Role::Muted);
         let sep = Style::role(Role::Rule);
+        let mid_sep = format!(" {} ", app.icons.typo.mid_dot);
         let spans: Vec<(&str, Style)> = if right.contains("Outline") {
             vec![
                 ("/", key_style),
                 (" Find", muted),
-                (" · ", sep),
+                (&mid_sep, sep),
                 ("t", key_style),
                 (" Outline", muted),
-                (" · ", sep),
+                (&mid_sep, sep),
                 ("F1", key_style),
                 (" Keys ", muted),
             ]
@@ -861,7 +950,7 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             vec![
                 ("/", key_style),
                 (" Find", muted),
-                (" · ", sep),
+                (&mid_sep, sep),
                 ("F1", key_style),
                 (" Keys ", muted),
             ]
@@ -907,48 +996,77 @@ fn sidebar(app: &App, rows: &mut [Row], body: Range<usize>) {
     if width == 0 {
         return;
     }
+    let ell = app.icons.typo.ellipsis.as_ref();
     for (i, y) in body.enumerate() {
-        let (content, role, surface) = if i == 0 {
-            (" Outline".into(), Role::Muted, Surface::Chrome)
+        if i == 0 {
+            let title = format!(" {}", app.icons.format_title(ChromeKind::Outline, "Outline"));
+            label(
+                &mut rows[y].base,
+                app,
+                (0, y),
+                width - 1,
+                &ellipsis(&title, width - 2, ell),
+                Role::Muted,
+                Some(Surface::Chrome),
+            );
         } else if let Some(id) = sidebar_section(app, y) {
             let section = &app.doc.sections[id];
             let fold = &app.doc.folds[section.fold];
             let active = app.active_line().section == Some(id);
-            let mark = if active {
-                "▸"
-            } else if app.fold_closed(section.fold) {
-                "▹"
+            let folded = app.fold_closed(section.fold);
+            let surface = if active {
+                Surface::Selected
+            } else {
+                Surface::Chrome
+            };
+            let rail = if active {
+                app.icons.selected_rail.as_ref()
             } else {
                 " "
             };
             let indent = " ".repeat(usize::from(section.level.saturating_sub(1)).min(5));
-            (
-                ellipsis(&format!(" {indent}{mark} {}", fold.key.title), width - 2),
-                if active { Role::Link } else { Role::Text },
-                if active {
-                    Surface::Selected
-                } else {
-                    Surface::Chrome
-                },
-            )
+            let lead = format!("{rail}{indent}");
+            let fold_mark = if folded {
+                format!("{} ", app.icons.fold.sidebar_folded)
+            } else {
+                "  ".into()
+            };
+            let title_budget = (width - 1).saturating_sub(text::width(&lead) + text::width(&fold_mark));
+            let title = ellipsis(&fold.key.title, title_budget, ell);
+            let mut rail_style = Style::role(Role::Link);
+            rail_style.bold = active;
+            let mut title_style = Style::role(if active { Role::Link } else { Role::Text });
+            title_style.bold = active;
+            let fold_style = Style::role(if active { Role::Link } else { Role::Muted });
+            label_styled(
+                &mut rows[y].base,
+                app,
+                (0, y),
+                width - 1,
+                &[
+                    (&lead, rail_style),
+                    (&fold_mark, fold_style),
+                    (&title, title_style),
+                ],
+                Some(surface),
+            );
         } else {
-            (String::new(), Role::Muted, Surface::Chrome)
-        };
-        label(
-            &mut rows[y].base,
-            app,
-            (0, y),
-            width - 1,
-            &content,
-            role,
-            Some(surface),
-        );
+            label(
+                &mut rows[y].base,
+                app,
+                (0, y),
+                width - 1,
+                "",
+                Role::Muted,
+                Some(Surface::Chrome),
+            );
+        }
         label(
             &mut rows[y].base,
             app,
             (width - 1, y),
             1,
-            "│",
+            &app.icons.box_chars.vertical,
             Role::Guide,
             None,
         );
@@ -973,9 +1091,9 @@ fn scrollbar(app: &App, rows: &mut [Row], body: Range<usize>) {
     };
     for (i, y) in body.enumerate() {
         let (glyph, role) = if app.query.scrollbar_marks.get(i) == Some(&true) {
-            ("▪", Role::Heading(1))
+            (app.icons.scrollbar_hit.as_ref(), Role::Heading(1))
         } else if extent > visible && (start..start + grip).contains(&i) {
-            ("▏", Role::Guide)
+            (app.icons.rails.scrollbar_track.as_ref(), Role::Guide)
         } else {
             continue;
         };
@@ -1037,7 +1155,9 @@ fn popup(
     };
     let mut filter_cursor = None;
     let body = y + 1 + usize::from(has_filter) + divider;
-    let padded = |value: &str, cells: usize| ellipsis(value, cells);
+    let ell = app.icons.typo.ellipsis.as_ref();
+    let padded = |value: &str, cells: usize| ellipsis(value, cells, ell);
+    let bx = &app.icons.box_chars;
     let mut title_style = Style::role(Role::Link);
     title_style.bold = true;
     let border_style = Style::role(Role::Rule);
@@ -1046,13 +1166,13 @@ fn popup(
         let bar = screen == y || screen == y + height - 1;
         let is_divider = divider == 1 && screen == y + 2;
         let corner = if screen == y {
-            ("╭", "╮")
+            (bx.top_left.as_ref(), bx.top_right.as_ref())
         } else if is_divider {
-            ("├", "┤")
+            (bx.tee_left.as_ref(), bx.tee_right.as_ref())
         } else if bar {
-            ("╰", "╯")
+            (bx.bottom_left.as_ref(), bx.bottom_right.as_ref())
         } else {
-            ("│", "│")
+            (bx.vertical.as_ref(), bx.vertical.as_ref())
         };
         let surface = Surface::Popup;
         label(
@@ -1077,7 +1197,7 @@ fn popup(
         if screen == y {
             let detail_text = if !menu.detail.is_empty() && margin >= text::width(&menu.detail) + 20
             {
-                format!(" {} ─", menu.detail)
+                format!(" {} {}", menu.detail, bx.horizontal)
             } else {
                 String::new()
             };
@@ -1086,9 +1206,9 @@ fn popup(
             let title_text = format!(" {} ", padded(menu.title, title_budget));
             let title_w = text::width(&title_text);
             let fill_w = margin.saturating_sub(1 + title_w + detail_w);
-            let fill = "─".repeat(fill_w);
+            let fill = bx.horizontal.repeat(fill_w);
             let mut spans = vec![
-                ("─", border_style),
+                (bx.horizontal.as_ref(), border_style),
                 (&title_text, title_style),
                 (&fill, border_style),
             ];
@@ -1097,7 +1217,7 @@ fn popup(
             }
             label_styled(&mut row.base, app, inner, margin, &spans, Some(surface));
         } else if is_divider {
-            let line = "─".repeat(margin);
+            let line = bx.horizontal.repeat(margin);
             label(
                 &mut row.base,
                 app,
@@ -1111,14 +1231,14 @@ fn popup(
             let key_budget = margin.saturating_sub(4);
             let key_text = format!(" {} ", padded(menu.keys, key_budget));
             let fill_w = margin.saturating_sub(1 + text::width(&key_text));
-            let fill = "─".repeat(fill_w);
+            let fill = bx.horizontal.repeat(fill_w);
             label_styled(
                 &mut row.base,
                 app,
                 inner,
                 margin,
                 &[
-                    ("─", border_style),
+                    (bx.horizontal.as_ref(), border_style),
                     (&key_text, muted_style),
                     (&fill, border_style),
                 ],
@@ -1127,7 +1247,7 @@ fn popup(
         } else if screen < body
             && let Some(filter) = menu.filter
         {
-            let value = last_cells(filter, margin.saturating_sub(5));
+            let value = last_cells(filter, margin.saturating_sub(5), ell);
             let field = format!(" / {value}");
             let role = if filter.is_empty() {
                 Role::Muted
@@ -1155,18 +1275,24 @@ fn popup(
                 .map_or(("", Role::Muted, false), |(label, role, selected)| {
                     (label.as_str(), *role, *selected)
                 });
-            let value = padded(
-                &format!(" {}{value}", if selected { "▸ " } else { "  " }),
-                margin.saturating_sub(1),
-            );
             let surface = if selected { Surface::Selected } else { surface };
-            label(
+            let rail = if selected {
+                format!("{} ", app.icons.selected_rail)
+            } else {
+                "  ".into()
+            };
+            let rail_w = text::width(&rail);
+            let value = padded(value, margin.saturating_sub(rail_w + 1));
+            let mut rail_style = Style::role(Role::Link);
+            rail_style.bold = selected;
+            let mut item_style = Style::role(role);
+            item_style.bold = selected;
+            label_styled(
                 &mut row.base,
                 app,
                 inner,
                 margin,
-                &value,
-                role,
+                &[(&rail, rail_style), (&value, item_style)],
                 Some(surface),
             );
         }
@@ -1194,10 +1320,14 @@ pub(super) fn overlay_fits(width: usize, height: usize, kind: super::OverlayKind
 
 fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
     let quick = [15, 16, 8, 11, 20, 24, 30];
-    let source: Vec<_> = if compact {
-        quick.into_iter().map(|i| HELP[i]).collect()
+    let all = help_items(&app.icons);
+    let source: Vec<(&str, &str)> = if compact {
+        quick
+            .into_iter()
+            .map(|i| (all[i].0.as_ref(), all[i].1))
+            .collect()
     } else {
-        HELP.to_vec()
+        all.iter().map(|(keys, action)| (keys.as_ref(), *action)).collect()
     };
     let usable = app.width.saturating_sub(10).min(72);
     let stack = usable < 35;
@@ -1224,15 +1354,23 @@ fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
             }
         })
         .collect();
+    let quick_title = format!(
+        "Quick keys {} type for backward search",
+        app.icons.typo.mid_dot
+    );
+    let title = app.icons.format_title(
+        ChromeKind::Help,
+        if compact {
+            &quick_title
+        } else {
+            "Keyboard shortcuts"
+        },
+    );
     popup(
         app,
         rows,
         Popup {
-            title: if compact {
-                "Quick keys · type for backward search"
-            } else {
-                "Keyboard shortcuts"
-            },
+            title: &title,
             detail: String::new(),
             filter: None,
             keys: if compact {
@@ -1248,7 +1386,7 @@ fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
     );
 }
 
-fn picker_title(kind: PromptKind) -> &'static str {
+fn picker_name(kind: PromptKind) -> &'static str {
     match kind {
         PromptKind::Toc => "Table of contents",
         PromptKind::Files => "Files",
@@ -1259,6 +1397,18 @@ fn picker_title(kind: PromptKind) -> &'static str {
     }
 }
 
+fn picker_title(app: &App, kind: PromptKind) -> String {
+    let chrome = match kind {
+        PromptKind::Toc => ChromeKind::Outline,
+        PromptKind::Files => ChromeKind::Files,
+        PromptKind::Links => ChromeKind::Links,
+        PromptKind::Backlinks => ChromeKind::Backlinks,
+        PromptKind::Disambiguate => ChromeKind::Disambiguate,
+        PromptKind::Search(_) => ChromeKind::Search,
+    };
+    app.icons.format_title(chrome, picker_name(kind))
+}
+
 fn picker(
     app: &App,
     rows: &mut [Row],
@@ -1266,7 +1416,7 @@ fn picker(
     mut items: Vec<(String, Role, bool)>,
 ) -> (usize, usize) {
     let count = items.len();
-    let title = picker_title(prompt.kind);
+    let title = picker_title(app, prompt.kind);
     if items.is_empty() {
         items.push(("No matches".into(), Role::Muted, false));
     }
@@ -1275,14 +1425,18 @@ fn picker(
         .choice
         .saturating_sub(height / 2)
         .min(items.len().saturating_sub(height));
+    let keys = format!(
+        "{}/{} Move  Enter Open  Esc Close",
+        app.icons.typo.arrow_up, app.icons.typo.arrow_down
+    );
     popup(
         app,
         rows,
         Popup {
-            title,
+            title: &title,
             detail: format!("{count} {}", if count == 1 { "match" } else { "matches" }),
             filter: Some(&prompt.input),
-            keys: "↑/↓ Move  Enter Open  Esc Close",
+            keys: &keys,
             bottom: false,
             width: 74,
         },
@@ -1517,10 +1671,14 @@ mod tests {
 
     #[test]
     fn breadcrumb_compacts_ancestors_before_cutting_the_current_heading() {
+        let icons = IconSet::default();
         let chain = ["Reference manual", "CJK 阅读", "Controls"];
-        assert_eq!(breadcrumb(&chain, 14), "… › Controls");
-        assert_eq!(breadcrumb(&chain, 8), "Controls");
-        assert_eq!(breadcrumb(&["阅读索引"], 6), "阅读…");
+        assert_eq!(breadcrumb(&chain, 14, &icons), "… › Controls");
+        assert_eq!(breadcrumb(&chain, 8, &icons), "Controls");
+        assert_eq!(breadcrumb(&["阅读索引"], 6, &icons), "阅读…");
+        let ascii = IconSet::ascii();
+        assert_eq!(breadcrumb(&chain, 14, &ascii), "~ > Controls");
+        assert_eq!(breadcrumb(&["阅读索引"], 6, &ascii), "阅读~");
     }
 
     #[test]
@@ -1672,5 +1830,53 @@ mod tests {
         let cursor = app.cursor;
         app.key("j");
         assert_ne!(app.cursor, cursor);
+    }
+
+    #[test]
+    fn ascii_mode_chrome_and_popups_emit_pure_ascii() {
+        use crate::{
+            config::{Config, Icons},
+            navigation::Positions,
+            terminal::Capabilities,
+        };
+
+        let cfg = Config {
+            icons: Icons::Ascii,
+            ..Config::default()
+        };
+        let mut app = App::new(
+            "# Guide\n\n## Section\n\nParagraph with [link](https://example.org) and ||secret||.\n\n```rust\nfn main() {}\n```\n"
+                .into(),
+            Some("guide.md".into()),
+            None,
+            cfg,
+            Capabilities::default(),
+            (80, 20),
+            Positions::new(None),
+        );
+        let assert_ascii_frame = |app: &App, label: &str| {
+            let (rows, _) = frame(app);
+            for (i, row) in rows.iter().enumerate() {
+                assert!(
+                    row.base.is_ascii(),
+                    "{label} row {i} contained non-ASCII: {:?}",
+                    row.base.chars().filter(|c| !c.is_ascii()).collect::<Vec<_>>()
+                );
+            }
+        };
+        assert_ascii_frame(&app, "base");
+        app.key("T"); // sidebar toggle
+        assert_ascii_frame(&app, "sidebar");
+        app.key("F1"); // help popup
+        assert_ascii_frame(&app, "help");
+        app.key("Esc");
+        app.key("t"); // outline picker popup
+        assert_ascii_frame(&app, "outline");
+        app.key("Esc");
+        app.key("f"); // link hints
+        assert_ascii_frame(&app, "hints");
+        app.key("Esc");
+        app.key("y"); // yank operator footer
+        assert_ascii_frame(&app, "yank");
     }
 }

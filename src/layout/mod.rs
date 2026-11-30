@@ -16,6 +16,7 @@ use crate::{
     config::{Alignment, CodeWidth, Config, Frontmatter, ListSpacing, RuleStyle},
     diagram,
     document::{Block, BlockId, Document, FoldId, FoldKind, FoldState, Kind, Prefix, SectionId},
+    icons::{HeaderKind, IconSet},
     math, terminal,
     text::{self, Glyph, Span, Target},
     theme::{Role, Surface},
@@ -148,6 +149,7 @@ impl Line {
 #[derive(Clone, Copy)]
 pub struct LayoutOptions<'a> {
     pub config: &'a Config,
+    pub icons: Option<&'a IconSet>,
     pub width: usize,
     pub osc66: bool,
     pub light: bool,
@@ -233,6 +235,7 @@ impl LineContext {
 pub struct Layout<'a> {
     pub lines: Vec<Line>,
     options: LayoutOptions<'a>,
+    pub(crate) icons: IconSet,
     logical: usize,
     stream: Option<LineStream<'a>>,
     stream_block: bool,
@@ -273,9 +276,14 @@ fn build_inner<'a>(
     syntax: &mut HighlightCache,
     write: Option<&'a mut dyn FnMut(&Line) -> io::Result<()>>,
 ) -> io::Result<Vec<Line>> {
+    let icons = options
+        .icons
+        .cloned()
+        .unwrap_or_else(|| IconSet::from_config(options.config));
     let mut layout = Layout {
         lines: Vec::new(),
         options,
+        icons,
         logical: 0,
         stream: write.map(|write| LineStream {
             write,
@@ -514,7 +522,7 @@ fn build_inner<'a>(
                 hairline.block = None;
                 hairline.width = 0;
                 hairline.surface = None;
-                hairline.decorate("▔".repeat(rule_w), Role::Guide);
+                hairline.decorate(layout.icons.rails.h2_hairline.repeat(rule_w), Role::Guide);
                 layout.lines.push(hairline);
             }
             layout.block(doc, block, &context, folds, syntax)?;
@@ -545,12 +553,16 @@ fn build_inner<'a>(
                 options.zoom.is_some() || options.raw.is_some(),
             ),
         );
-        mask_spoilers(&mut layout.lines, options.revealed_spoilers);
+        mask_spoilers(
+            &mut layout.lines,
+            options.revealed_spoilers,
+            &layout.icons.rails.spoiler_shade,
+        );
     }
     Ok(layout.lines)
 }
 
-fn mask_spoilers(lines: &mut [Line], revealed: Option<&HashSet<usize>>) {
+fn mask_spoilers(lines: &mut [Line], revealed: Option<&HashSet<usize>>, shade: &str) {
     for glyph in lines
         .iter_mut()
         .flat_map(|line| line.content.iter_mut().chain(&mut line.prefix))
@@ -561,9 +573,11 @@ fn mask_spoilers(lines: &mut [Line], revealed: Option<&HashSet<usize>>) {
         {
             // Keep cell widths and copy ranges from the original text.
             let width = glyph.width();
-            glyph.text = "░░░░░"
-                .get(..width * '░'.len_utf8())
-                .map_or_else(|| "░".repeat(width).as_str().into(), Into::into);
+            glyph.text = if width == 1 {
+                shade.into()
+            } else {
+                shade.repeat(width).as_str().into()
+            };
         }
     }
 }
@@ -841,8 +855,9 @@ impl Layout<'_> {
                     let n = usize::from(level.saturating_sub(1)).min(max);
                     if n > 0 {
                         format!(
-                            "{}│{}",
+                            "{}{}{}",
                             " ".repeat((n - 1) * indent),
+                            self.icons.box_chars.vertical,
                             " ".repeat(indent - 1)
                         )
                     } else {
@@ -889,17 +904,14 @@ impl Layout<'_> {
                 let (first_text, next_text, role, is_container) = match item {
                     Prefix::Quote => {
                         quoted = true;
-                        ("▎ ".to_owned(), "▎ ".to_owned(), Role::Rule, true)
+                        let rail = format!("{} ", self.icons.rails.quote);
+                        (rail.clone(), rail, Role::Rule, true)
                     }
                     Prefix::Callout(slot) => {
                         quoted = false;
                         surface = Some(Surface::Callout(*slot));
-                        (
-                            "┃   ".to_owned(),
-                            "┃   ".to_owned(),
-                            Role::Callout(*slot),
-                            true,
-                        )
+                        let rail = format!("{}   ", self.icons.rails.callout);
+                        (rail.clone(), rail, Role::Callout(*slot), true)
                     }
                     Prefix::Description => ("  ".into(), "  ".into(), Role::Guide, false),
                     Prefix::List(marker) => {
@@ -929,6 +941,70 @@ impl Layout<'_> {
                             Role::Muted,
                             false,
                         )
+                    }
+                    Prefix::Bullet { depth, shown } => {
+                        let (marker, role) = if *shown {
+                            (self.icons.bullet_prefix(*depth), Role::Muted)
+                        } else {
+                            (
+                                " ".repeat(self.icons.bullet_indent_width(*depth)),
+                                Role::Guide,
+                            )
+                        };
+                        if !list_indented
+                            && config.section_indent
+                            && !config.org_indent
+                            && budget >= 40
+                        {
+                            let used: usize = first.iter().map(|g| g.width()).sum();
+                            if used + 2 + text::width(&marker) + 2 <= budget {
+                                push_seg(
+                                    "  ",
+                                    "  ",
+                                    Role::Guide,
+                                    surface,
+                                    &mut first,
+                                    &mut continuation,
+                                    &mut first_surfaces,
+                                    &mut cont_surfaces,
+                                );
+                                list_indented = true;
+                            }
+                        }
+                        let blank = " ".repeat(text::width(&marker));
+                        (marker, blank, role, false)
+                    }
+                    Prefix::Task { state, shown } => {
+                        let (marker, role) = if *shown {
+                            (self.icons.task_prefix(*state), state.role())
+                        } else {
+                            (
+                                " ".repeat(self.icons.task_indent_width(*state)),
+                                Role::Guide,
+                            )
+                        };
+                        if !list_indented
+                            && config.section_indent
+                            && !config.org_indent
+                            && budget >= 40
+                        {
+                            let used: usize = first.iter().map(|g| g.width()).sum();
+                            if used + 2 + text::width(&marker) + 2 <= budget {
+                                push_seg(
+                                    "  ",
+                                    "  ",
+                                    Role::Guide,
+                                    surface,
+                                    &mut first,
+                                    &mut continuation,
+                                    &mut first_surfaces,
+                                    &mut cont_surfaces,
+                                );
+                                list_indented = true;
+                            }
+                        }
+                        let blank = " ".repeat(text::width(&marker));
+                        (marker, blank, role, false)
                     }
                 };
                 let used: usize = first.iter().map(|g| g.width()).sum();
@@ -990,7 +1066,10 @@ impl Layout<'_> {
                 let line_word = if lines == 1 { "line" } else { "lines" };
                 let section_word = if sections == 1 { "section" } else { "sections" };
                 if matches!(fold.kind, FoldKind::Heading(_)) && sections > 0 {
-                    format!("+{lines} {line_word} · {sections} {section_word}")
+                    format!(
+                        "+{lines} {line_word} {} {sections} {section_word}",
+                        self.icons.typo.mid_dot
+                    )
                 } else {
                     format!("+{lines} {line_word}")
                 }
@@ -1000,7 +1079,8 @@ impl Layout<'_> {
             Kind::Prose(spans) => {
                 if let Some(badge) = badge.as_deref() {
                     let mut folded_ctx = ctx.clone();
-                    let mut mark = Span::decoration("▶ ", Role::Link);
+                    let mut mark =
+                        Span::decoration(format!("{} ", self.icons.fold.collapsed), Role::Link);
                     mark.style.bold = true;
                     folded_ctx.first.extend(text::glyphs(&[mark], false));
                     let mut folded_spans = spans.to_vec();
@@ -1016,7 +1096,7 @@ impl Layout<'_> {
                     if self.lines.len() > start {
                         self.lines.truncate(start + 1);
                         let line = &mut self.lines[start];
-                        let pill_sep = Span::decoration("  ···  ", Role::Rule);
+                        let pill_sep = Span::decoration(self.icons.fold_separator(), Role::Rule);
                         let mut pill = Span::decoration(badge, Role::Link);
                         pill.style.bold = true;
                         let pill_glyphs = text::glyphs(&[pill_sep, pill], false);
@@ -1064,17 +1144,30 @@ impl Layout<'_> {
                 let role = if let Some(callout) = callout {
                     let role = Role::Callout(callout.color);
                     let icon = if badge.is_some() {
-                        "▶"
+                        self.icons.fold.collapsed.as_ref()
                     } else {
-                        callout.icon(self.options.config.icons)
+                        callout.icon(&self.icons)
                     };
-                    spans.push(Span::decoration(format!("┃ {icon} "), role));
+                    spans.push(Span::decoration(
+                        format!("{} {icon} ", self.icons.rails.callout),
+                        role,
+                    ));
                     if badge.is_none() {
                         surface = Some(Surface::Callout(callout.color));
                     }
                     role
                 } else {
-                    let mark = if badge.is_some() { "▶ " } else { "▾ " };
+                    let is_frontmatter = block
+                        .fold
+                        .is_some_and(|id| doc.folds[id].kind == FoldKind::Frontmatter);
+                    let mark = format!(
+                        "{} ",
+                        if badge.is_some() {
+                            self.icons.fold.collapsed.as_ref()
+                        } else {
+                            self.icons.fold.expanded.as_ref()
+                        }
+                    );
                     let mut dec = Span::decoration(
                         mark,
                         if badge.is_some() {
@@ -1085,10 +1178,11 @@ impl Layout<'_> {
                     );
                     dec.style.bold = badge.is_some();
                     spans.push(dec);
-                    if block
-                        .fold
-                        .is_some_and(|id| doc.folds[id].kind == FoldKind::Frontmatter)
-                    {
+                    if is_frontmatter {
+                        let icon = self.icons.header(HeaderKind::Frontmatter);
+                        if !icon.is_empty() {
+                            spans.push(Span::decoration(format!("{icon} "), Role::Muted));
+                        }
                         Role::Muted
                     } else {
                         Role::Text
@@ -1102,7 +1196,7 @@ impl Layout<'_> {
                     span
                 }));
                 if let Some(badge) = badge {
-                    spans.push(Span::decoration("  ···  ", Role::Rule));
+                    spans.push(Span::decoration(self.icons.fold_separator(), Role::Rule));
                     let mut pill = Span::decoration(badge, Role::Link);
                     pill.style.bold = true;
                     spans.push(pill);
@@ -1131,14 +1225,20 @@ impl Layout<'_> {
                 } else {
                     language
                 };
+                let header_kind = if code::is_diff_language(label) {
+                    HeaderKind::Diff
+                } else {
+                    HeaderKind::Code
+                };
                 if let Some(badge) = badge.as_deref()
                     && self.options.raw.is_none()
                 {
-                    self.folded_code_header(ctx, label, file, badge);
+                    self.folded_code_header(ctx, header_kind, label, file, badge);
                     return Ok(());
                 }
                 self.code_block(
                     ctx,
+                    header_kind,
                     label,
                     language,
                     file,
@@ -1162,8 +1262,22 @@ impl Layout<'_> {
                 } else {
                     Cow::Borrowed(text)
                 };
+                let header_kind = if code::is_diff_language(language) {
+                    HeaderKind::Diff
+                } else {
+                    HeaderKind::Code
+                };
                 self.code_block(
-                    ctx, language, language, file, &text, 1, hl_lines, true, syntax,
+                    ctx,
+                    header_kind,
+                    language,
+                    language,
+                    file,
+                    &text,
+                    1,
+                    hl_lines,
+                    true,
+                    syntax,
                 );
             }
             Kind::Diagram { text, first_line } => {
@@ -1172,7 +1286,7 @@ impl Layout<'_> {
                     && self.options.zoom.is_none()
                 {
                     let folded_ctx = self.measure_context(doc, block, ctx);
-                    self.folded_code_header(&folded_ctx, "Mermaid", "", badge);
+                    self.folded_code_header(&folded_ctx, HeaderKind::Mermaid, "Mermaid", "", badge);
                     return Ok(());
                 }
                 let source = self.options.source_blocks.contains(&ctx.block);
@@ -1192,6 +1306,7 @@ impl Layout<'_> {
                     block,
                     ctx,
                     outcome,
+                    HeaderKind::Mermaid,
                     "Mermaid",
                     text,
                     *first_line,
@@ -1205,7 +1320,7 @@ impl Layout<'_> {
                     && self.options.zoom.is_none()
                 {
                     let folded_ctx = self.measure_context(doc, block, ctx);
-                    self.folded_code_header(&folded_ctx, "LaTeX", "", badge);
+                    self.folded_code_header(&folded_ctx, HeaderKind::Latex, "LaTeX", "", badge);
                     return Ok(());
                 }
                 let source = self.options.source_blocks.contains(&ctx.block);
@@ -1240,6 +1355,7 @@ impl Layout<'_> {
                     block,
                     ctx,
                     outcome,
+                    HeaderKind::Latex,
                     "LaTeX",
                     text,
                     *first_line,
@@ -1350,7 +1466,11 @@ impl Layout<'_> {
         let Some(stream) = &mut self.stream else {
             return Ok(());
         };
-        mask_spoilers(&mut self.lines, self.options.revealed_spoilers);
+        mask_spoilers(
+            &mut self.lines,
+            self.options.revealed_spoilers,
+            &self.icons.rails.spoiler_shade,
+        );
         for line in self.lines.drain(..) {
             (stream.write)(&line)?;
             stream.has_lines = true;
@@ -1368,7 +1488,13 @@ impl Layout<'_> {
         let mut row = ctx.clone();
         row.width = row.width.min(74);
         if row.limit() > 4 {
-            let rail = text::glyphs(&[Span::decoration("│ ", Role::Guide)], false);
+            let rail = text::glyphs(
+                &[Span::decoration(
+                    format!("{} ", self.icons.rails.frontmatter),
+                    Role::Guide,
+                )],
+                false,
+            );
             row.first_surfaces
                 .resize(row.first_surfaces.len() + rail.len(), row.surface);
             row.cont_surfaces
@@ -1429,17 +1555,16 @@ impl Layout<'_> {
     fn rule(&mut self, ctx: &LineContext) {
         let mut line = ctx.line(true);
         let limit = ctx.limit();
+        let horiz = self.icons.box_chars.horizontal.as_ref();
+        let dashed = self.icons.box_chars.dashed_horizontal.as_ref();
         if limit < 9 {
-            line.decorate("─".repeat(limit.max(1)), Role::Rule);
+            line.decorate(horiz.repeat(limit.max(1)), Role::Rule);
             self.lines.push(line);
             return;
         }
         let target = ((limit * 3) / 5).clamp(15, 56).min(limit);
-        let ornament = match self.options.config.rule_style {
-            RuleStyle::Diamond => "  ◇  ",
-            RuleStyle::Dot | RuleStyle::Tapered => "  ·  ",
-        };
-        let ornament_w = text::width(ornament);
+        let ornament = self.icons.rule_ornament(self.options.config.rule_style);
+        let ornament_w = text::width(&ornament);
         let side = target.saturating_sub(ornament_w) / 2;
         let total = side * 2 + ornament_w;
         let pad = limit.saturating_sub(total) / 2;
@@ -1450,20 +1575,20 @@ impl Layout<'_> {
             RuleStyle::Tapered => {
                 let fade = (side / 4).clamp(1, 4);
                 let solid = side.saturating_sub(fade);
-                line.decorate("╌".repeat(fade), Role::Guide);
+                line.decorate(dashed.repeat(fade), Role::Guide);
                 if solid > 0 {
-                    line.decorate("─".repeat(solid), Role::Rule);
+                    line.decorate(horiz.repeat(solid), Role::Rule);
                 }
-                line.decorate(ornament, Role::Muted);
+                line.decorate(&ornament, Role::Muted);
                 if solid > 0 {
-                    line.decorate("─".repeat(solid), Role::Rule);
+                    line.decorate(horiz.repeat(solid), Role::Rule);
                 }
-                line.decorate("╌".repeat(fade), Role::Guide);
+                line.decorate(dashed.repeat(fade), Role::Guide);
             }
             RuleStyle::Diamond | RuleStyle::Dot => {
-                line.decorate("─".repeat(side), Role::Rule);
-                line.decorate(ornament, Role::Muted);
-                line.decorate("─".repeat(side), Role::Rule);
+                line.decorate(horiz.repeat(side), Role::Rule);
+                line.decorate(&ornament, Role::Muted);
+                line.decorate(horiz.repeat(side), Role::Rule);
             }
         }
         self.lines.push(line);
@@ -1508,29 +1633,30 @@ impl Layout<'_> {
             if let Some(badge) = badge {
                 let mut line = ctx.line(false);
                 line.surface = Some(Surface::Folded);
-                line.decorate("▶  ", Role::Link);
+                line.decorate(format!("{}  ", self.icons.fold.collapsed), Role::Link);
                 line.decorate(badge.trim_start(), Role::Link);
                 self.lines.push(line);
             }
         } else {
             let mut context = ctx.clone();
             let mark = if badge.is_some() {
-                "▶ "
+                format!("{} ", self.icons.fold.collapsed)
             } else {
-                ["▌ ", "▎ ", "▪ ", "▸ ", "· ", "· "][usize::from(level.saturating_sub(1)).min(5)]
+                format!("{} ", self.icons.heading(level))
             };
             let mark_role = if badge.is_some() { Role::Link } else { role };
-            if ctx.limit() > text::width(mark) + 1 {
+            if ctx.limit() > text::width(&mark) + 1 {
+                let mark_w = text::width(&mark);
                 let mut mark_span = Span::decoration(mark, mark_role);
                 mark_span.style.bold = badge.is_some();
                 context.first.extend(text::glyphs(&[mark_span], false));
                 context.continuation.extend(text::glyphs(
-                    &[Span::decoration(" ".repeat(text::width(mark)), Role::Guide)],
+                    &[Span::decoration(" ".repeat(mark_w), Role::Guide)],
                     false,
                 ));
             }
             if let Some(badge) = badge {
-                title.push(Span::decoration("  ···  ", Role::Rule));
+                title.push(Span::decoration(self.icons.fold_separator(), Role::Rule));
                 let mut pill = Span::decoration(badge, Role::Link);
                 pill.style.bold = true;
                 title.push(pill);
@@ -1543,13 +1669,23 @@ impl Layout<'_> {
             );
             if level == 1 && badge.is_none() && ctx.limit() >= 8 {
                 let mut rule = ctx.line(false);
-                rule.decorate("─".repeat(ctx.limit()), Role::Guide);
+                rule.decorate(
+                    self.icons.box_chars.horizontal.repeat(ctx.limit()),
+                    Role::Guide,
+                );
                 self.lines.push(rule);
             }
         }
     }
 
-    fn folded_code_header(&mut self, ctx: &LineContext, lang: &str, file: &str, badge: &str) {
+    fn folded_code_header(
+        &mut self,
+        ctx: &LineContext,
+        kind: HeaderKind,
+        lang: &str,
+        file: &str,
+        badge: &str,
+    ) {
         let mut line = ctx.line(true);
         line.surface = Some(Surface::Folded);
         let inner_pad = usize::from(ctx.limit() > 4);
@@ -1557,15 +1693,16 @@ impl Layout<'_> {
             line.prefix
                 .extend(text::glyphs(&[Span::decoration(" ", Role::Guide)], false));
         }
-        let mut mark = Span::decoration("▶ ", Role::Link);
+        let mut mark = Span::decoration(format!("{} ", self.icons.fold.collapsed), Role::Link);
         mark.style.bold = true;
-        let mut lang_span = Span::decoration(lang, Role::Link);
+        let label = self.icons.format_header(kind, lang);
+        let mut lang_span = Span::decoration(label, Role::Link);
         lang_span.style.bold = true;
         line.content
             .extend(text::glyphs(&[mark, lang_span], false));
         let limit = ctx.limit().saturating_sub(inner_pad * 2).max(1);
-        let pill_sep = "  ···  ";
-        let tail_w = text::width(pill_sep) + text::width(badge);
+        let pill_sep = self.icons.fold_separator();
+        let tail_w = text::width(&pill_sep) + text::width(badge);
         let remaining = limit.saturating_sub(line.content_width());
         if !file.is_empty() && remaining > tail_w + 4 {
             let detail = format!("  {file}");
@@ -1573,7 +1710,7 @@ impl Layout<'_> {
             line.decorate(shown, Role::Muted);
         }
         if limit >= line.content_width() + tail_w {
-            line.decorate(pill_sep, Role::Rule);
+            line.decorate(&pill_sep, Role::Rule);
             let mut pill = Span::decoration(badge, Role::Link);
             pill.style.bold = true;
             line.content.extend(text::glyphs(&[pill], false));
@@ -1581,9 +1718,29 @@ impl Layout<'_> {
         self.lines.push(line);
     }
 
-    fn code_header(&mut self, ctx: &LineContext, lang: &str, file: &str, code: &str) {
+    fn code_header(
+        &mut self,
+        ctx: &LineContext,
+        kind: HeaderKind,
+        lang: &str,
+        file: &str,
+        code: &str,
+    ) {
+        self.code_header_inner(ctx, kind, lang, file, code, false);
+    }
+
+    fn code_header_inner(
+        &mut self,
+        ctx: &LineContext,
+        kind: HeaderKind,
+        lang: &str,
+        file: &str,
+        code: &str,
+        prioritize_detail: bool,
+    ) {
         let count = code.split('\n').count();
         let count = format!("{count} {}", if count == 1 { "line" } else { "lines" });
+        let count_w = text::width(&count);
         let mut line = ctx.line(true);
         line.surface = Some(Surface::CodeHeader);
         let inner_pad = usize::from(ctx.limit() > 4);
@@ -1592,16 +1749,42 @@ impl Layout<'_> {
                 .extend(text::glyphs(&[Span::decoration(" ", Role::Guide)], false));
         }
         let limit = ctx.limit().saturating_sub(inner_pad * 2).max(1);
-        line.decorate(lang, Role::Link);
-        let remaining = limit.saturating_sub(text::width(lang));
-        if remaining > text::width(&count) + 2 {
-            let detail_room = remaining - text::width(&count) - 2;
+        let formatted_label = self.icons.format_header(kind, lang);
+        if prioritize_detail && !file.is_empty() {
+            let detail = format!("  {file}");
+            let detail_w = text::width(&detail);
+            let label = if text::width(&formatted_label) + detail_w + count_w + 2 <= limit
+                || text::width(&formatted_label) + detail_w <= limit
+            {
+                formatted_label
+            } else {
+                lang.to_owned()
+            };
+            let label_w = text::width(&label);
+            line.decorate(label, Role::Link);
+            let remaining = limit.saturating_sub(label_w);
+            if remaining >= detail_w + count_w + 2 {
+                line.decorate(detail, Role::Muted);
+                let padding = limit.saturating_sub(line.content_width() + count_w);
+                line.decorate(format!("{}{count}", " ".repeat(padding)), Role::Muted);
+            } else if remaining > 2 {
+                line.decorate(text::clip(&detail, remaining), Role::Muted);
+            }
+            self.lines.push(line);
+            return;
+        }
+        let label = formatted_label;
+        let label_w = text::width(&label);
+        line.decorate(label, Role::Link);
+        let remaining = limit.saturating_sub(label_w);
+        if remaining > count_w + 2 {
+            let detail_room = remaining - count_w - 2;
             if !file.is_empty() && detail_room > 3 {
                 let detail = format!("  {file}");
                 let shown = text::clip(&detail, detail_room);
                 line.decorate(shown, Role::Muted);
             }
-            let padding = limit.saturating_sub(line.content_width() + text::width(&count));
+            let padding = limit.saturating_sub(line.content_width() + count_w);
             line.decorate(format!("{}{count}", " ".repeat(padding)), Role::Muted);
         } else if !file.is_empty() && remaining > 2 {
             let detail = format!("  {file}");
@@ -1639,12 +1822,14 @@ impl Layout<'_> {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn figure_frame(
         &self,
         doc: &Document,
         block: &Block,
         ctx: &LineContext,
         rows: &[Vec<Span>],
+        kind: HeaderKind,
         lang: &str,
         code: &str,
     ) -> (LineContext, usize, usize) {
@@ -1677,7 +1862,8 @@ impl Layout<'_> {
         } else {
             0
         };
-        let header_min = text::width(lang) + 2 + text::width(&count_str) + pad * 2;
+        let header_label = self.icons.format_header(kind, lang);
+        let header_min = text::width(&header_label) + 2 + text::width(&count_str) + pad * 2;
         let natural_w = actual_w + pad * 2;
         let top_level = block.container_path.is_empty() && block.prefixes.is_empty();
         let prefix_w: usize = ctx.first.iter().map(|g| g.width()).sum();
@@ -1736,25 +1922,27 @@ impl Layout<'_> {
         block: &Block,
         ctx: &LineContext,
         outcome: Result<Vec<Vec<Span>>, Option<String>>,
+        kind: HeaderKind,
         lang: &str,
         code: &str,
         first: usize,
         source: bool,
         tag: Option<&str>,
     ) {
+        let dot = self.icons.typo.mid_dot.as_ref();
         let note = match &outcome {
             Ok(_) => String::new(),
             Err(_) if source => "source view".into(),
             Err(Some(reason)) => {
                 let single = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-                format!("{single} · s retry")
+                format!("{single} {dot} s retry")
             }
-            Err(None) => "source fallback · s retry".into(),
+            Err(None) => format!("source fallback {dot} s retry"),
         };
         if let Ok(rows) = outcome {
             let (frame_ctx, strip_leading, target_left) =
-                self.figure_frame(doc, block, ctx, &rows, lang, code);
-            self.code_header(&frame_ctx, lang, &note, code);
+                self.figure_frame(doc, block, ctx, &rows, kind, lang, code);
+            self.code_header(&frame_ctx, kind, lang, &note, code);
             let tag = tag.map(|tag| format!("({})", text::safe(tag).replace(['\n', '\t'], " ")));
             let frame_width = frame_ctx.limit();
             let middle = rows.len() / 2;
@@ -1812,7 +2000,7 @@ impl Layout<'_> {
             }
         } else {
             let fallback_ctx = self.measure_context(doc, block, ctx);
-            self.code_header(&fallback_ctx, lang, &note, code);
+            self.code_header_inner(&fallback_ctx, kind, lang, &note, code, true);
             self.code_lines(&fallback_ctx, code, first, None, CodeRows::default());
         }
     }
@@ -1821,6 +2009,7 @@ impl Layout<'_> {
     fn code_block(
         &mut self,
         ctx: &LineContext,
+        kind: HeaderKind,
         label: &str,
         language: &str,
         file: &str,
@@ -1832,7 +2021,7 @@ impl Layout<'_> {
     ) {
         let raw = self.options.raw.is_some();
         if !raw {
-            self.code_header(ctx, label, file, text);
+            self.code_header(ctx, kind, label, file, text);
         }
         let styled = (!raw).then(|| {
             syntax.get(
@@ -1939,13 +2128,15 @@ impl Layout<'_> {
             self.logical += 1;
             let margin = if numbers { digits + 2 } else { 0 };
             let capacity = ctx.limit();
+            let wrap_mark = format!("{} ", self.icons.code_wrap);
+            let wrap_w = text::width(&wrap_mark);
             let mut from = 0;
             loop {
                 let first_width = glyphs.get(from).map_or(1, |glyph| glyph.width().max(1));
                 let inner_pad =
                     usize::from(!raw && capacity > 4 && capacity > margin + first_width);
-                let marker = if from > 0 && capacity >= margin + inner_pad + first_width + 2 {
-                    2
+                let marker = if from > 0 && capacity >= margin + inner_pad + first_width + wrap_w {
+                    wrap_w
                 } else {
                     0
                 };
@@ -1982,8 +2173,10 @@ impl Layout<'_> {
                     ));
                 }
                 if marker > 0 {
-                    line.prefix
-                        .extend(text::glyphs(&[Span::decoration("↪ ", Role::Muted)], false));
+                    line.prefix.extend(text::glyphs(
+                        &[Span::decoration(wrap_mark.as_str(), Role::Muted)],
+                        false,
+                    ));
                 }
                 line.content.extend_from_slice(&glyphs[from..end]);
                 let start = glyphs

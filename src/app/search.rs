@@ -101,9 +101,7 @@ impl<'a> SearchRow<'a> {
             for glyph in &line.content {
                 let columns = col..col + glyph.width();
                 col = columns.end;
-                if glyph.copy.is_none()
-                    && !(caption && glyph.style.role == Role::Link && glyph.text != "▶")
-                {
+                if glyph.copy.is_none() && !(caption && glyph.style.role == Role::Link) {
                     gap = true;
                     continue;
                 }

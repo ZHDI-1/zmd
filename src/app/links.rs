@@ -600,17 +600,23 @@ impl App {
         });
         let (title, body) = match target {
             Some(Target::Footnote(label)) => (
-                format!("Footnote {label}"),
+                self.icons
+                    .format_title(ChromeKind::Footnote, &format!("Footnote {label}")),
                 self.notes()
                     .get(&label)
                     .map(|note| note.text.clone())
                     .unwrap_or_else(|| "Definition is missing".into()),
             ),
             Some(target) => {
-                let resolved = self.describe_target(&target);
+                let (kind, resolved) = self.resolve_summary(&target);
                 let body =
                     title.map_or_else(|| resolved.clone(), |title| format!("{title}\n{resolved}"));
-                ("Link".into(), body)
+                let link_title = if self.icons.has_typed_links() {
+                    format!("{} Link", self.icons.link(kind))
+                } else {
+                    "Link".into()
+                };
+                (link_title, body)
             }
             None if title.is_some() => ("Abbreviation".into(), title.unwrap()),
             None => {
@@ -642,14 +648,50 @@ impl App {
             return Some(match target {
                 Target::Footnote(name) => self.notes().get(&name).map_or_else(
                     || format!("Footnote not found: {name}"),
-                    |note| format!("{}  {}", note.mark, note.text.replace('\n', " ")),
+                    |note| {
+                        format!(
+                            "{}  {}",
+                            self.icons.format_title(ChromeKind::Footnote, &note.mark),
+                            note.text.replace('\n', " ")
+                        )
+                    },
                 ),
-                target => format!("→ {}", self.describe_target(&target)),
+                target => {
+                    let (kind, desc) = self.resolve_summary(&target);
+                    format!("{} {desc}", self.icons.link(kind))
+                }
             });
         }
+        if let Some(title) = self.glyph_at_cursor().and_then(|glyph| glyph.title()) {
+            return Some(format!("abbr: {title}"));
+        }
         self.glyph_at_cursor()
-            .and_then(|glyph| glyph.title())
-            .map(|title| format!("abbr: {title}"))
+            .and_then(|glyph| glyph.spoiler())
+            .map(|id| {
+                let action = if self.revealed_spoilers.contains(&id) {
+                    "hide"
+                } else {
+                    "reveal"
+                };
+                let dot = self.icons.typo.mid_dot.as_ref();
+                format!(
+                    "{} {dot} Enter {action} {dot} gs toggle spoiler",
+                    self.icons.format_title(ChromeKind::Spoiler, "Spoiler")
+                )
+            })
+    }
+
+    fn destination_kind(dest: &Destination) -> LinkKind {
+        match dest {
+            Destination::External(_) => LinkKind::External,
+            Destination::Source(..) | Destination::Editor(..) => LinkKind::Source,
+            Destination::Anchor(_) => LinkKind::Anchor,
+            Destination::Document(..) | Destination::File(_) | Destination::Directory(_) => {
+                LinkKind::Document
+            }
+            Destination::Footnote(_) => LinkKind::Footnote,
+            Destination::Ambiguous(..) | Destination::Unsupported => LinkKind::Other,
+        }
     }
 
     fn display_path<'a>(&self, path: &'a Path) -> std::path::Display<'a> {
@@ -669,9 +711,8 @@ impl App {
         )
     }
 
-    fn describe_target(&self, target: &Target) -> String {
-        let dest = self.resolve_target(target);
-        self.destination_text(target, &dest, true)
+    fn describe_destination(&self, target: &Target, dest: &Destination) -> String {
+        self.destination_text(target, dest, true)
             .unwrap_or_else(|| match dest {
                 Destination::Ambiguous(paths, _) => {
                     format!("ambiguous: {} ({} files)", target.label(), paths.len())
@@ -679,6 +720,13 @@ impl App {
                 Destination::Footnote(name) => format!("footnote {name}"),
                 _ => format!("unsupported: {}", target.label()),
             })
+    }
+
+    fn resolve_summary(&self, target: &Target) -> (LinkKind, String) {
+        let dest = self.resolve_target(target);
+        let kind = Self::destination_kind(&dest);
+        let desc = self.describe_destination(target, &dest);
+        (kind, desc)
     }
 
     fn destination_text(
@@ -796,17 +844,33 @@ impl App {
         occurrences.sort_by_key(|(id, _, source, _, _)| (*source, *id));
         occurrences
             .into_iter()
-            .map(|(id, note, source, target, label)| PickerEntry {
-                label: format!(
-                    "{} → {}",
-                    text::clip(&label.replace(['\n', '\t'], " "), 240),
-                    self.describe_target(target)
-                ),
-                target: Pick::Link {
-                    id,
-                    source,
-                    footnote: note.map(str::to_owned),
-                },
+            .map(|(id, note, source, target, label)| {
+                let clean = label.replace(['\n', '\t'], " ");
+                let clipped = text::clip(&clean, 240);
+                let (kind, dest) = self.resolve_summary(target);
+                let icon = self.icons.link(kind);
+                let has_media_icon = (!self.icons.media.image.is_empty()
+                    && clipped.starts_with(self.icons.media.image.as_ref()))
+                    || (!self.icons.media.embed.is_empty()
+                        && clipped.starts_with(self.icons.media.embed.as_ref()));
+                let arrow = self.icons.links.fallback.as_ref();
+                let entry_label = if self.icons.has_typed_links() {
+                    if has_media_icon {
+                        format!("{clipped} {arrow} {dest}")
+                    } else {
+                        format!("{icon} {clipped} {arrow} {dest}")
+                    }
+                } else {
+                    format!("{clipped} {icon} {dest}")
+                };
+                PickerEntry {
+                    label: entry_label,
+                    target: Pick::Link {
+                        id,
+                        source,
+                        footnote: note.map(str::to_owned),
+                    },
+                }
             })
             .collect()
     }

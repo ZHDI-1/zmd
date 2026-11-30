@@ -20,6 +20,7 @@ fn build(
         &FoldState::default(),
         LayoutOptions {
             config,
+            icons: None,
             width,
             osc66: false,
             light: true,
@@ -199,7 +200,7 @@ fn rich_footnotes_keep_structured_blocks_folds_and_targets() {
     let doc = Document::parse(source.into());
     let note = &doc.footnotes["note"];
     assert_eq!((note.source, note.mark.as_str()), (3, "¹"));
-    assert!(note.text.contains("one\n● two"));
+    assert!(note.text.contains("one\n two"));
     assert!(note.text.contains("key value\np99 42"));
     assert!(note.text.contains("let timeout_ms = 42;"));
     assert!(note.text.contains("Second paragraph."));
@@ -245,7 +246,7 @@ fn description_lists_keep_hanging_indent_and_child_blocks() {
     ));
     assert!(doc.blocks.iter().any(|block| matches!(
         block.prefixes.as_slice(),
-        [Prefix::Description, Prefix::List(_)]
+        [Prefix::Description, Prefix::Bullet { depth: 0, shown: true }]
     )));
     assert!(
         doc.blocks
@@ -281,7 +282,7 @@ fn semantic_inline_html_preserves_attributes_and_exact_tags() {
     assert_eq!(span("boldlink").title.as_deref(), Some("Link \"tip\""));
     assert!(span("boldlink").style.bold);
     assert_eq!(
-        span("[IMG] A & B — x.png").title.as_deref(),
+        span("󰋩 A & B — x.png").title.as_deref(),
         Some("Image tip")
     );
     assert_eq!(span("Ctrl").style.role, Role::Code);
@@ -298,7 +299,7 @@ fn semantic_inline_html_preserves_attributes_and_exact_tags() {
             .all(|span| span.title.as_deref() == Some("Link title"))
     );
     assert_eq!(
-        span("[IMG] plot — plot.png").title.as_deref(),
+        span("󰋩 plot — plot.png").title.as_deref(),
         Some("Plot title")
     );
     let shown: String = prose(&doc.blocks).map(|span| span.text.as_str()).collect();
@@ -378,7 +379,7 @@ fn block_html_renders_tables_figures_rules_and_anchors() {
     assert!(prose(&doc.blocks).any(|span| span.text.contains("caption")
         && span.style.role == Role::Muted
         && span.style.italic));
-    assert!(prose(&doc.blocks).any(|span| span.text == "[IMG] Plot — plot.svg"));
+    assert!(prose(&doc.blocks).any(|span| span.text == "󰋩 Plot — plot.svg"));
     let grid = build(
         &doc,
         &Config {
@@ -417,16 +418,43 @@ fn block_html_renders_tables_figures_rules_and_anchors() {
 fn tasks_and_opt_in_dialects_preserve_the_default_contract() {
     let source = "- [ ] open\n- [x] done\n- [X] done\n- [-] cancel\n- [/] active\n- [?] question\n- [!] important\n- [>] deferred\n- [o] other\n";
     let doc = Document::parse(source.into());
-    let marks: Vec<_> = doc
+    let states: Vec<_> = doc
         .blocks
         .iter()
         .map(|block| match &block.prefixes[0] {
-            Prefix::List(mark) => mark.as_str(),
-            _ => panic!(),
+            Prefix::Task { state, shown: true } => *state,
+            other => panic!("{other:?}"),
         })
         .collect();
+    use zmd::icons::{IconSet, TaskState};
     assert_eq!(
-        marks,
+        states,
+        [
+            TaskState::Todo,
+            TaskState::Done,
+            TaskState::Done,
+            TaskState::Cancelled,
+            TaskState::InProgress,
+            TaskState::Question,
+            TaskState::Important,
+            TaskState::Deferred,
+            TaskState::Custom('o'),
+        ]
+    );
+    let nerd_marks: Vec<_> = states
+        .iter()
+        .map(|&s| IconSet::nerd().task_prefix(s))
+        .collect();
+    assert_eq!(
+        nerd_marks,
+        ["󰄱 ", "󰱒 ", "󰱒 ", "󰅘 ", "󰪡 ", "󰘥 ", "󰓎 ", " ", "[o] "]
+    );
+    let unicode_marks: Vec<_> = states
+        .iter()
+        .map(|&s| IconSet::unicode().task_prefix(s))
+        .collect();
+    assert_eq!(
+        unicode_marks,
         ["☐ ", "☑ ", "☑ ", "⊟ ", "◒ ", "⍰ ", "◈ ", "▸ ", "[o] "]
     );
 
@@ -550,9 +578,9 @@ fn inline_extensions_mask_display_and_preserve_copy_and_math_delimiters() {
             .any(|span| span.text == "mark" && span.style.highlight)
     );
     assert!(spans.iter().any(|span| span.text.contains('🚀')));
-    assert!(spans.iter().any(|span| span.text == "[EMBED] Embed.md"
+    assert!(spans.iter().any(|span| span.text == "󰈙 Embed.md"
         && span.target == Some(Target::Embed("Embed.md".into()))));
-    assert!(spans.iter().any(|span| span.text == "[IMG] diagram"
+    assert!(spans.iter().any(|span| span.text == "󰋩 diagram"
         && span.target == Some(Target::Embed("plot.PNG".into()))));
     assert!(
         spans
@@ -669,7 +697,7 @@ fn code_fence_metadata_highlights_wraps_and_infers_only_unlabeled_code() {
         long
     );
     let output = headless(source, 42, &config);
-    assert!(output.contains("↪ ") && output.contains("python") && output.contains("text"));
+    assert!(output.contains("󰘍 ") && output.contains("python") && output.contains("text"));
     let narrow = headless("~~~\nabcdefgh\n~~~\n".into(), 2, &config);
     assert_eq!(narrow.lines().skip(1).collect::<String>(), "abcdefgh");
     let folded = doc.blocks[4].fold.unwrap();
@@ -680,6 +708,7 @@ fn code_fence_metadata_highlights_wraps_and_infers_only_unlabeled_code() {
         &folds,
         LayoutOptions {
             config: &config,
+            icons: None,
             width: 80,
             osc66: false,
             light: true,
@@ -694,7 +723,7 @@ fn code_fence_metadata_highlights_wraps_and_infers_only_unlabeled_code() {
     assert!(
         lines
             .iter()
-            .any(|line| line.block == Some(4) && plain(line).contains("▶ python"))
+            .any(|line| line.block == Some(4) && plain(line).contains("󰅂 󰅴 python"))
     );
 }
 
