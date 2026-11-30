@@ -12,6 +12,8 @@ A native Rust pure-text terminal Markdown reader designed for **Vim, SSH, and tm
 
 ## Install
 
+Building zmd requires Rust 1.88 or later.
+
 ```bash
 cargo install zmd --locked
 ```
