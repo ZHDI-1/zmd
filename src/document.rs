@@ -312,6 +312,7 @@ impl Document {
         let input = prepass::Input::new(&source, &starts, &options);
         let arena = Arena::new();
         let root = parse_document(&arena, &input.text, &options);
+        fill_missing_source_lines(root);
         let mut builder = Builder::new(&input, &options, icons, retain_table_source);
         let mut context = Context::default();
         if let Some((title, end, ref values)) = input.frontmatter {
@@ -590,6 +591,29 @@ use html_lower::HtmlInline;
 use prepass::{Container, Input};
 
 const MAX_AST_DEPTH: usize = 64;
+
+// Comrak creates bare links and their text with line 0. Descendants visit
+// parents and earlier siblings first, so generated nodes can inherit a line.
+fn fill_missing_source_lines<'n>(root: &'n AstNode<'n>) {
+    for node in root.descendants().skip(1) {
+        if node.data.borrow().sourcepos.start.line != 0 {
+            continue;
+        }
+        let line = if let Some(previous) = node.previous_sibling() {
+            let data = previous.data.borrow();
+            data.sourcepos.end.line
+                + usize::from(matches!(
+                    data.value,
+                    NodeValue::SoftBreak | NodeValue::LineBreak
+                ))
+        } else {
+            node.parent().unwrap().data.borrow().sourcepos.start.line
+        };
+        let mut data = node.data.borrow_mut();
+        data.sourcepos.start.line = line;
+        data.sourcepos.end.line = line;
+    }
+}
 
 fn plain_ast<'n>(node: &'n AstNode<'n>, mut append: impl FnMut(&str, usize)) {
     for child in node.descendants() {
