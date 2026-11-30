@@ -2,7 +2,15 @@
 name = "zmd"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Pure-text terminal Markdown reader for Vim, SSH and tmux"
+license = "MIT"
+repository = "https://github.com/ZHDI-1/zmd"
+homepage = "https://github.com/ZHDI-1/zmd"
+readme = "README.md"
+keywords = ["markdown", "terminal", "tui", "vim", "mermaid"]
+categories = ["command-line-utilities", "text-processing"]
+exclude = ["tools/", "docs/", "AGENTS.md"]
 
 [dependencies]
 base64 = "0.22"
@@ -27,3 +35,7 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
