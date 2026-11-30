@@ -24,6 +24,7 @@ use crate::{
         TableStyle, Theme,
     },
     document::{Anchor, Document, FoldId, FoldKind, FoldState, HeadingKey, Kind},
+    icons::{ChromeKind, IconSet, LinkKind},
     layout::{self, Cursor, HighlightCache, LayoutOptions, Line, Selection},
     navigation::{self, LiveReload, MAX_DOCUMENT_BYTES, Position, Positions, read_regular_file},
     terminal::{self, Capabilities, ClipMode, Clipboard, ClipboardResult, Terminal},
@@ -158,6 +159,7 @@ pub enum Action {
 
 pub struct App {
     pub config: Config,
+    pub icons: IconSet,
     pub doc: Document,
     pub folds: FoldState,
     pub lines: Vec<Line>,
@@ -245,9 +247,11 @@ impl App {
             .is_none()
             .then(|| (doc.source.clone(), Position::default()));
         let session_files = requested_path.iter().cloned().collect();
+        let icons = IconSet::from_config(&config);
         let mut app = Self {
             doc,
             config,
+            icons,
             folds: FoldState::default(),
             lines: Vec::new(),
             cursor: Cursor::default(),
@@ -479,6 +483,7 @@ impl App {
             folds,
             LayoutOptions {
                 config,
+                icons: Some(&self.icons),
                 width: if matches!(self.view, View::Raw(_)) {
                     self.width
                 } else {
@@ -671,7 +676,10 @@ impl App {
                 match result {
                     ClipboardResult::Copied(native) => self.status = format!("Copied ({native})"),
                     ClipboardResult::TimedOut if self.status == "Sent via OSC 52" => {
-                        self.status = "Sent via OSC 52 · local clipboard timed out".into();
+                        self.status = format!(
+                            "Sent via OSC 52 {} local clipboard timed out",
+                            self.icons.typo.mid_dot
+                        );
                     }
                     ClipboardResult::TimedOut => self.status = "Local clipboard timed out".into(),
                     ClipboardResult::Unavailable => (),
@@ -1406,7 +1414,7 @@ impl App {
             Overlay::Help(offset) => {
                 if matches!(key, "j" | "k" | "Down" | "Up") {
                     self.overlay = Some(Overlay::Help(if matches!(key, "j" | "Down") {
-                        (offset + 1).min(ui::HELP.len() - 1)
+                        (offset + 1).min(ui::HELP_LEN - 1)
                     } else {
                         offset.saturating_sub(1)
                     }));
@@ -1440,7 +1448,8 @@ impl App {
                     layout::table::CopyFormat::Csv,
                 ),
             });
-            self.status = "y · Markdown   yt · TSV   yc · CSV".into();
+            let dot = self.icons.typo.mid_dot.as_ref();
+            self.status = format!("y {dot} Markdown   yt {dot} TSV   yc {dot} CSV");
             return Action::None;
         }
         Action::Copy(layout::semantic_copy(&self.doc, &self.lines, selection, false))
@@ -2592,6 +2601,7 @@ pub fn write_headless_document(
         &FoldState::default(),
         LayoutOptions {
             config,
+            icons: None,
             width,
             osc66: false,
             light: true,

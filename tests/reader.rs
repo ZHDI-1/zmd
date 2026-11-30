@@ -21,6 +21,7 @@ fn layout(doc: &Document, folds: &FoldState, config: &Config, width: usize) -> V
         folds,
         LayoutOptions {
             config,
+            icons: None,
             width,
             osc66: false,
             light: true,
@@ -277,7 +278,7 @@ fn table_solver_prioritizes_numbers_and_retains_inline_styles() {
         assert!(tsv.contains("状态\tcount\tnote\nOK\t120,300\t"), "{tsv}");
     }
     let lines = layout(&doc, &FoldState::default(), &Config::default(), 21);
-    assert!(lines.iter().any(|line| line.table_cards && line_text(line).contains('▤')));
+    assert!(lines.iter().any(|line| line.table_cards && line_text(line).contains('󰓫')));
     let forced = Config {
         table_style: TableStyle::Cards,
         ..Config::default()
@@ -285,7 +286,7 @@ fn table_solver_prioritizes_numbers_and_retains_inline_styles() {
     assert!(
         layout(&doc, &FoldState::default(), &forced, 80)
             .iter()
-            .any(|line| line.table_cards && line_text(line).contains("▤ 状态"))
+            .any(|line| line.table_cards && line_text(line).contains("󰓫 状态"))
     );
     for (table_row_sep, expected) in [
         (Separators::Always, 2),
@@ -696,7 +697,8 @@ fn normalization_incremental_search_toc_history_and_scrolloff() {
 #[test]
 fn links_and_path_state_round_trip() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path();
+    let base_buf = fs::canonicalize(temp.path()).unwrap();
+    let base = base_buf.as_path();
     fs::write(base.join(".gitignore"), "hidden.md\n").unwrap();
     fs::write(base.join("hidden.md"), "ignored").unwrap();
     let doc_one = base.join("One.md");
@@ -778,7 +780,7 @@ fn raw_code_panning_wrapping_and_semantic_tabs() {
         12,
     );
     key(&mut app, &["/", "l", "e", "t", "Enter", "#", "W"]);
-    assert!(app.lines.iter().any(|line| line_text(line).contains("↪ ")));
+    assert!(app.lines.iter().any(|line| line_text(line).contains("󰘍 ")));
     assert!(app.lines.iter().any(|line| {
         line.content
             .iter()
@@ -827,22 +829,42 @@ fn built_in_palettes_guard_normal_and_muted_contrast() {
             None,
             Some(Surface::Code),
             Some(Surface::CodeHeader),
+            Some(Surface::InlineCode),
             Some(Surface::Highlight),
             Some(Surface::Spoiler),
             Some(Surface::LineHighlight),
+            Some(Surface::Insert),
+            Some(Surface::Delete),
             Some(Surface::Card),
             Some(Surface::CardAlt),
             Some(Surface::CardBand),
             Some(Surface::Folded),
             Some(Surface::Selected),
             Some(Surface::Callout(0)),
+            Some(Surface::Callout(1)),
+            Some(Surface::Callout(2)),
+            Some(Surface::Callout(3)),
+            Some(Surface::Callout(4)),
+            Some(Surface::Callout(5)),
         ] {
             let bg = surface.map_or(palette.bg, |s| palette.surface(s));
             for role in [
                 Role::Text,
                 Role::Muted,
                 Role::Link,
+                Role::Code,
+                Role::Heading(1),
+                Role::Heading(2),
+                Role::Heading(3),
                 Role::Heading(4),
+                Role::Heading(5),
+                Role::Heading(6),
+                Role::Callout(0),
+                Role::Callout(1),
+                Role::Callout(2),
+                Role::Callout(3),
+                Role::Callout(4),
+                Role::Callout(5),
                 Role::Syntax([127, 128, 128]),
             ] {
                 for focused in [true, false] {
@@ -863,7 +885,7 @@ fn showcase_smoke_covers_all_widths_and_stays_plain_text() {
     for width in [50, 80, 100, 140] {
         let output = headless(SHOWCASE.into(), width, &Config::default());
         assert!(output.contains("zmd 分屏阅读手册"));
-        assert!(output.contains("[IMG]"));
+        assert!(output.contains("󰋩"));
         assert!(output.contains("LaTeX") && output.contains("Mermaid"));
         assert!(output.contains("layout.patch"));
         assert!(!output.contains('\x1b'));
@@ -909,7 +931,7 @@ fn table_zoom_and_yank_dispatch_keep_other_vim_prefixes() {
     let source = "| ID | Description |\n| --- | --- |\n| 126 | Very long table content xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |\n";
     let mut app = reader(source, 36, 13);
     key(&mut app, &["T"]);
-    assert!(app.lines.iter().any(|l| l.table_cards && line_text(l).contains("▤ ID")));
+    assert!(app.lines.iter().any(|l| l.table_cards && line_text(l).contains("󰓫 ID")));
     key(&mut app, &["z", "S"]);
     assert!(app.lines.iter().any(|l| l.table_cards));
     key(&mut app, &["Enter"]);
@@ -1119,7 +1141,7 @@ fn adaptive_list_spacing_rules_balanced_table_and_centered_cards() {
     // 2. All 3 RuleStyle options centered with top & bottom blank lines.
     for (style, needle) in [
         (zmd::config::RuleStyle::Tapered, "╌"),
-        (zmd::config::RuleStyle::Diamond, "◇"),
+        (zmd::config::RuleStyle::Diamond, "󰜌"),
         (zmd::config::RuleStyle::Dot, "─  ·  ─"),
     ] {
         let cfg = Config {
@@ -1206,7 +1228,7 @@ fn spacing_bugfixes_editorial_rhythm_neovim_folding_and_fuse_mermaid() {
     assert!(rows[h2 - 2].is_empty(), "H2 needs blank above micro-rule: {rows:#?}");
     assert!(rows[h2 - 1].contains('▔'), "H2 gets 1/8 top micro-rule: {rows:#?}");
     assert!(rows[h2 + 1].is_empty(), "H2 needs 1 blank after: {rows:#?}");
-    let h3 = rows.iter().position(|l| l.contains("▪ Sub\n") || l.trim() == "▪ Sub").unwrap();
+    let h3 = rows.iter().position(|l| l.contains("■ Sub\n") || l.trim() == "■ Sub").unwrap();
     assert!(rows[h3 + 1].is_empty(), "H3 needs 1 blank after: {rows:#?}");
     assert!(rows[h3 + 2].contains("Body under sub"), "{rows:#?}");
     // Clean stepped indentation without │ bars: H3 is +2 right of H2, H3 body is +2 right of H3.
@@ -1245,12 +1267,12 @@ fn spacing_bugfixes_editorial_rhythm_neovim_folding_and_fuse_mermaid() {
     assert!(app.doc.folds.iter().any(|f| f.kind == FoldKind::Code));
     // `zm` folds deepest level first (nested `- b` and code block), leaving `- a` visible.
     key(&mut app, &["z", "m"]);
-    assert!(app.lines.iter().any(|l| line_text(l).contains("● a")));
-    assert!(app.lines.iter().any(|l| l.surface == Some(Surface::Folded) && line_text(l).contains("▶")));
-    assert!(!app.lines.iter().any(|l| line_text(l).contains("◆ c")));
+    assert!(app.lines.iter().any(|l| line_text(l).contains(" a")));
+    assert!(app.lines.iter().any(|l| l.surface == Some(Surface::Folded) && line_text(l).contains("󰅂")));
+    assert!(!app.lines.iter().any(|l| line_text(l).contains("󰨐 c")));
     // `zr` opens back up cleanly.
     key(&mut app, &["z", "r"]);
-    assert!(app.lines.iter().any(|l| line_text(l).contains("◆ c")));
+    assert!(app.lines.iter().any(|l| line_text(l).contains("󰨐 c")));
 
     // 3. Real-world dense 10-node FUSE/VirtioFS Mermaid flowchart renders cleanly at 80/100/120 cols
     //    with `\n` unescaped, dotted `-.->` preserved, zero label loss, and Diagram Zoom via Enter.
@@ -1291,12 +1313,12 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
     // H1: Closed <details> at the start of a blockquote (or list item) hides its body & closing tag.
     let details_quote = "> <details><summary>S</summary>\n> x\n> </details>\n";
     let dq_out = headless(details_quote.into(), 52, &Config::default());
-    assert!(dq_out.contains("▶ S"), "{dq_out}");
+    assert!(dq_out.contains("󰅂 S"), "{dq_out}");
     assert!(!dq_out.contains("▎ x"), "{dq_out}");
     assert!(!dq_out.contains("</details>"), "{dq_out}");
     let details_list = "-\n  <details><summary>ItemS</summary>\n  hidden_in_list\n  </details>\n";
     let dl_out = headless(details_list.into(), 52, &Config::default());
-    assert!(dl_out.contains("▶ ItemS"), "{dl_out}");
+    assert!(dl_out.contains("󰅂 ItemS"), "{dl_out}");
     assert!(!dl_out.contains("hidden_in_list"), "{dl_out}");
     assert!(!dl_out.contains("</details>"), "{dl_out}");
 
@@ -1352,7 +1374,7 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
                 ..Config::default()
             },
         );
-        assert_eq!(out.matches('●').count(), 1, "{style:?}:\n{out}");
+        assert_eq!(out.matches('').count(), 1, "{style:?}:\n{out}");
     }
 
     // M2: Forced grid never silently drops columns in headless output.
@@ -1496,7 +1518,7 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
     let lc_rows: Vec<_> = left_card.lines().collect();
     assert_eq!(lc_rows[0], "  A", "{lc_rows:#?}");
     assert!(
-        lc_rows[2].starts_with("  ▤"),
+        lc_rows[2].starts_with("  󰓫"),
         "Left card must align at col 2: {lc_rows:#?}"
     );
     let narrow_card = headless(
@@ -1512,7 +1534,7 @@ fn audit_fixes_cover_details_containers_tables_mermaid_frontmatter_and_a2_cursor
     let nc_rows: Vec<_> = narrow_card.lines().collect();
     assert_eq!(nc_rows[0], " A", "{nc_rows:#?}");
     assert!(
-        nc_rows[2].starts_with(" ▤"),
+        nc_rows[2].starts_with(" 󰓫"),
         "Narrow left card must align at col 1: {nc_rows:#?}"
     );
 
@@ -1657,7 +1679,7 @@ fn adaptive_figure_framing_centers_in_normal_text_areas_and_aligns_small_figs_in
     let fold_hdr = app
         .lines
         .iter()
-        .find(|l| line_text(l).contains("▶ Mermaid"))
+        .find(|l| line_text(l).contains("󰅂 󰒪 Mermaid"))
         .unwrap();
     assert_eq!(fold_hdr.width, 96, "folded Mermaid snaps to prose measure");
     assert_eq!(fold_hdr.x, intro_x, "folded Mermaid aligns to prose doc_x");
@@ -1735,7 +1757,7 @@ fn booktabs_minimal_box_borders_auto_cards_engine_and_c2_indented_caption() {
     // 3a. Auto-triggered by prose density -> Cards WITH `4 cols` and aligned C2 caption!
     let dense_out = headless(dense_prose_md.into(), 120, &Config::default());
     let dense_rows: Vec<_> = dense_out.lines().collect();
-    let cap = dense_rows.iter().find(|l| l.contains("▤ 能力维度")).unwrap();
+    let cap = dense_rows.iter().find(|l| l.contains("󰓫 能力维度")).unwrap();
     assert!(cap.contains("2 items · 4 cols · T grid"), "dense auto-cards must show cols:\n{cap}");
     let card1_title = dense_rows.iter().find(|l| l.contains("渲染架构") && l.contains("1 / 2")).unwrap();
     let col_of = |row: &str, needle: &str| text::width(&row[..row.find(needle).unwrap()]);
@@ -1759,13 +1781,13 @@ fn booktabs_minimal_box_borders_auto_cards_engine_and_c2_indented_caption() {
             ..Config::default()
         },
     );
-    let manual_cap = manual_out.lines().find(|l| l.contains("▤ Shard")).unwrap();
+    let manual_cap = manual_out.lines().find(|l| l.contains("󰓫 Shard")).unwrap();
     assert!(manual_cap.contains("2 items · T grid"), "{manual_cap}");
     assert!(!manual_cap.contains("cols"), "manual cards must NOT show cols:\n{manual_cap}");
 
     // 3c. Narrow pane triggered auto-cards -> NO `cols` shown!
     let narrow_out = headless(metrics_md.into(), 32, &Config::default());
-    let narrow_cap = narrow_out.lines().find(|l| l.contains("▤ Shard")).unwrap();
+    let narrow_cap = narrow_out.lines().find(|l| l.contains("󰓫 Shard")).unwrap();
     assert!(!narrow_cap.contains("cols"), "narrow auto-cards must NOT show cols:\n{narrow_cap}");
 }
 
@@ -1841,20 +1863,20 @@ fn codex_exhaustive_audit_regressions() {
     assert!(
         center_140.contains("BreakoutTail")
             && center_140.contains("──────")
-            && !center_140.contains("▤ "),
+            && !center_140.contains("󰓫 "),
         "{center_140}"
     );
     assert!(
         full_160.contains("BreakoutTail")
             && full_160.contains("──────")
-            && !full_160.contains("▤ "),
+            && !full_160.contains("󰓫 "),
         "wider 160-col Full pane must not degrade to Cards when 124-col breakout fits:\n{full_160}"
     );
 
     // Bug 5: Single-column unbreakable-token table is classified as Narrow, never `1 cols`.
     let token_only_md = format!("| Token |\n| --- |\n| {}Tail |\n", "Q".repeat(380));
     let token_out = headless(token_only_md, 100, &Config::default());
-    assert!(token_out.contains("▤ Table"), "{token_out}");
+    assert!(token_out.contains("󰓫 Table"), "{token_out}");
     assert!(
         !token_out.contains("col"),
         "1-col token table must not show `cols` / DenseProse:\n{token_out}"
@@ -1863,7 +1885,7 @@ fn codex_exhaustive_audit_regressions() {
     // Bug 6: `<details>` starting inline on bullet or numbered list lines parses as folded Details.
     let bullet_details = "- <details>\n  <summary>DetailsTitle</summary>\n\n  DetailsBodyToken\n\n  </details>\n\nAfterDetailsToken\n";
     let bd_out = headless(bullet_details.into(), 80, &Config::default());
-    assert!(bd_out.contains("▶ DetailsTitle"), "{bd_out}");
+    assert!(bd_out.contains("󰅂 DetailsTitle"), "{bd_out}");
     assert!(!bd_out.contains("<details>"), "{bd_out}");
     assert!(!bd_out.contains("</details>"), "{bd_out}");
     assert!(!bd_out.contains("DetailsBodyToken"), "{bd_out}");
@@ -1871,7 +1893,7 @@ fn codex_exhaustive_audit_regressions() {
 
     let num_details = "10. <details>\n    <summary>NumTitle</summary>\n\n    NumBodyToken\n\n    </details>\n\nAfterNumToken\n";
     let nd_out = headless(num_details.into(), 80, &Config::default());
-    assert!(nd_out.contains("▶ NumTitle"), "{nd_out}");
+    assert!(nd_out.contains("󰅂 NumTitle"), "{nd_out}");
     assert!(!nd_out.contains("<details>"), "{nd_out}");
     assert!(!nd_out.contains("</details>"), "{nd_out}");
     assert!(!nd_out.contains("NumBodyToken"), "{nd_out}");
@@ -1944,9 +1966,10 @@ flowchart TB
 fn nerd_icons_are_default_and_fallbacks_work() {
     let default_cfg = Config::default();
     assert_eq!(default_cfg.icons, zmd::config::Icons::Nerd);
+    let nerd_icons = zmd::icons::IconSet::nerd();
     for callout in zmd::document::CALLOUTS {
         assert_eq!(
-            text::width(callout.nerd),
+            text::width(callout.icon(&nerd_icons)),
             1,
             "Nerd Font callout icon for {} must occupy 1 cell",
             callout.name
@@ -1963,10 +1986,257 @@ fn nerd_icons_are_default_and_fallbacks_work() {
     let unicode_out = headless(md.into(), 80, &unicode_cfg);
     assert!(unicode_out.contains("★ Use Nerd Font"), "{unicode_out}");
 
+    // All 4 curated HeadingMarkers presets render expected H3/H4 pairs.
+    let h_md = "### Third\n\n#### Fourth\n";
+    for (preset, h3, h4) in [
+        (zmd::config::HeadingMarkers::Square, "■ Third", "□ Fourth"),
+        (zmd::config::HeadingMarkers::Rounded, "󱓻 Third", "󱓼 Fourth"),
+        (zmd::config::HeadingMarkers::Diamond, "󰜋 Third", "󰜌 Fourth"),
+        (zmd::config::HeadingMarkers::Circle, "● Third", "○ Fourth"),
+    ] {
+        let out = headless(
+            h_md.into(),
+            80,
+            &Config {
+                heading_markers: preset,
+                ..Config::default()
+            },
+        );
+        assert!(out.contains(h3) && out.contains(h4), "{preset:?}:\n{out}");
+    }
+    // Rounded and Diamond fall back gracefully in Unicode mode.
+    for (preset, h3, h4) in [
+        (zmd::config::HeadingMarkers::Rounded, "■ Third", "□ Fourth"),
+        (zmd::config::HeadingMarkers::Diamond, "◆ Third", "◇ Fourth"),
+    ] {
+        let out = headless(
+            h_md.into(),
+            80,
+            &Config {
+                icons: zmd::config::Icons::Unicode,
+                heading_markers: preset,
+                ..Config::default()
+            },
+        );
+        assert!(out.contains(h3) && out.contains(h4), "{preset:?}:\n{out}");
+    }
+    // Unordered 4-level list bullets route through IconSet cleanly across Nerd / Unicode / Ascii.
+    let bullets_md = "- a\n  - b\n    - c\n      - d\n";
+    let nerd_bullets = headless(bullets_md.into(), 80, &default_cfg);
+    assert!(
+        nerd_bullets.contains(" a")
+            && nerd_bullets.contains(" b")
+            && nerd_bullets.contains("󰨐 c")
+            && nerd_bullets.contains("󱓜 d"),
+        "{nerd_bullets}"
+    );
+    let unicode_bullets = headless(bullets_md.into(), 80, &unicode_cfg);
+    assert!(
+        unicode_bullets.contains("● a")
+            && unicode_bullets.contains("○ b")
+            && unicode_bullets.contains("◆ c")
+            && unicode_bullets.contains("◇ d"),
+        "{unicode_bullets}"
+    );
+
     let ascii_cfg = Config {
         icons: zmd::config::Icons::Ascii,
         ..Config::default()
     };
     let ascii_out = headless(md.into(), 80, &ascii_cfg);
     assert!(ascii_out.contains("+ Use Nerd Font"), "{ascii_out}");
+}
+
+#[test]
+fn ascii_icons_produce_pure_ascii_structural_output() {
+    use zmd::config::{Icons, RuleStyle};
+
+    let md = "\
+---
+author: Ada
+status: draft
+---
+
+# Title
+
+Intro paragraph with ||secret spoiler||.
+
+![diagram](https://example.org/a.png)
+
+## Section Two
+
+> Quoted thought line.
+
+> [!TIP] Helpful Note
+> Callout body text.
+
+---
+
+| Key | Count | Description |
+| :--- | ---: | :---: |
+| alpha | 42 | Short description text that wraps cleanly across lines when narrow |
+| beta | 108 | Another multi-word cell value for separator coverage |
+
+### Subheading
+
+<table><tr><td>One</td><td>Two</td></tr><tr><td>Three</td></tr></table>
+";
+
+    for (border, sep, style, rule_style, org_indent) in [
+        (
+            TableBorder::Booktabs,
+            Separators::Adaptive,
+            TableStyle::Grid,
+            RuleStyle::Tapered,
+            false,
+        ),
+        (
+            TableBorder::Minimal,
+            Separators::Adaptive,
+            TableStyle::Grid,
+            RuleStyle::Diamond,
+            true,
+        ),
+        (
+            TableBorder::Box,
+            Separators::Always,
+            TableStyle::Grid,
+            RuleStyle::Dot,
+            false,
+        ),
+        (
+            TableBorder::Booktabs,
+            Separators::Adaptive,
+            TableStyle::Cards,
+            RuleStyle::Tapered,
+            false,
+        ),
+    ] {
+        let cfg = Config {
+            icons: Icons::Ascii,
+            frontmatter: Frontmatter::Open,
+            table_border: border,
+            table_row_sep: sep,
+            table_style: style,
+            rule_style,
+            org_indent,
+            ..Config::default()
+        };
+        let rendered = headless(md.into(), 60, &cfg);
+        assert!(
+            rendered.is_ascii(),
+            "expected pure ASCII for ({border:?}, {sep:?}, {style:?}, {rule_style:?}, org={org_indent}), got non-ASCII chars: {:?}\n{rendered}",
+            rendered.chars().filter(|c| !c.is_ascii()).collect::<Vec<_>>()
+        );
+        // Verify expected ASCII structural glyphs are present.
+        assert!(rendered.contains("##############"), "expected ASCII spoiler shade:\n{rendered}");
+        assert!(rendered.contains("| Quoted thought"), "expected ASCII quote rail:\n{rendered}");
+        assert!(rendered.contains("| + Helpful Note"), "expected ASCII callout rail:\n{rendered}");
+        assert!(rendered.contains("[IMG] diagram - https://example.org/a.png"), "expected ASCII em-dash:\n{rendered}");
+        assert!(rendered.contains("One . Two"), "expected ASCII mid-dot in HTML fallback:\n{rendered}");
+        if border == TableBorder::Box && style == TableStyle::Grid {
+            assert!(rendered.contains('+'), "expected ASCII box corners:\n{rendered}");
+            assert!(rendered.contains('='), "expected ASCII alignment accent:\n{rendered}");
+        }
+        if style == TableStyle::Cards {
+            assert!(rendered.contains("==="), "expected ASCII card top accent:\n{rendered}");
+            assert!(rendered.contains("# Key"), "expected ASCII card icon:\n{rendered}");
+        }
+    }
+
+    // Verify folded section badge and fold separator stay strictly ASCII too.
+    let cfg = Config {
+        icons: Icons::Ascii,
+        ..Config::default()
+    };
+    let doc = Document::parse_with_config(md.into(), &cfg);
+    let mut folds = FoldState::default();
+    for fold in &doc.folds {
+        if matches!(fold.kind, FoldKind::Heading(2)) {
+            folds.set(fold, true);
+        }
+    }
+    let lines = layout(&doc, &folds, &cfg, 72);
+    let folded_out: String = lines
+        .iter()
+        .map(|l| format!("{}\n", l.plain(0, 72)))
+        .collect();
+    assert!(
+        folded_out.is_ascii(),
+        "folded ASCII output contained non-ASCII: {:?}\n{folded_out}",
+        folded_out
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        folded_out.contains("  ...  "),
+        "expected ASCII fold dots:\n{folded_out}"
+    );
+    assert!(
+        folded_out.contains(" . 1 section"),
+        "expected ASCII mid-dot in fold badge:\n{folded_out}"
+    );
+}
+
+#[test]
+fn codex_review_regressions_anchors_tasks_overrides_and_narrow_fallback() {
+    use zmd::{config::Icons, icons::IconOverrides};
+
+    // 1. Heading anchors containing images/embeds remain invariant across icon presets.
+    let heading_md = "# ![Logo](logo.png)\n\n## ![[diagram.png]]\n\n### ![[notes]]\n";
+    for style in [Icons::Nerd, Icons::Unicode, Icons::Ascii] {
+        let cfg = Config {
+            icons: style,
+            ..Config::default()
+        };
+        let doc = Document::parse_with_config(heading_md.into(), &cfg);
+        assert_eq!(
+            doc.sections[0].slug, "img-logo--logopng",
+            "image heading slug drifted for {style:?}"
+        );
+        assert_eq!(
+            doc.sections[1].slug, "img-diagrampng",
+            "image embed heading slug drifted for {style:?}"
+        );
+        assert_eq!(
+            doc.sections[2].slug, "embed-notes",
+            "note embed heading slug drifted for {style:?}"
+        );
+    }
+
+    // 2. Custom task `[~]` keeps exact 4-cell indent on continuation paragraphs.
+    let task_md = "- [~] First paragraph\n\n  Second paragraph\n";
+    let rendered = headless(task_md.into(), 80, &Config::default());
+    let first_line = rendered
+        .lines()
+        .find(|line| line.contains("First paragraph"))
+        .unwrap();
+    let second_line = rendered
+        .lines()
+        .find(|line| line.contains("Second paragraph"))
+        .unwrap();
+    assert_eq!(
+        first_line.find("First paragraph"),
+        second_line.find("Second paragraph"),
+        "custom task continuation misaligned:\n{rendered}"
+    );
+
+    // 3. App::icons overrides flow into document layout (e.g. folded heading marker).
+    let mut app = reader("# Section\n\nBody text.\n", 80, 20);
+    app.icons.apply_overrides(&IconOverrides {
+        fold_collapsed: Some(">".into()),
+        ..IconOverrides::default()
+    });
+    key(&mut app, &["z", "a"]);
+    let heading_line = app
+        .lines
+        .iter()
+        .find(|line| line_text(line).contains("Section"))
+        .unwrap();
+    assert!(
+        line_text(heading_line).contains("> Section"),
+        "expected overridden fold marker in layout: {}",
+        line_text(heading_line)
+    );
 }

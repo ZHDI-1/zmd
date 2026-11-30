@@ -187,7 +187,8 @@ fn named_anchors_take_precedence_over_generated_slugs_and_line_syntax() {
 #[test]
 fn source_history_round_trips_wrapped_link_cursor_viewport_and_range() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root_buf = fs::canonicalize(temp.path()).unwrap();
+    let root = root_buf.as_path();
     let from = root.join("from.md");
     let source = root.join("foo.rs");
     let doc = root.join("other.md");
@@ -246,7 +247,8 @@ fn source_history_round_trips_wrapped_link_cursor_viewport_and_range() {
 #[test]
 fn wiki_qualification_dotted_names_embeds_ambiguity_and_backlinks() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root_buf = fs::canonicalize(temp.path()).unwrap();
+    let root = root_buf.as_path();
     for sub in ["sub", "elsewhere", "nested", "no-index", "with-index"] {
         fs::create_dir(root.join(sub)).unwrap();
     }
@@ -342,7 +344,8 @@ fn wiki_qualification_dotted_names_embeds_ambiguity_and_backlinks() {
 #[test]
 fn link_keys_spoilers_rich_footnotes_and_deferred_reload() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root_buf = fs::canonicalize(temp.path()).unwrap();
+    let root = root_buf.as_path();
     let path = root.join("read.md");
     fs::write(root.join("foo.rs"), code()).unwrap();
     fs::write(root.join("dest.md"), "# Destination\n").unwrap();
@@ -451,7 +454,8 @@ fn visible_search_ignores_link_urls_restores_folds_and_keeps_yank_motion_pure() 
 #[test]
 fn link_picker_unfolds_and_zoom_follows_links_with_history() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root_buf = fs::canonicalize(temp.path()).unwrap();
+    let root = root_buf.as_path();
     let from = root.join("from.md");
     let dest = root.join("next.md");
     fs::write(&dest, "# Next\n").unwrap();
@@ -599,7 +603,8 @@ mod terminal {
     #[test]
     fn editor_override_uses_neovim_arguments_and_hook_expands_end_line() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root_buf = fs::canonicalize(temp.path()).unwrap();
+        let root = root_buf.as_path();
         let source = root.join("foo.rs");
         fs::write(&source, code()).unwrap();
         fs::write(
@@ -674,7 +679,7 @@ mod terminal {
         .unwrap();
         ready(&mut pty);
         pty.send("\r");
-        pty.until("in tmux");
+        pty.until("Opened ");
         assert_eq!(
             fs::read_to_string(root.join("nvim.args")).unwrap(),
             format!("{}\n10\n20\n%7\n", source.display())
@@ -685,7 +690,8 @@ mod terminal {
     #[test]
     fn osc8_uses_resolved_paths_and_omits_local_file_links_over_ssh() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root_buf = fs::canonicalize(temp.path()).unwrap();
+        let root = root_buf.as_path();
         let source = root.join("f ?.rs");
         fs::write(&source, code()).unwrap();
         fs::write(root.join("read.md"), "[Local](f%20%3F.rs#L10-L20) [Web](https://example.org \"Web tooltip\")\n\n<abbr title=\"Remote Procedure Call\">RPC</abbr>\n").unwrap();
@@ -710,7 +716,7 @@ mod terminal {
                 pty.send("K");
                 pty.until("Web tooltip");
                 pty.send("\x1b");
-                pty.until("→ https://example.org");
+                pty.until("󰏌 https://example.org");
                 pty.send("GK");
                 pty.until("Remote Procedure Call");
                 pty.send("\x1b");

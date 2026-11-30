@@ -19,6 +19,7 @@ choices!(TableBorder, Booktabs, Minimal, Box);
 choices!(CardStyle, Rule, Bands);
 choices!(ListSpacing, Structural, Source, Wrapped);
 choices!(RuleStyle, Tapered, Diamond, Dot);
+choices!(HeadingMarkers, Square, Rounded, Diamond, Circle);
 choices!(Frontmatter, Open, Closed, Hidden);
 choices!(Icons, Nerd, Unicode, Ascii);
 choices!(CodeWidth, Measure, Full);
@@ -46,6 +47,7 @@ pub struct Config {
     pub indent_width: usize,
     pub list_spacing: ListSpacing,
     pub rule_style: RuleStyle,
+    pub heading_markers: HeadingMarkers,
     pub pangu: bool,
     pub mouse_capture: bool,
     pub scrolloff: usize,
@@ -93,6 +95,7 @@ impl Default for Config {
             indent_width: 2,
             list_spacing: ListSpacing::Structural,
             rule_style: RuleStyle::Tapered,
+            heading_markers: HeadingMarkers::Square,
             pangu: true,
             mouse_capture: false,
             scrolloff: 5,

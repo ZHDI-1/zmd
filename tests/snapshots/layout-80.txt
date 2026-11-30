@@ -1,5 +1,5 @@
 
-  ▾ YAML frontmatter
+  󰅀 󰅩 YAML frontmatter
   │ title:  Split panes · 分屏
   │ tags:   markdown, tmux
 
@@ -13,13 +13,13 @@
   ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
   ▎ 指南 Guide
 
-    ▎   ● Quoted list with enough words to show hanging indentation. 用一小段
+    ▎    Quoted list with enough words to show hanging indentation. 用一小段
     ▎     不加空格的中文测试引文里的列表换行和左边线。
 
     ┃ 󰌶 阅读提示 Tip
     ┃   选择 Unicode 和 Markdown，复制看不见的盘古空隙时会保留原文。
 
-    ▪ 表格 Table
+    ■ 表格 Table
 
   ────────────────────────────────────────────────────────────────────────────
    状态      次数   描述 / note                    reference
@@ -31,11 +31,11 @@
                     counts.
   ────────────────────────────────────────────────────────────────────────────
 
-       diff  sample.patch                                             2 lines
+        diff  sample.patch                                           2 lines
        -before text
        +after text
 
-                  Mermaid                             2 lines
+                  󰒪 Mermaid                           2 lines
                                    ┌──────┐
                                    │ 中文 │
                                    └──────┘
@@ -48,7 +48,7 @@
                                   │ Layout │
                                   ╰────────╯
 
-                  LaTeX                                1 line
+                  󰒠 LaTeX                              1 line
                                   ┌───────┐
                                   │   α   │
                                   │ ───── │=2
@@ -56,4 +56,4 @@
                                   │  √ x  │
                                   └───────┘
 
-      ▶ 折叠细节 Folded detail  ···  +5 lines
+      󰅂 折叠细节 Folded detail  ···  +5 lines

@@ -559,7 +559,8 @@ fn row_line(ctx: &LineContext, table: &Table, index: usize, first_row: bool) -> 
 fn push_aligned_segment(
     spans: &mut Vec<text::Span>,
     length: usize,
-    fill: char,
+    fill: &str,
+    heavy: &str,
     align: Option<TableAlignment>,
     rule_role: Role,
 ) {
@@ -573,51 +574,54 @@ fn push_aligned_segment(
     }
     match align {
         Some(TableAlignment::Left) => {
-            push("━".into(), Role::Muted);
-            push(fill.to_string().repeat(length - 1), rule_role);
+            push(heavy.to_owned(), Role::Muted);
+            push(fill.repeat(length - 1), rule_role);
         }
         Some(TableAlignment::Right) => {
-            push(fill.to_string().repeat(length - 1), rule_role);
-            push("━".into(), Role::Muted);
+            push(fill.repeat(length - 1), rule_role);
+            push(heavy.to_owned(), Role::Muted);
         }
         Some(TableAlignment::Center) => {
-            push("━".into(), Role::Muted);
-            push(fill.to_string().repeat(length.saturating_sub(2)), rule_role);
+            push(heavy.to_owned(), Role::Muted);
+            push(fill.repeat(length.saturating_sub(2)), rule_role);
             if length > 1 {
-                push("━".into(), Role::Muted);
+                push(heavy.to_owned(), Role::Muted);
             }
         }
-        _ => push(fill.to_string().repeat(length), rule_role),
+        _ => push(fill.repeat(length), rule_role),
     }
 }
 
 fn box_rule_spans(
-    left: char,
-    mid: char,
-    right: char,
-    fill: char,
+    left: &str,
+    mid: &str,
+    right: &str,
+    fill: &str,
+    heavy: &str,
     widths: &[usize],
     aligns: Option<&[TableAlignment]>,
 ) -> Vec<text::Span> {
     let mut spans = Vec::new();
-    spans.push(text::Span::decoration(left.to_string(), Role::Rule));
+    spans.push(text::Span::decoration(left, Role::Rule));
     for (i, &cell) in widths.iter().enumerate() {
         if i > 0 {
-            spans.push(text::Span::decoration(mid.to_string(), Role::Rule));
+            spans.push(text::Span::decoration(mid, Role::Rule));
         }
         push_aligned_segment(
             &mut spans,
             cell + 2,
             fill,
+            heavy,
             aligns.map(|a| a[i]),
             Role::Rule,
         );
     }
-    spans.push(text::Span::decoration(right.to_string(), Role::Rule));
+    spans.push(text::Span::decoration(right, Role::Rule));
     spans
 }
 
 fn booktabs_header_rule(
+    bx: &crate::icons::BoxGlyphs,
     widths: &[usize],
     gutter: usize,
     aligns: &[TableAlignment],
@@ -628,16 +632,24 @@ fn booktabs_header_rule(
         if i > 0 {
             spans.push(text::Span::decoration(" ".repeat(gutter), Role::Guide));
         }
-        push_aligned_segment(&mut spans, cell, '─', Some(aligns[i]), Role::Rule);
+        push_aligned_segment(
+            &mut spans,
+            cell,
+            &bx.horizontal,
+            &bx.heavy_horizontal,
+            Some(aligns[i]),
+            Role::Rule,
+        );
     }
     spans.push(text::Span::decoration(" ", Role::Guide));
     spans
 }
 
 fn minimal_rule_spans(
+    bx: &crate::icons::BoxGlyphs,
     widths: &[usize],
     sep_pad: usize,
-    fill: char,
+    fill: &str,
     aligns: Option<&[TableAlignment]>,
     rule_role: Role,
 ) -> Vec<text::Span> {
@@ -645,7 +657,7 @@ fn minimal_rule_spans(
     let last_col = widths.len().saturating_sub(1);
     for (i, &cell) in widths.iter().enumerate() {
         if i > 0 {
-            spans.push(text::Span::decoration("┼", Role::Guide));
+            spans.push(text::Span::decoration(bx.cross.as_ref(), Role::Guide));
         }
         let left_extra = if i == 0 { 1 } else { sep_pad };
         let right_extra = if i == last_col { 1 } else { sep_pad };
@@ -653,6 +665,7 @@ fn minimal_rule_spans(
             &mut spans,
             left_extra + cell + right_extra,
             fill,
+            &bx.heavy_horizontal,
             aligns.map(|a| a[i]),
             rule_role,
         );
@@ -720,6 +733,7 @@ fn grid(
     let content_width = geom.total_width(widths);
     let context = framed(layout, doc, block, ctx, content_width);
     let ctx = &context;
+    let bx = layout.icons.box_chars.clone();
 
     let push_rule = |layout: &mut Layout, spans: Vec<text::Span>, index: usize, first_row: bool| {
         let mut line = ctx.line(first_row);
@@ -734,7 +748,7 @@ fn grid(
             push_rule(
                 layout,
                 vec![text::Span::decoration(
-                    "─".repeat(content_width),
+                    bx.horizontal.repeat(content_width),
                     Role::Rule,
                 )],
                 0,
@@ -744,7 +758,15 @@ fn grid(
         TableBorder::Box => {
             push_rule(
                 layout,
-                box_rule_spans('╭', '┬', '╮', '─', widths, None),
+                box_rule_spans(
+                    &bx.top_left,
+                    &bx.tee_top,
+                    &bx.top_right,
+                    &bx.horizontal,
+                    &bx.heavy_horizontal,
+                    widths,
+                    None,
+                ),
                 0,
                 true,
             );
@@ -776,7 +798,7 @@ fn grid(
                     line.decorate(" ", Role::Guide);
                 }
                 TableBorder::Box => {
-                    line.decorate("│", Role::Rule);
+                    line.decorate(bx.vertical.as_ref(), Role::Rule);
                 }
             }
             for (col, &limit) in widths.iter().enumerate() {
@@ -787,7 +809,7 @@ fn grid(
                         }
                         TableBorder::Minimal => {
                             let pad = " ".repeat(geom.spacing);
-                            line.decorate(format!("{pad}│{pad}"), Role::Guide);
+                            line.decorate(format!("{pad}{}{pad}", bx.vertical), Role::Guide);
                         }
                         TableBorder::Box => (),
                     }
@@ -836,7 +858,10 @@ fn grid(
                         }
                     }
                     TableBorder::Box => {
-                        line.decorate(format!("{}│", " ".repeat(right + 1)), Role::Rule);
+                        line.decorate(
+                            format!("{}{}", " ".repeat(right + 1), bx.vertical),
+                            Role::Rule,
+                        );
                     }
                 }
             }
@@ -849,11 +874,26 @@ fn grid(
         // Header separator / body row separator
         if row == 0 && table.rows.len() > 1 {
             let spans = match geom.border {
-                TableBorder::Booktabs => booktabs_header_rule(widths, geom.spacing, &table.aligns),
-                TableBorder::Minimal => {
-                    minimal_rule_spans(widths, geom.spacing, '─', Some(&table.aligns), Role::Rule)
+                TableBorder::Booktabs => {
+                    booktabs_header_rule(&bx, widths, geom.spacing, &table.aligns)
                 }
-                TableBorder::Box => box_rule_spans('├', '┼', '┤', '─', widths, Some(&table.aligns)),
+                TableBorder::Minimal => minimal_rule_spans(
+                    &bx,
+                    widths,
+                    geom.spacing,
+                    &bx.horizontal,
+                    Some(&table.aligns),
+                    Role::Rule,
+                ),
+                TableBorder::Box => box_rule_spans(
+                    &bx.tee_left,
+                    &bx.cross,
+                    &bx.tee_right,
+                    &bx.horizontal,
+                    &bx.heavy_horizontal,
+                    widths,
+                    Some(&table.aligns),
+                ),
             };
             push_rule(layout, spans, row, false);
         } else if row + 1 < table.rows.len()
@@ -862,9 +902,9 @@ fn grid(
             let spans = match geom.border {
                 TableBorder::Booktabs => {
                     let ch = if sep_mode == Separators::Always {
-                        "─"
+                        bx.horizontal.as_ref()
                     } else {
-                        "┄"
+                        bx.dotted_horizontal.as_ref()
                     };
                     vec![text::Span::decoration(
                         ch.repeat(content_width),
@@ -873,19 +913,27 @@ fn grid(
                 }
                 TableBorder::Minimal => {
                     let ch = if sep_mode == Separators::Always {
-                        '─'
+                        bx.horizontal.as_ref()
                     } else {
-                        '╌'
+                        bx.dashed_horizontal.as_ref()
                     };
-                    minimal_rule_spans(widths, geom.spacing, ch, None, Role::Guide)
+                    minimal_rule_spans(&bx, widths, geom.spacing, ch, None, Role::Guide)
                 }
                 TableBorder::Box => {
                     let fill = if sep_mode == Separators::Always {
-                        '─'
+                        bx.horizontal.as_ref()
                     } else {
-                        '╌'
+                        bx.dashed_horizontal.as_ref()
                     };
-                    box_rule_spans('├', '┼', '┤', fill, widths, None)
+                    box_rule_spans(
+                        &bx.tee_left,
+                        &bx.cross,
+                        &bx.tee_right,
+                        fill,
+                        &bx.heavy_horizontal,
+                        widths,
+                        None,
+                    )
                 }
             };
             push_rule(layout, spans, row, false);
@@ -898,28 +946,34 @@ fn grid(
     let header_only = table.rows.len() == 1;
     let bottom_spans = match geom.border {
         TableBorder::Booktabs if header_only => {
-            booktabs_header_rule(widths, geom.spacing, &table.aligns)
+            booktabs_header_rule(&bx, widths, geom.spacing, &table.aligns)
         }
         TableBorder::Booktabs => {
             vec![text::Span::decoration(
-                "─".repeat(content_width),
+                bx.horizontal.repeat(content_width),
                 Role::Rule,
             )]
         }
-        TableBorder::Minimal if header_only => {
-            minimal_rule_spans(widths, geom.spacing, '─', Some(&table.aligns), Role::Rule)
-        }
+        TableBorder::Minimal if header_only => minimal_rule_spans(
+            &bx,
+            widths,
+            geom.spacing,
+            &bx.horizontal,
+            Some(&table.aligns),
+            Role::Rule,
+        ),
         TableBorder::Minimal => {
             vec![text::Span::decoration(
-                "─".repeat(content_width),
+                bx.horizontal.repeat(content_width),
                 Role::Rule,
             )]
         }
         TableBorder::Box => box_rule_spans(
-            '╰',
-            '┴',
-            '╯',
-            '─',
+            &bx.bottom_left,
+            &bx.tee_bottom,
+            &bx.bottom_right,
+            &bx.horizontal,
+            &bx.heavy_horizontal,
             widths,
             header_only.then_some(&table.aligns[..]),
         ),
@@ -1009,29 +1063,34 @@ fn cards(
         "Table"
     };
     let item_word = if total_rows == 1 { "item" } else { "items" };
+    let dot = layout.icons.typo.mid_dot.as_ref();
     let attr_candidates: Vec<String> = match reason {
         CardReason::DenseProse { cols } => {
             let col_word = if cols == 1 { "col" } else { "cols" };
             vec![
-                format!("{total_rows} {item_word} · {cols} {col_word} · T grid"),
-                format!("{total_rows} {item_word} · {cols} {col_word}"),
+                format!("{total_rows} {item_word} {dot} {cols} {col_word} {dot} T grid"),
+                format!("{total_rows} {item_word} {dot} {cols} {col_word}"),
                 format!("{total_rows} {item_word}"),
             ]
         }
         CardReason::Narrow => vec![
-            format!("{total_rows} {item_word} · narrow · T grid"),
-            format!("{total_rows} {item_word} · T grid"),
+            format!("{total_rows} {item_word} {dot} narrow {dot} T grid"),
+            format!("{total_rows} {item_word} {dot} T grid"),
             format!("{total_rows} {item_word}"),
         ],
         CardReason::Manual => vec![
-            format!("{total_rows} {item_word} · T grid"),
+            format!("{total_rows} {item_word} {dot} T grid"),
             format!("{total_rows} {item_word}"),
         ],
     };
     let mut label = card_line(ctx, table, 0, true);
     let cap_budget = limit.saturating_sub(pad).max(1);
-    let icon = if cap_budget >= 4 { "▤ " } else { "" };
-    let icon_w = text::width(icon);
+    let icon = if cap_budget >= 4 && !layout.icons.table_card.is_empty() {
+        format!("{} ", layout.icons.table_card)
+    } else {
+        String::new()
+    };
+    let icon_w = text::width(&icon);
     let title_w = text::width(title_text);
     let chosen_attr = if icon_w + title_w + 2 < cap_budget {
         attr_candidates
@@ -1097,9 +1156,15 @@ fn cards(
         let mut top = card_line(ctx, table, row, false);
         top.surface = None;
         let accent = 3.min(limit);
-        top.decorate("━".repeat(accent), Role::Link);
+        top.decorate(
+            layout.icons.box_chars.heavy_horizontal.repeat(accent),
+            Role::Link,
+        );
         if limit > accent {
-            top.decorate("─".repeat(limit - accent), Role::Rule);
+            top.decorate(
+                layout.icons.box_chars.horizontal.repeat(limit - accent),
+                Role::Rule,
+            );
         }
         layout.lines.push(top);
 
@@ -1149,7 +1214,7 @@ fn cards(
             if pad > 0 {
                 div.decorate(" ".repeat(pad), Role::Guide);
             }
-            div.decorate("─".repeat(inner), Role::Rule);
+            div.decorate(layout.icons.box_chars.horizontal.repeat(inner), Role::Rule);
             layout.lines.push(div);
         }
 
@@ -1205,7 +1270,10 @@ fn cards(
                 if pad > 0 {
                     sep.decorate(" ".repeat(pad), Role::Guide);
                 }
-                sep.decorate("┄".repeat(inner), Role::Rule);
+                sep.decorate(
+                    layout.icons.box_chars.dotted_horizontal.repeat(inner),
+                    Role::Rule,
+                );
                 layout.lines.push(sep);
             }
             if stacked {
@@ -1232,7 +1300,7 @@ fn cards(
                         line.decorate(" ".repeat(pad), Role::Guide);
                     }
                     if rail {
-                        line.decorate("│ ", Role::Rule);
+                        line.decorate(format!("{} ", layout.icons.box_chars.vertical), Role::Rule);
                     }
                     line.content.extend_from_slice(&value[part]);
                     layout.lines.push(line);

@@ -12,8 +12,8 @@ use clap::{CommandFactory, Parser};
 use zmd::{
     app::{self, App},
     config::{
-        Alignment, CardStyle, CodeLinks, Config, Icons, ListSpacing, Osc66, RuleStyle, TableBorder,
-        TableStyle, Theme,
+        Alignment, CardStyle, CodeLinks, Config, HeadingMarkers, Icons, ListSpacing, Osc66,
+        RuleStyle, TableBorder, TableStyle, Theme,
     },
     navigation::{self, Destination, Positions},
     terminal::{self, Terminal},
@@ -74,6 +74,10 @@ struct Args {
     #[arg(long, value_enum)]
     rule_style: Option<RuleStyle>,
 
+    /// Override the heading prefix marker preset (square, rounded, diamond, circle).
+    #[arg(long, value_enum)]
+    heading_markers: Option<HeadingMarkers>,
+
     /// Override the table rendering mode (auto, grid, cards).
     #[arg(long, value_enum)]
     table_style: Option<TableStyle>,
@@ -125,6 +129,9 @@ fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error
     }
     if let Some(rule_style) = args.rule_style {
         config.rule_style = rule_style;
+    }
+    if let Some(heading_markers) = args.heading_markers {
+        config.heading_markers = heading_markers;
     }
     if let Some(table_style) = args.table_style {
         config.table_style = table_style;

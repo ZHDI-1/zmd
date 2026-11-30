@@ -3,6 +3,7 @@ pub mod char_tables;
 pub mod config;
 pub mod diagram;
 pub mod document;
+pub mod icons;
 pub mod layout;
 pub mod math;
 pub mod navigation;

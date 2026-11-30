@@ -135,6 +135,7 @@ impl Builder<'_> {
                         title,
                         source,
                         self.link_id(),
+                        self.icons,
                     ));
                 } else if !alt.is_empty() {
                     output.push(inline.span(&alt, source));
@@ -385,7 +386,7 @@ impl Builder<'_> {
                 let mut spans = Vec::new();
                 for (index, cell) in row.into_iter().enumerate() {
                     if index > 0 {
-                        spans.push(Span::new(" · "));
+                        spans.push(Span::new(format!(" {} ", self.icons.typo.mid_dot)));
                     }
                     spans.extend(cell);
                 }
