@@ -88,17 +88,13 @@ impl GridGeometry {
 fn numeric(value: &str) -> bool {
     let value = value
         .trim()
-        .trim_matches(['(', ')', '$', '¥', '￥', '€', '£', '%', '~', '≈']);
+        .trim_matches(crate::char_tables::NUMERIC_WRAPPER_CHARS);
     value.chars().any(|ch| ch.is_ascii_digit())
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || "−-+.,/_: eE×".contains(ch))
+        && value.chars().all(crate::char_tables::is_numeric_body_char)
 }
 
 fn is_token_break(c: char) -> bool {
-    c.is_whitespace()
-        || text::cjk(c)
-        || "/?&=_-.:,;()[]{}<>、，。；：？！（）【】「」『』《》".contains(c)
+    c.is_whitespace() || text::cjk(c) || crate::char_tables::is_table_token_break_punct(c)
 }
 
 fn analyze(table: &Table, glyphs: &[Vec<Vec<Glyph>>]) -> Vec<Column> {

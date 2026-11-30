@@ -1,4 +1,5 @@
 pub mod app;
+pub mod char_tables;
 pub mod config;
 pub mod diagram;
 pub mod document;
