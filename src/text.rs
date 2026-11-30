@@ -8,7 +8,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::theme::Role;
+use crate::{char_tables, theme::Role};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Style {
@@ -304,20 +304,15 @@ fn safe_text(s: &str) -> Cow<'_, str> {
     Cow::Owned(
         s.chars()
             .filter(|&c| !bidi_control(c))
-            .map(|c| if replace_control(c) { '�' } else { c })
+            .map(|c| {
+                if replace_control(c) {
+                    char_tables::REPLACEMENT_CHAR
+                } else {
+                    c
+                }
+            })
             .collect(),
     )
-}
-
-pub fn floor_char_boundary(s: &str, index: usize) -> usize {
-    if index >= s.len() {
-        return s.len();
-    }
-    let mut i = index;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
 pub fn safe(s: &str) -> String {
@@ -341,14 +336,6 @@ pub fn cjk(c: char) -> bool {
         '\u{3100}'..='\u{31bf}' | '\u{31f0}'..='\u{31ff}' | '\u{3400}'..='\u{9fff}' |
         '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' |
         '\u{ff66}'..='\u{ff9f}' | '\u{1b000}'..='\u{1b2ff}' | '\u{20000}'..='\u{3ffff}')
-}
-
-fn open(c: char) -> bool {
-    "（【《「“‘『〈〔〖［｛".contains(c)
-}
-fn close(c: char) -> bool {
-    "。，、；：？！）】》」”’…—』〉〕〗］｝％．～ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ"
-        .contains(c)
 }
 
 pub fn plain(spans: &[Span]) -> String {
@@ -470,15 +457,15 @@ fn first(glyph: &Glyph) -> char {
 }
 
 fn wrapping_space(c: char) -> bool {
-    c.is_whitespace() && !matches!(c, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+    c.is_whitespace() && !char_tables::is_non_breaking_space(c)
 }
 
 fn breakable(before: &Glyph, after: &Glyph) -> bool {
     let (a, b) = (first(before), first(after));
-    if close(b)
-        || open(a)
-        || matches!(a, '\u{00a0}' | '\u{2007}' | '\u{202f}')
-        || matches!(b, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+    if char_tables::is_kinsoku_no_start(b)
+        || char_tables::is_kinsoku_no_end(a)
+        || char_tables::is_non_breaking_space(a)
+        || char_tables::is_non_breaking_space(b)
     {
         return false;
     }
@@ -550,7 +537,9 @@ pub fn wrap(items: &[Glyph], limit: usize) -> Vec<Range<usize>> {
                     url_idx += 1;
                 }
                 let natural = match urls.get(url_idx) {
-                    Some((_url_width, range)) if to == range.start => !close(first(&items[to])),
+                    Some((_, range)) if to == range.start => {
+                        !char_tables::is_kinsoku_no_start(first(&items[to]))
+                    }
                     Some((url_width, range)) if range.contains(&to) => {
                         *url_width > limit
                             && (items[to - 1].kind == GlyphKind::SoftBreak
@@ -564,15 +553,17 @@ pub fn wrap(items: &[Glyph], limit: usize) -> Vec<Range<usize>> {
                 if used + items[to].width() > limit {
                     if let Some(boundary) = split {
                         to = boundary;
-                    } else if close(first(&items[to])) || open(first(&items[to - 1])) {
+                    } else if char_tables::is_kinsoku_no_start(first(&items[to]))
+                        || char_tables::is_kinsoku_no_end(first(&items[to - 1]))
+                    {
                         // Find a fitting break before the punctuation pair even inside an
                         // otherwise unbreakable token. A run of punctuation can leave no
                         // legal break, so retain the widest fitting prefix in that case.
                         to = (from + 1..to)
                             .rev()
                             .find(|&boundary| {
-                                !open(first(&items[boundary - 1]))
-                                    && !close(first(&items[boundary]))
+                                !char_tables::is_kinsoku_no_end(first(&items[boundary - 1]))
+                                    && !char_tables::is_kinsoku_no_start(first(&items[boundary]))
                             })
                             .unwrap_or(to);
                     }
@@ -609,29 +600,22 @@ pub fn wrap(items: &[Glyph], limit: usize) -> Vec<Range<usize>> {
 }
 
 pub fn superscript(text: &str) -> Option<String> {
-    translate(
-        text,
-        "0123456789+-=()inabcdefghjklmoprstuvwxyzABDEGHIJKLMNOPRTUVWαβγδεθφιχ",
-        "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵅᵝᵞᵟᵋᶿᵠᶥᵡ",
-    )
+    text.chars().map(char_tables::superscript_char).collect()
 }
 
 pub fn subscript(text: &str) -> Option<String> {
-    translate(
-        text,
-        "0123456789+-=()aehijklmnoprstuvxβγρφχ",
-        "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ",
-    )
+    text.chars().map(char_tables::subscript_char).collect()
 }
 
-fn translate(text: &str, from: &str, to: &str) -> Option<String> {
-    text.chars()
-        .map(|c| {
-            from.chars()
-                .position(|candidate| candidate == c)
-                .and_then(|i| to.chars().nth(i))
-        })
-        .collect()
+pub fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 #[cfg(test)]

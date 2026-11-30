@@ -3,6 +3,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
+    char_tables,
     layout::{Cursor, Line, Selection},
     text::{self, Glyph},
 };
@@ -320,30 +321,13 @@ pub fn find_char(
     None
 }
 
-const PAIRS: [(char, char); 9] = [
-    ('(', ')'),
-    ('[', ']'),
-    ('{', '}'),
-    ('<', '>'),
-    ('（', '）'),
-    ('【', '】'),
-    ('「', '」'),
-    ('『', '』'),
-    ('《', '》'),
-];
-
 pub fn matching_bracket(lines: &[Line], cursor: Cursor) -> Option<Cursor> {
     let row = cursor.row.min(lines.len().saturating_sub(1));
     let items = cells(lines.get(row)?, false);
     let idx = cell_index(&items, cursor.col)?;
-    let start_idx = (idx..items.len()).find(|&i| {
-        PAIRS
-            .iter()
-            .any(|&(open, close)| items[i].ch == open || items[i].ch == close)
-    })?;
-    let ch = items[start_idx].ch;
-    let &(open, close) = PAIRS.iter().find(|&&(o, c)| o == ch || c == ch)?;
-    let forward = ch == open;
+    let (start_idx, (open, close)) = (idx..items.len())
+        .find_map(|i| char_tables::bracket_pair(items[i].ch).map(|pair| (i, pair)))?;
+    let forward = items[start_idx].ch == open;
     let mut depth = 0_usize;
     if forward {
         for (r, line) in lines.iter().enumerate().skip(row) {
@@ -478,16 +462,17 @@ pub fn text_object(
         "p" => paragraph_object(lines, row, around, count),
         "l" => line_object(lines, row, around),
         "\"" | "'" | "`" => quote_object(&lines[row], row, cursor.col, object.chars().next()?, around),
-        "(" | ")" | "b" => pair_object(lines, cursor, ('(', ')'), around, count),
-        "[" | "]" => pair_object(lines, cursor, ('[', ']'), around, count),
-        "{" | "}" | "B" => pair_object(lines, cursor, ('{', '}'), around, count),
-        "<" | ">" => pair_object(lines, cursor, ('<', '>'), around, count),
-        "（" | "）" => pair_object(lines, cursor, ('（', '）'), around, count),
-        "【" | "】" => pair_object(lines, cursor, ('【', '】'), around, count),
-        "「" | "」" => pair_object(lines, cursor, ('「', '」'), around, count),
-        "『" | "』" => pair_object(lines, cursor, ('『', '』'), around, count),
-        "《" | "》" => pair_object(lines, cursor, ('《', '》'), around, count),
-        _ => None,
+        "b" => pair_object(lines, cursor, ('(', ')'), around, count),
+        "B" => pair_object(lines, cursor, ('{', '}'), around, count),
+        _ => {
+            let mut chars = object.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let pair = char_tables::bracket_pair(ch)?;
+            pair_object(lines, cursor, pair, around, count)
+        }
     }
 }
 

@@ -154,24 +154,18 @@ pub(super) fn decode(input: &str) -> String {
 }
 
 fn entity(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "mdash" => '—',
-        "ndash" => '–',
-        "hellip" => '…',
-        _ => {
-            let digits = name.strip_prefix('#')?;
-            let number = if let Some(hex) = digits.strip_prefix(['x', 'X']) {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                digits.parse().ok()?
-            };
-            char::from_u32(number).filter(|c| *c != '\0').unwrap_or('�')
-        }
-    })
+    if let Some(ch) = crate::char_tables::lookup_html_entity(name) {
+        return Some(ch);
+    }
+    let digits = name.strip_prefix('#')?;
+    let number = if let Some(hex) = digits.strip_prefix(['x', 'X']) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse().ok()?
+    };
+    Some(
+        char::from_u32(number)
+            .filter(|c| *c != '\0')
+            .unwrap_or(crate::char_tables::REPLACEMENT_CHAR),
+    )
 }

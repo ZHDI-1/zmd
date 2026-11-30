@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    char_tables,
     config::{CodeLinks, Config, Theme},
     document::{Anchor, Document, FoldState, HeadingKey},
     text::Target,
@@ -75,20 +76,7 @@ fn read_regular_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
 }
 
 fn normalized(ch: char) -> char {
-    match ch {
-        '\u{3000}' | '\u{00a0}' | '\u{2007}' | '\u{202f}' => ' ',
-        '、' | '﹑' => ',',
-        '。' | '｡' => '.',
-        '「' | '『' | '“' | '”' | '〝' | '〞' => '"',
-        '‘' | '’' => '\'',
-        '【' | '〔' => '[',
-        '】' | '〕' => ']',
-        '〈' | '《' => '<',
-        '〉' | '》' => '>',
-        '—' | '–' | '−' => '-',
-        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
-        _ => ch,
-    }
+    char_tables::normalize_punct(ch).unwrap_or(ch)
 }
 
 fn normalize(input: &str) -> String {
