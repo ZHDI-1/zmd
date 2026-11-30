@@ -49,68 +49,30 @@ open target/ui-lab/capture/capture.png
 
 ## 3. UI Improve 各模块状态与待决策清单
 
-### 2.1 全主题配色体系化重构（待 Review & 拍板）
+### 2.1 全主题配色体系化重构（已完成并验收）
 - **视觉对比图**：`target/ui-lab/review-sheets/sheet-a-themes-audit.png`
-- **根因诊断（[src/theme.rs](../src/theme.rs)）**：
-  - 当前只有扁平的 `accents: [Color; 6]`，导致 **`Heading(1)` 与 `Callout(0)`（Danger/Caution/Failure/Bug）共用 `accents[0]`**：
-    - `gruvbox-light` 是目前唯一系统精调过的主题（`accents[0] = #9d0006` 恰好两用）。
-    - `gruvbox-dark` 的 Danger/Bug 错成黄色 `#fabd2f`；`catppuccin-mocha` 与 `catppuccin-latte` 错成紫色；`paper` 错成藏青 `#253d79`（与 Info 撞色）；`sepia` 偏暗褐且 Quote 偏绿。
-  - `Role::Code` 与 `Callout(4)`（Warning）共用 `accents[4]`。
-  - `Surface::Delete` 与 `Surface::Highlight` 硬编码魔数色值（`0xa32124` / `0xe46b72` / `0xe3aa38`），未跟随各主题色系。
-- **体系化重构方向**：
-  - 将 `Palette` 拆分为 **3 组正交 Token**：
-    1. `base`: `bg`, `text`, `muted`, `guide`, `code`, `zebra`
-    2. `headings: [Color; 6]`: 保留各主题 H1–H6 阅读层级梯度
-    3. `semantic`: `danger`, `info`, `success`, `important`, `warning`, `quote`, `inline_code`
-  - 全部 6 套 RGB 主题逐一精调并通过 WCAG ≥ 4.5:1 守卫测试（[tests/reader.rs](../tests/reader.rs) 中 `built_in_palettes_guard_normal_and_muted_contrast`），同时保持 `Theme::Terminal` 16 色兼容。
-- **初版精调色表（见 `sheet-a-themes-audit.png`，可继续微调）**：
+- **已落地（[src/theme.rs](../src/theme.rs)）**：
+  - 将 `Palette` 拆分为 **3 组正交 Token**（`base` / `headings: [Color; 6]` / `semantic: { danger, info, success, important, warning, quote, inline_code }`），`Surface::Delete`/`Insert`/`Highlight` 全部跟随主题色系。
+  - `gruvbox-light` 采用 **G2 精调**：`warning = #9c4300`（5.2:1）、`quote = #5c534a`（6.0:1 暖炭灰，彻底与 `warning` 拉开）、`inline_code = #af3a03`；其余 5 套 RGB 主题与 `Theme::Terminal` 全量精调并通过全表面 WCAG ≥ 4.5:1 守卫。
 
-| 主题 | `danger` | `info` | `success` | `important` | `warning` | `quote` | `inline_code` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `gruvbox-light` | `#9d0006` | `#076678` | `#386c4d` | `#8f3f71` | `#9c4f0b` | `#5a6310` | `#af3a03` |
-| `gruvbox-dark` | `#fc6553` | `#83a598` | `#b8bb26` | `#d3869b` | `#fabd2f` | `#8ec07c` | `#fe8019` |
-| `catppuccin-mocha` | `#f38ba8` | `#89b4fa` | `#a6e3a1` | `#cba6f7` | `#f9e2af` | `#94e2d5` | `#fab387` |
-| `catppuccin-latte` | `#b51738` | `#175591` | `#255b3a` | `#6c36a7` | `#9a5204` | `#2e575f` | `#a14312` |
-| `paper` | `#b42318` | `#185a81` | `#265c53` | `#793b70` | `#9a4a06` | `#4b5563` | `#84320c` |
-| `sepia` | `#9e2320` | `#254f62` | `#2f5d40` | `#753955` | `#8a4b08` | `#5b5548` | `#793a0e` |
+### 2.2 & 3.1 全仓图标插件化 `IconSet` 与 Nerd Font 优先方案（已完成并验收）
+- **可扩展架构（[src/icons.rs](../src/icons.rs)、[src/diagram/glyphs.rs](../src/diagram/glyphs.rs)、[src/char_tables.rs](../src/char_tables.rs)）**：
+  - 抽象 `IconPack` / `DiagramPack` trait + `IconSet`（内置预设零堆分配 `Cow::Borrowed`）+ `IconOverrides` / `DiagramOverrides` 覆写层（带单格宽度校验），结构框线/竖轨/微线/遮罩/排版标点（`BoxGlyphs`/`RailGlyphs`/`TypoGlyphs`）与 Mermaid 图表符号（`DiagramGlyphs`）全部纳入，`--icons ascii` 实现正文与全量 Mermaid v11 图表的 100% 纯 7-bit ASCII 降级；解析/避头尾/括号/HTML 实体字符表统一收敛至 [src/char_tables.rs](../src/char_tables.rs)。
+  - **任务列表 7 态**：AST 解耦为语义 `Prefix::Task { state, shown }`（保留自定义标记续段缩进宽度），落地统一轻框线 Material 方案（`󰄱 󰱒 󰅘 󰪡 󰘥 󰓎 `）并带语义配色。
+  - **无序列表 4 级（B1 跨字体零回退）**：AST 解耦为语义 `Prefix::Bullet { depth, shown }`，Nerd 模式落地 `  󰨐 󱓜`（消除 `◇` 在 `GoogleSansCode NF` / `CodeNewRoman NF` 缺字回退 2 格 CJK 撞字）。
+  - **Mermaid 符号集（全案推荐默认 A1/S1/E1/I1/M1/Q1a）**：完成 `src/diagram/` 7 处语义枚举解耦（`EdgeHead`/`NodeBadge`/`RelArrow`/`TreeMarker`/`LaneCell` 等）与 155 字符跨字体治理，实现 `Nerd → Unicode → Ascii` 三级平滑回退。
+  - **纯正 Vim 光标移动（方案 A）**：解除 `can_pan()` 对 `h`/`l` 的无条件劫持，全块类型（含 Mermaid 画布）支持逐字自由移动 + 越界自动水平平移 + `zh`/`zl` 显式平移 + `curswant` 列记忆 + Mermaid 空行对齐。
+  - **正文与 Chrome（候选 A 精修版 + W1）**：Auto-Cards `󰓫`（消除 `▤` 撞字）、图片 `󰋩` / 嵌入 `󰈙`、链接按类型细分（`󰏌` 外链 / `󱀫` 源码 / `󰈙` 文档 / `󰌹` 锚点）、Frontmatter `󰅩`、LaTeX `󰒠` / Mermaid `󰒪`、Code `󰅴` / Diff ``、代码折行续行符 `󰘍`（W1，替代在部分 NF 缺失的 `↪`）、`RuleStyle::Diamond` 中心菱形 `󰜌`、滚动条搜索刻度 `▪`、弹窗/侧栏标题加图标而底栏保持克制；脚注 (`¹`) 与 Spoiler (`░░░`) 正文保持零噪声，仅在悬停/预览/顶栏交互层显示 `󰃀` / `󰛑`。
+  - `Unicode` 图标集精调留待后续专题；**LaTeX + Kitty Graphics Protocol** 调研 RFC 已完稿（待后续审阅拍板，暂不落地）。
 
----
-
-### 2.2 & 3.1 全仓图标/符号扫描与 Nerd Font 优先方案（待用户 Review 选型）
-- **视觉对比图**：`target/ui-lab/review-sheets/sheet-c-icons-inventory.png`
-- **TTF `cmap` 实测高危字符（共 5 个，在 `JetBrainsMono NF Mono` 中缺失，会回退到 2 格 CJK 字体导致宽度=1 但绘制=2 格碰撞文字）**：
-  - `☐` (`U+2610`)、`☑` (`U+2611`)、`◒` (`U+25D2`) → 任务列表（[src/document.rs](../src/document.rs#L1256-L1262)）
-  - `▤` (`U+25A4`) → Auto-Cards C2 顶栏（[src/layout/table.rs](../src/layout/table.rs#L1037)），实拍直接盖住紧随的全角标点
-  - `★` (`U+2605`) → `--icons unicode` 模式下的 Tip/Hint Callout（[src/document.rs](../src/document.rs#L137)）
-- **全部候选码点均已通过 `SymbolsNerdFontMono-Regular.ttf` 的 `post` 表 + `cmap` 校验（严格 `w=1`）**：
-  - **任务列表 7 态**（目前 7 种字符来自不同字体大小不齐 + 碰撞）：
-    - 方案 1（经典 Material）：`󰄱` (`U+F0131`) / `󰄲` (`U+F0132`) / `󰅖` (`U+F0156`) / `󰔟` (`U+F051F`) / `󰘥` (`U+F0625`) / `󰀪` (`U+F002A`) / `󰁔` (`U+F0054`)
-    - 方案 2（统一轻框线 Material，推荐）：`󰄱` (`U+F0131`) / `󰱒` (`U+F0C52`) / `󰅘` (`U+F0158`) / `󰪡` (`U+F0AA1` `circle_slice_4`) / `󰘥` (`U+F0625`) / `󰓎` (`U+F04CE`) / `` (`U+0EA9C`)
-  - **Auto-Cards 顶栏**（必换）：`󰓫` (`U+F04EB` `md-table`) vs `` (`U+0EBB7` `cod-table`) vs `󰭸` (`U+F0B78` `card_text_outline`)
-  - **媒体/嵌入占位**（[src/document.rs](../src/document.rs#L1730)）：`[IMG]` → `󰋩` (`U+F02E9`) / `󰋩 IMG` / `󰈟` (`U+F021F`)；`[EMBED]` → `󰈙` (`U+F0219`) / `󰌹` (`U+F0339`) / `󰈙 EMBED`
-  - **链接方向/类型**（[src/app/links.rs](../src/app/links.rs#L647)）：按类型细分（`󰏌` 外链 / `󱀫` 源码 / `󰌹` 锚点）vs 保留极简 `→`
-  - **代码折行续行符**（[src/layout/mod.rs](../src/layout/mod.rs#L2103)）：建议保留原生 `↪`（或 `󰌑` / ``）；可另补 `code_wrap = false` 时的右侧截断溢出微标 `…`/`›`
-  - **Frontmatter / Code / Diff / LaTeX / Mermaid 顶栏**：决定保持刊物极简纯文字，还是加轻图标（`󰅩`/``、`󰅴`/``、`󰒠`/`󰡱`、`󰒪`/`󱦜`）
-  - **15 组 Callout**：当前 Nerd Font 图标均已 100% 原生 1 格且语义清晰，保持即可
-  - **结构文法字符（严格保留不变）**：`▌ ▎ ▏ ┃ │ ─ ━ ┄ ╭╮╰╯ ●○◆◇ · › ░ ▔` 全部原生存在于 `JetBrainsMono NF Mono`
-
----
-
-### 2.3 折叠符 / 选中符 / H4 前缀多套方案（待用户视觉选型）
-- **视觉对比图**：`target/ui-lab/review-sheets/sheet-b-fold-candidates.png`（含 Catppuccin Mocha + Paper 双对照）
-- **现状痛点**：收起态 `▶`（[src/layout/mod.rs](../src/layout/mod.rs#L1018) 等多处）比展开态 `▾` 大 4 倍；`▸` 在 JetBrainsMono NF 中极小，且混用于 H4、侧栏/弹窗选中行、延期任务三处。
-- **7 套折叠 & 选中候选**：
-  - **A. Octicons 尖括号**：`` (`U+F460`) / `` (`U+F47C`)
-  - **B. Codicons 纤细尖括号**：`` (`U+EAB6`) / `` (`U+EAB4`)（VS Code 纤细现代感）
-  - **C. Material 尖括号**：`󰅂` (`U+F0142`) / `󰅀` (`U+F0140`)（与 Callout 同源）
-  - **D. Material 对称小三角**：`󰍟` (`U+F035F`) / `󰍝` (`U+F035D`)
-  - **E. FA 纤细折角**：`` (`U+F105`) / `` (`U+F107`)
-  - **F. FA 实心小三角**：`` (`U+F0DA`) / `` (`U+F0D7`)（实心三角最均衡配对）
-  - **G. 轻框折角 + 选行竖轨**：折叠 `󰧛` / `󰧗`（`U+F09DB` / `U+F09D7`），弹窗/侧栏选中行改用 `▎` 竖条彻底解耦
-- **H1–H6 前缀梯度候选（保持 H1 `▌` / H2 `▎` 与现有 Clean 排版规则不变）**：
-  - 几何配对：`▌` `▎` `▪` `▫` `·` `·`（实方→空方→点，不与折叠符冲突）
-  - 方 + 尖括号：`▌` `▎` `▪` ``/`` `·` `·`
-  - 菱 + 空菱：`▌` `▎` `◆` `◇` `·` `·`
+### 2.3 折叠符 / 选中符 / H1–H6 标题前缀预设（已完成并验收）
+- **折叠符（C 方案）**：Material 尖括号 `󰅂` / `󰅀`（统一覆盖标题、代码/图表、`<details>`、Callout、Frontmatter、复合列表与侧栏折叠态）。
+- **选中行解耦**：侧栏 `Outline` 与所有浮层选择器选中行统一改用左对齐竖轨 **`▎`**，彻底解耦折叠/选中/H4/延期任务。
+- **H1–H6 标题前缀 4 套精调预设（`heading_markers` / `--heading-markers`）**：
+  - `square`（默认）：`▌ ▎ ■ □ · ·`
+  - `rounded`：`▌ ▎ 󱓻 󱓼 · ·`（Unicode 自动回退 `■ □`）
+  - `diamond`（D1）：`▌ ▎ 󰜋 󰜌 · ·`（Unicode 自动回退 `◆ ◇`）
+  - `circle`：`▌ ▎ ● ○ · ·`
 
 ---
 
