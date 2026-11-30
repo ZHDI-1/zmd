@@ -54,6 +54,17 @@ fn visible(app: &App) -> String {
 }
 
 #[test]
+fn wrapped_bare_links_open_the_editor_on_their_markdown_line() {
+    let input = "# Notes\n\nIntroductory text\nhttps://example.org/a/long/path/typography\n\n> **https://example.org/other/continuation**\n";
+    let path = Path::new("notes.md");
+    let mut app = app(input, Some(path), None, (24, 12));
+    for (word, line) in [("typography", 4), ("continuation", 6)] {
+        search(&mut app, word, "Enter");
+        assert!(matches!(app.key("e"), Action::Editor(_, actual, _) if actual == line));
+    }
+}
+
+#[test]
 fn resolver_handles_uri_components_code_modes_directories_and_literal_delimiters() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
