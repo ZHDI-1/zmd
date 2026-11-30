@@ -2240,3 +2240,546 @@ fn codex_review_regressions_anchors_tasks_overrides_and_narrow_fallback() {
         line_text(heading_line)
     );
 }
+
+#[test]
+fn scheme_a_mermaid_canvas_2d_navigation_and_curswant() {
+    let md = "\
+# Diagram
+
+```mermaid
+---
+title: Flow Title
+---
+flowchart TD
+    A[AlphaWideServiceNode] --> B[X]
+    B --> C[GammaWideServiceNode]
+```
+
+After prose.
+";
+    let mut app = reader(md, 100, 30);
+    let header_row = app
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("Mermaid"))
+        .unwrap();
+    let diagram_block = app.lines[header_row].block.unwrap();
+    let canvas_rows: Vec<usize> = app
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| i > header_row && l.block == Some(diagram_block))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(canvas_rows.len() >= 5, "expected multi-row Mermaid canvas");
+
+    // Pick a wide row (top box), a shorter row (arrow / narrow box), and another wide row.
+    let wide_row = canvas_rows
+        .iter()
+        .copied()
+        .find(|&r| line_text(&app.lines[r]).contains("AlphaWideServiceNode"))
+        .unwrap();
+    let second_wide_row = canvas_rows
+        .iter()
+        .copied()
+        .find(|&r| line_text(&app.lines[r]).contains("GammaWideServiceNode"))
+        .unwrap();
+    let wide_w = app.lines[wide_row].content_width();
+    assert!(wide_w >= 16, "expected wide box row, got width {wide_w}");
+
+    // Move cursor to the first wide Mermaid canvas row.
+    while app.cursor.row < wide_row {
+        app.key("j");
+    }
+    assert_eq!(app.cursor.row, wide_row);
+    assert_eq!(app.cursor.col, 0);
+    assert_eq!(app.pan_offset(), 0);
+
+    // `l` and `h` move freely cell-by-cell across the Mermaid canvas (no pan hijack).
+    key(&mut app, &["l", "l", "l", "l", "l", "l", "l", "l"]);
+    assert_eq!(app.cursor.col, 8);
+    assert_eq!(app.pan_offset(), 0);
+    key(&mut app, &["h", "h"]);
+    assert_eq!(app.cursor.col, 6);
+    assert_eq!(app.pan_offset(), 0);
+
+    // `0` / `^` / `w` / `b` / `$` work on the Mermaid canvas.
+    key(&mut app, &["0"]);
+    assert_eq!(app.cursor.col, 0);
+    key(&mut app, &["^"]);
+    let first_nb = app.cursor.col;
+    key(&mut app, &["w"]);
+    let after_w = app.cursor.col;
+    assert!(after_w > first_nb, "w should advance past {first_nb} on Mermaid canvas row");
+    key(&mut app, &["b"]);
+    assert_eq!(app.cursor.col, first_nb);
+    key(&mut app, &["0"]);
+    assert_eq!(app.cursor.col, 0);
+
+    // Move to a column near the right half of the wide row to test curswant across shorter rows.
+    let target_col = wide_w - 2;
+    for _ in 0..target_col {
+        app.key("l");
+    }
+    let sticky_col = app.cursor.col;
+    assert!(sticky_col >= 10, "expected sticky col >= 10, got {sticky_col}");
+
+    // Stepping down with `j` retains curswant: clamps on shorter rows, restores on wide rows.
+    let mut saw_clamped = false;
+    while app.cursor.row < second_wide_row {
+        app.key("j");
+        let line = app.active_line();
+        if !line.content.is_empty() && line.content_width() <= sticky_col {
+            assert!(
+                app.cursor.col < sticky_col,
+                "row {} width {} should clamp cursor below {sticky_col}, got {}",
+                app.cursor.row,
+                line.content_width(),
+                app.cursor.col
+            );
+            saw_clamped = true;
+        }
+    }
+    assert_eq!(app.cursor.row, second_wide_row);
+    assert_eq!(
+        app.cursor.col, sticky_col,
+        "curswant must restore on wider row after clamping on shorter rows"
+    );
+    assert!(
+        saw_clamped || canvas_rows.iter().all(|&r| app.lines[r].content_width() > sticky_col),
+        "expected shorter intermediate rows in vertical flowchart"
+    );
+
+    // `$` sets sticky EOL (`curswant = usize::MAX`), so `k`/`j` stick to each row's last cell.
+    app.key("$");
+    let end_second = app.cursor.col;
+    assert_eq!(end_second, app.lines[second_wide_row].content_width() - 1);
+    app.key("k");
+    let prev_line = app.active_line();
+    if !prev_line.content.is_empty() {
+        assert_eq!(app.cursor.col, prev_line.content_width() - 1);
+    }
+
+    // Empty rows inside centered figures align `cursor_x` with column 0 of canvas rows (not card border).
+    let canvas_left = app.lines[wide_row].x
+        + app.lines[wide_row]
+            .prefix
+            .iter()
+            .map(|g| g.width())
+            .sum::<usize>();
+    assert!(
+        canvas_left > app.lines[wide_row].x,
+        "small diagram in 100-col pane should have target_left > 0"
+    );
+    let mut saw_empty = false;
+    for &r in &canvas_rows {
+        if app.lines[r].content.is_empty() {
+            saw_empty = true;
+            assert_eq!(
+                app.lines[r].cursor_x,
+                Some(canvas_left),
+                "empty figure row {r} must align cursor_x with canvas left ({canvas_left}), not card border ({})",
+                app.lines[r].x
+            );
+        }
+    }
+    assert!(saw_empty, "expected at least one empty row inside titled Mermaid figure");
+
+    // Moving vertically across an empty figure row preserves curswant on the canvas below.
+    let title_row = canvas_rows
+        .iter()
+        .copied()
+        .find(|&r| line_text(&app.lines[r]).contains("Flow Title"))
+        .unwrap();
+    while app.cursor.row > title_row {
+        app.key("k");
+    }
+    app.key("0");
+    key(&mut app, &["l", "l", "l", "l", "l"]);
+    assert_eq!(app.cursor.col, 5);
+    // Step down over the empty separator row onto the top border of AlphaWideServiceNode.
+    app.key("j");
+    assert!(app.active_line().content.is_empty());
+    assert_eq!(app.cursor.col, 0);
+    app.key("j");
+    assert!(!app.active_line().content.is_empty());
+    assert_eq!(
+        app.cursor.col, 5,
+        "curswant must survive crossing an empty figure row"
+    );
+}
+
+#[test]
+fn scheme_a_wide_code_and_zoom_table_auto_pan_and_zh_zl() {
+    // Part A: Wide unwrapped code block (including double-width CJK characters).
+    let long_ascii = "0123456789abcdefghij0123456789ABCDEFGHIJ0123456789tail";
+    let cjk_line = format!("{}中文测试尾", "a".repeat(26));
+    let md = format!("# Wide\n\n```text\n{long_ascii}\n{cjk_line}\nshort\n```\n");
+    let mut app = reader(&md, 34, 14);
+    let code_row = app
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("0123456789abcdefghij"))
+        .unwrap();
+    while app.cursor.row < code_row {
+        app.key("j");
+    }
+    assert_eq!(app.cursor.row, code_row);
+    assert_eq!(app.cursor.col, 0);
+    assert_eq!(app.pan_offset(), 0);
+
+    let line = app.active_line();
+    let prefix_w: usize = line.prefix.iter().map(|g| g.width()).sum();
+    let visible_w = line.width.saturating_sub(prefix_w);
+    assert!(
+        line.content_width() > visible_w,
+        "code line must overflow viewport for auto-pan test"
+    );
+
+    // Move right up to the last visible cell: pan stays 0.
+    for _ in 0..visible_w - 1 {
+        app.key("l");
+    }
+    assert_eq!(app.cursor.col, visible_w - 1);
+    assert_eq!(app.pan_offset(), 0);
+
+    // One more `l` crosses the right edge -> viewport smoothly auto-pans by 1!
+    app.key("l");
+    assert_eq!(app.cursor.col, visible_w);
+    assert_eq!(app.pan_offset(), 1);
+
+    // Move further right by 5 cells -> pan tracks 1-for-1.
+    for _ in 0..5 {
+        app.key("l");
+    }
+    assert_eq!(app.cursor.col, visible_w + 5);
+    assert_eq!(app.pan_offset(), 6);
+
+    // `h` moves left inside the viewport first without panning, then pans left at left edge.
+    app.key("h");
+    assert_eq!(app.cursor.col, visible_w + 4);
+    assert_eq!(app.pan_offset(), 6);
+    while app.cursor.col > 6 {
+        app.key("h");
+    }
+    assert_eq!(app.pan_offset(), 6);
+    app.key("h");
+    assert_eq!(app.cursor.col, 5);
+    assert_eq!(app.pan_offset(), 5);
+
+    // `$` jumps to EOL and auto-pans so the tail is visible; `0` resets cursor and pan to 0.
+    app.key("$");
+    assert_eq!(app.cursor.col, long_ascii.len() - 1);
+    assert_eq!(app.pan_offset(), long_ascii.len() - visible_w);
+    assert!(
+        app.active_line()
+            .plain(app.pan_offset(), 34)
+            .contains("tail"),
+        "tail must be visible after `$`"
+    );
+
+    // `y$` on col 0 keeps yank-operator pure (does NOT leave pan or curswant mutated).
+    app.key("0");
+    assert_eq!(app.cursor.col, 0);
+    assert_eq!(app.pan_offset(), 0);
+    assert_eq!(key(&mut app, &["y", "$"]), Action::Copy(long_ascii.into()));
+    assert_eq!(app.cursor.col, 0);
+    assert_eq!(app.pan_offset(), 0);
+
+    // `zl` / `zh` pan explicitly while keeping cursor inside visible window `[pan, pan + visible_w)`.
+    key(&mut app, &["z", "l"]);
+    assert_eq!(app.pan_offset(), 4);
+    assert_eq!(app.cursor.col, 4);
+    key(&mut app, &["z", "l"]);
+    assert_eq!(app.pan_offset(), 8);
+    assert_eq!(app.cursor.col, 8);
+    // Advance cursor near right edge of `[8, 8 + visible_w)`, then `zh` clamps cursor into new window.
+    for _ in 0..visible_w - 1 {
+        app.key("l");
+    }
+    assert_eq!(app.pan_offset(), 8);
+    assert_eq!(app.cursor.col, 8 + visible_w - 1);
+    key(&mut app, &["z", "h"]);
+    assert_eq!(app.pan_offset(), 4);
+    assert!(
+        app.cursor.col >= 4 && app.cursor.col < 4 + visible_w,
+        "cursor {} must remain inside [4, {}) after zh",
+        app.cursor.col,
+        4 + visible_w
+    );
+
+    // Double-width CJK char at right edge keeps full 2-cell glyph visible (`end_col <= pan + visible_w`).
+    app.key("0");
+    app.key("j");
+    assert_eq!(app.cursor.row, code_row + 1);
+    assert_eq!(app.pan_offset(), 0);
+    // Step right until onto the first CJK char (`中` at col 26..28).
+    while app.cursor.col < 26 {
+        app.key("l");
+    }
+    assert_eq!(app.cursor.col, 26);
+    let pan = app.pan_offset();
+    assert!(
+        26 >= pan && 28 <= pan + visible_w,
+        "full 2-cell CJK glyph [26..28) must be visible in [{pan}..{})",
+        pan + visible_w
+    );
+
+    // Part B: Wide table in `View::Zoom`.
+    let table_md = "\
+| ColAlpha | ColBravo | ColCharlie | ColDelta | ColEcho | ColFoxtrot |
+| --- | --- | --- | --- | --- | --- |
+| val_a_01 | val_b_02 | val_c_03 | val_d_04 | val_e_05 | val_f_tail |
+";
+    let mut tapp = reader(table_md, 42, 14);
+    // Open Zoom on the table.
+    tapp.key("Enter");
+    let data_row = tapp
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("val_a_01"))
+        .unwrap();
+    while tapp.cursor.row < data_row {
+        tapp.key("j");
+    }
+    let zline = tapp.active_line();
+    let zprefix: usize = zline.prefix.iter().map(|g| g.width()).sum();
+    let zvis = zline.width.saturating_sub(zprefix);
+    assert!(
+        zline.content_width() > zvis,
+        "zoomed wide table must overflow 42-col pane"
+    );
+
+    tapp.key("0");
+    assert_eq!(tapp.pan_offset(), 0);
+    // `l` moves cell-by-cell and auto-pans after crossing `zvis`.
+    for _ in 0..zvis + 3 {
+        tapp.key("l");
+    }
+    assert_eq!(tapp.cursor.col, zvis + 3);
+    assert_eq!(tapp.pan_offset(), 4);
+
+    // `$` jumps to end and auto-pans; `0` resets pan to 0.
+    tapp.key("$");
+    assert!(tapp.pan_offset() > 4);
+    assert!(
+        tapp.active_line()
+            .plain(tapp.pan_offset(), 42)
+            .contains("val_f_tail")
+    );
+    tapp.key("0");
+    assert_eq!(tapp.cursor.col, 0);
+    assert_eq!(tapp.pan_offset(), 0);
+
+    // `zl` / `zh` pan explicitly by 1 in Zoom while keeping cursor inside visible window.
+    key(&mut tapp, &["z", "l"]);
+    assert_eq!(tapp.pan_offset(), 1);
+    assert_eq!(tapp.cursor.col, 1);
+    key(&mut tapp, &["z", "h"]);
+    assert_eq!(tapp.pan_offset(), 0);
+    assert!(tapp.cursor.col < zvis);
+    tapp.key("Esc");
+}
+
+#[test]
+fn scheme_a_visual_selection_on_mermaid_and_wide_code_with_auto_pan() {
+    // Part A: Visual selection on a Mermaid diagram canvas (`v` + `l`/`j`/`h` + `y`).
+    let mermaid_md = "\
+```mermaid
+flowchart TD
+    TopBox[WideTopNode] --> BotBox[WideBotNode]
+```
+";
+    let mut mapp = reader(mermaid_md, 90, 24);
+    let top_row = mapp
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("WideTopNode"))
+        .unwrap();
+    while mapp.cursor.row < top_row {
+        mapp.key("j");
+    }
+    key(&mut mapp, &["v", "l", "l", "l", "l", "j", "h"]);
+    assert_eq!(mapp.cursor.row, top_row + 1);
+    assert_eq!(mapp.cursor.col, 3);
+    let copied = mapp.key("y");
+    let Action::Copy(text) = copied else {
+        panic!("expected Copy from visual yank on Mermaid, got {copied:?}");
+    };
+    assert!(text.contains("flowchart TD") && text.contains("WideTopNode"), "{text}");
+
+    // Part B: Visual selection on a wide unwrapped code block with automatic horizontal pan.
+    let line1 = "alpha_0123456789_beta_0123456789_gamma_0123456789_end";
+    let line2 = "second_0123456789_line_0123456789_delta_0123456789_end";
+    let code_md = format!("```text\n{line1}\n{line2}\n```\n");
+    let mut capp = reader(&code_md, 32, 12);
+    let r1 = capp
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("alpha_0123456789"))
+        .unwrap();
+    while capp.cursor.row < r1 {
+        capp.key("j");
+    }
+    assert_eq!(capp.pan_offset(), 0);
+
+    // Enter visual mode at col 0, move right 35 cells (past viewport edge -> auto-pans), then `h` back 5.
+    capp.key("v");
+    for _ in 0..35 {
+        capp.key("l");
+    }
+    assert_eq!(capp.cursor.col, 35);
+    assert!(
+        capp.pan_offset() > 0,
+        "visual `l` past right edge must auto-pan"
+    );
+    for _ in 0..5 {
+        capp.key("h");
+    }
+    assert_eq!(capp.cursor.col, 30);
+    let yanked = capp.key("y");
+    assert_eq!(yanked, Action::Copy(line1[..=30].to_owned()));
+
+    // Visual multi-line selection (`v` + `l` + `j` + `h` + `y`) preserves curswant across lines.
+    capp.key("0");
+    assert_eq!(capp.pan_offset(), 0);
+    key(&mut capp, &["v", "l", "l", "l", "l", "l", "j", "h"]);
+    assert_eq!(capp.cursor.row, r1 + 1);
+    assert_eq!(capp.cursor.col, 4);
+    let multi = capp.key("y");
+    assert_eq!(multi, Action::Copy(format!("{line1}\n{}", &line2[..=4])));
+}
+
+#[test]
+fn codex_round2_regressions_cursor_pan_footnotes_folds_and_media_overrides() {
+    use zmd::{config::Icons, icons::IconOverrides};
+
+    // 1. `zl` on a short line (`hi`) inside a wide code block keeps active glyph visible.
+    let code = format!("~~~text\n{}\nhi\n~~~\n", "a".repeat(80));
+    let mut app = reader(&code, 36, 14);
+    let hi_row = app
+        .lines
+        .iter()
+        .position(|line| line_text(line).trim() == "hi")
+        .unwrap();
+    while app.cursor.row < hi_row {
+        app.key("j");
+    }
+    key(&mut app, &["z", "l"]);
+    assert!(
+        app.pan_offset() <= app.cursor.col && app.pan_offset() <= 1,
+        "zl hid all glyphs on short row `hi`: pan={}, col={}",
+        app.pan_offset(),
+        app.cursor.col
+    );
+
+    // 2. Widening terminal by 1 col preserves a valid horizontal pan offset.
+    let mut wide_app = reader(&code, 36, 14);
+    let long_row = wide_app
+        .lines
+        .iter()
+        .position(|line| line_text(line).contains("aaaaaaaaaa"))
+        .unwrap();
+    while wide_app.cursor.row < long_row {
+        wide_app.key("j");
+    }
+    key(&mut wide_app, &["z", "l"]);
+    assert_eq!(wide_app.pan_offset(), 4);
+    wide_app.resize(37, 14);
+    assert_eq!(
+        wide_app.pan_offset(),
+        4,
+        "1-col resize must preserve valid pan offset"
+    );
+
+    // 3. Explicit `0` stays sticky on `j` across Booktabs rows with leading padding.
+    let tbl = "| Col |\n| --- |\n| Val |\n";
+    let mut tapp = reader(tbl, 60, 14);
+    let sep_row = tapp
+        .lines
+        .iter()
+        .position(|line| line_text(line).contains('─'))
+        .unwrap();
+    while tapp.cursor.row < sep_row {
+        tapp.key("j");
+    }
+    tapp.key("0");
+    assert_eq!(tapp.cursor.col, 0);
+    tapp.key("j");
+    assert_eq!(
+        tapp.cursor.col, 0,
+        "explicit col 0 must remain sticky on next table row"
+    );
+
+    // 4. Failed `n` (no search matches) must NOT clobber `curswant`.
+    let three = "~~~text\n01234567890\nhi\n01234567890\n~~~\n";
+    let mut napp = reader(three, 60, 14);
+    let first_code = napp
+        .lines
+        .iter()
+        .position(|line| line_text(line).contains("01234567890"))
+        .unwrap();
+    while napp.cursor.row < first_code {
+        napp.key("j");
+    }
+    for _ in 0..8 {
+        napp.key("l");
+    }
+    assert_eq!(napp.cursor.col, 8);
+    napp.key("j");
+    assert_eq!(napp.cursor.col, 1);
+    napp.key("n");
+    napp.key("j");
+    assert_eq!(
+        napp.cursor.col, 8,
+        "failed search `n` must not overwrite curswant"
+    );
+
+    // 5. `--icons ascii` renders strictly 7-bit ASCII footnote marks in body and hover.
+    let fn_md = "| Key | Val |\n| --- | --- |\n| Note[^n] | ok |\n\n[^n]: Footnote body\n";
+    let ascii_cfg = Config {
+        icons: Icons::Ascii,
+        ..Config::default()
+    };
+    let ascii_out = headless(fn_md.into(), 60, &ascii_cfg);
+    assert!(
+        ascii_out.is_ascii(),
+        "ASCII table with footnote emitted non-ASCII: {:?}\n{ascii_out}",
+        ascii_out
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .collect::<Vec<_>>()
+    );
+    assert!(ascii_out.contains("Note[1]"), "{ascii_out}");
+    let fn_doc = Document::parse_with_config(fn_md.into(), &ascii_cfg);
+    assert_eq!(fn_doc.footnotes["n"].mark, "[1]");
+
+    // 6. Persisted `Fold.key` for image headings is invariant across icon presets,
+    //    and ordinary HTML links in headings are not mistaken for images.
+    let img_and_link = "# ![Logo](logo.png)\n\nBody\n\n## <a href=\"logo.png\">[IMG] Logo - logo.png</a>\n";
+    let nerd_doc = Document::parse_with_config(img_and_link.into(), &Config::default());
+    let ascii_doc = Document::parse_with_config(img_and_link.into(), &ascii_cfg);
+    assert_eq!(nerd_doc.folds[0].key, ascii_doc.folds[0].key);
+    assert_eq!(nerd_doc.folds[0].key.title, "[IMG] Logo — logo.png");
+    assert!(nerd_doc.folds[0].title.contains("󰋩"));
+    assert!(ascii_doc.folds[0].title.contains("[IMG]"));
+    assert_eq!(
+        nerd_doc.sections[1].slug, ascii_doc.sections[1].slug,
+        "HTML link in heading must keep identical slug across presets"
+    );
+    assert_eq!(ascii_doc.sections[1].slug, "img-logo---logopng");
+
+    // 7. `IconOverrides.media_image` on `App::icons` updates rendered images on relayout.
+    let mut mapp = reader("Look ![Chart](chart.png)\n", 80, 14);
+    mapp.icons.apply_overrides(&IconOverrides {
+        media_image: Some("PIC".into()),
+        ..IconOverrides::default()
+    });
+    mapp.resize(79, 14);
+    assert!(
+        mapp.lines
+            .iter()
+            .any(|line| line_text(line).contains("PIC Chart")),
+        "media_image override must update existing rendered image on relayout"
+    );
+}

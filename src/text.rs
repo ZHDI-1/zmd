@@ -45,6 +45,13 @@ impl Target {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MediaKind {
+    Image { alt: String, url: String },
+    EmbedImage { label: String },
+    EmbedDoc { label: String },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Span {
     pub text: String,
@@ -53,6 +60,7 @@ pub struct Span {
     pub link_id: Option<usize>,
     pub title: Option<String>,
     pub spoiler: Option<usize>,
+    pub media: Option<MediaKind>,
     pub source: usize,
     pub decoration: bool,
 }

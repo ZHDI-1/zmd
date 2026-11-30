@@ -345,7 +345,7 @@ pub(super) fn render(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|cell| text::glyphs(cell, layout.options.config.pangu))
+                .map(|cell| layout.glyphs(cell, layout.options.config.pangu))
                 .collect()
         })
         .collect();
@@ -1036,8 +1036,11 @@ fn cards(
     let limit = ctx.limit();
     let style = layout.options.config.card_style;
     let pangu = layout.options.config.pangu;
+    let icons = layout.icons.clone();
     let row_glyphs = |row: &[Vec<Span>]| -> Vec<_> {
-        row.iter().map(|cell| text::glyphs(cell, pangu)).collect()
+        row.iter()
+            .map(|cell| super::glyphs_with_icons(&icons, cell, pangu))
+            .collect()
     };
     let headers = row_glyphs(&table.rows[0]);
     let widths: Vec<usize> = headers

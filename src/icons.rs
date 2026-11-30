@@ -830,6 +830,40 @@ impl IconSet {
         format!("  {}  ", self.typo.fold_dots)
     }
 
+    /// Render a preset-aware footnote mark (Unicode superscript in Nerd/Unicode,
+    /// strictly 7-bit ASCII bracketed mark `[1]` in Ascii mode).
+    pub fn footnote_mark(&self, label: &str) -> String {
+        if self.style == Icons::Ascii {
+            let clean: String = label.chars().filter(|c| c.is_ascii()).collect();
+            if clean.is_empty() {
+                format!("[{}]", self.typo.footnote_fallback)
+            } else {
+                format!("[{clean}]")
+            }
+        } else {
+            text::superscript(label)
+                .unwrap_or_else(|| self.typo.footnote_fallback.as_ref().to_owned())
+        }
+    }
+
+    /// Format a semantic image or embed placeholder using the active icon set.
+    pub fn format_media(&self, media: &text::MediaKind) -> String {
+        match media {
+            text::MediaKind::Image { alt, url } => text::safe(&format!(
+                "{} {} {} {url}",
+                self.media.image,
+                if alt.is_empty() { "Image" } else { alt },
+                self.typo.em_dash,
+            )),
+            text::MediaKind::EmbedImage { label } => {
+                text::safe(&format!("{} {label}", self.media.image))
+            }
+            text::MediaKind::EmbedDoc { label } => {
+                text::safe(&format!("{} {label}", self.media.embed))
+            }
+        }
+    }
+
     pub fn task(&self, state: TaskState) -> Cow<'_, str> {
         match state {
             TaskState::Todo => Cow::Borrowed(self.tasks.todo.as_ref()),

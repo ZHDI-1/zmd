@@ -106,6 +106,7 @@ struct Location {
 struct Place {
     location: Location,
     cursor: Cursor,
+    curswant: Option<usize>,
     top: usize,
     wrapped_byte: Option<usize>,
     pan: HashMap<usize, usize>,
@@ -164,6 +165,7 @@ pub struct App {
     pub folds: FoldState,
     pub lines: Vec<Line>,
     pub cursor: Cursor,
+    curswant: Option<usize>,
     pub top: usize,
     pub path: Option<PathBuf>,
     requested_path: Option<PathBuf>,
@@ -185,6 +187,7 @@ pub struct App {
     source_blocks: HashSet<usize>,
     revealed_spoilers: HashSet<usize>,
     pan: HashMap<usize, usize>,
+    block_overflow: HashMap<usize, usize>,
     capabilities: Capabilities,
     theme: Theme,
     theme_overridden: bool,
@@ -255,6 +258,7 @@ impl App {
             folds: FoldState::default(),
             lines: Vec::new(),
             cursor: Cursor::default(),
+            curswant: None,
             top: 0,
             path,
             requested_path,
@@ -276,6 +280,7 @@ impl App {
             source_blocks: HashSet::new(),
             revealed_spoilers: HashSet::new(),
             pan: HashMap::new(),
+            block_overflow: HashMap::new(),
             capabilities,
             theme,
             theme_overridden: false,
@@ -399,6 +404,12 @@ impl App {
         self.active_line().source
     }
 
+    pub fn pan_offset(&self) -> usize {
+        self.current_block()
+            .and_then(|id| self.pan.get(&id).copied())
+            .unwrap_or(0)
+    }
+
     fn location(&self) -> Location {
         let line = self.active_line();
         Location {
@@ -418,6 +429,7 @@ impl App {
         Place {
             location: self.location(),
             cursor: self.cursor,
+            curswant: self.curswant,
             top: self.top,
             wrapped_byte,
             pan: self.pan.clone(),
@@ -511,6 +523,16 @@ impl App {
 
     fn rebuild(&mut self) {
         self.lines = self.build_lines(false);
+        self.block_overflow.clear();
+        for line in &self.lines {
+            if let Some(id) = line.block {
+                let overflow = line.horizontal_overflow();
+                if overflow > 0 {
+                    let entry = self.block_overflow.entry(id).or_default();
+                    *entry = (*entry).max(overflow);
+                }
+            }
+        }
         self.clamp_pan();
         self.cursor.row = self.cursor.row.min(self.lines.len() - 1);
         self.top = self.top.min(self.max_top());
@@ -535,9 +557,20 @@ impl App {
             line.source == source && matches!(&line.copy,
                 layout::CopyLine::Text { bytes, .. } if bytes.contains(&byte) || bytes.start == byte)
         })).unwrap_or_else(|| layout::closest(&self.lines, source));
-        self.position_row(place.cursor.row.saturating_sub(place.top));
-        self.cursor.col = place.cursor.col;
-        self.fix_column();
+        let offset = place.cursor.row.saturating_sub(place.top);
+        self.top = self.cursor.row.saturating_sub(offset).min(self.max_top());
+        self.ensure_visible();
+        self.curswant = place.curswant;
+        if place.curswant.is_none() && self.visual.is_none() {
+            self.normal_column();
+        } else {
+            self.cursor.col = place
+                .cursor
+                .col
+                .min(self.active_line().content_width().saturating_sub(1));
+            self.fix_column();
+            self.ensure_horizontal_visible();
+        }
     }
 
     fn position_row(&mut self, offset: usize) {
@@ -594,7 +627,7 @@ impl App {
         {
             Document::from_source_file(source, path, self.doc.highlight_lines())
         } else {
-            Document::parse_with_config(source, &self.config)
+            Document::parse_with_icons(source, &self.config, &self.icons)
         };
         let old = std::mem::replace(&mut self.doc, doc);
         let old_source_modes: HashSet<_> = self
@@ -745,12 +778,113 @@ impl App {
         self.top = self.top.min(self.max_top());
     }
 
+    fn pane_width(&self) -> usize {
+        if matches!(self.view, View::Raw(_)) {
+            self.width
+        } else {
+            self.width_for_document()
+        }
+    }
+
+    fn visible_content_width(&self, line: &Line) -> usize {
+        let available = self.pane_width().saturating_sub(line.x);
+        let width = line.width.min(available);
+        let effective = if width == 0 { available } else { width };
+        let prefix_width: usize = line.prefix.iter().map(|g| g.width()).sum();
+        effective.saturating_sub(prefix_width)
+    }
+
+    fn block_max_overflow(&self, id: usize) -> usize {
+        self.block_overflow.get(&id).copied().unwrap_or(0)
+    }
+
+    fn last_glyph_col(&self) -> usize {
+        let mut col = 0;
+        let mut last = 0;
+        for glyph in &self.active_line().content {
+            if glyph.width() > 0 {
+                last = col;
+                col += glyph.width();
+            }
+        }
+        last
+    }
+
+    fn first_col_at_or_after(&self, min_col: usize) -> usize {
+        let mut col = 0;
+        let mut last = 0;
+        for glyph in &self.active_line().content {
+            if glyph.width() > 0 {
+                if col >= min_col {
+                    return col;
+                }
+                last = col;
+                col += glyph.width();
+            }
+        }
+        last
+    }
+
+    fn ensure_horizontal_visible(&mut self) {
+        let Some(id) = self.current_block() else {
+            return;
+        };
+        let max_overflow = self.block_max_overflow(id);
+        if max_overflow == 0 {
+            self.pan.remove(&id);
+            return;
+        }
+        let line = self.active_line();
+        if line.content.is_empty() {
+            if matches!(self.curswant, None | Some(0)) {
+                self.pan.remove(&id);
+            }
+            return;
+        }
+        let visible_w = self.visible_content_width(line);
+        let glyph_w = self
+            .glyph_at_cursor()
+            .map_or(1, |glyph| glyph.width().max(1));
+        let end_col = self.cursor.col + glyph_w;
+        let mut pan = self.pan.get(&id).copied().unwrap_or(0);
+        if self.cursor.col < pan {
+            pan = self.cursor.col;
+        } else if visible_w > 0 && end_col > pan + visible_w {
+            pan = end_col.saturating_sub(visible_w).min(self.cursor.col);
+        }
+        pan = pan.min(max_overflow);
+        if pan == 0 {
+            self.pan.remove(&id);
+        } else {
+            self.pan.insert(id, pan);
+        }
+    }
+
     fn normal_column(&mut self) {
         let line = self.active_line();
         self.cursor.col = line
             .content_start()
             .saturating_sub(line.x + line.prefix.iter().map(|g| g.width()).sum::<usize>())
             .min(line.content_width().saturating_sub(1));
+        self.curswant = None;
+        self.ensure_horizontal_visible();
+    }
+
+    fn apply_vertical_column(&mut self) {
+        let line = self.active_line();
+        if line.content.is_empty() {
+            self.cursor.col = 0;
+            return;
+        }
+        match self.curswant {
+            None if self.visual.is_none() => self.normal_column(),
+            want => {
+                let want = want.unwrap_or(0);
+                self.cursor.col = want.min(line.content_width().saturating_sub(1));
+                self.fix_column();
+                self.ensure_horizontal_visible();
+            }
+        }
     }
 
     fn fix_column(&mut self) {
@@ -770,11 +904,7 @@ impl App {
 
     fn move_to(&mut self, row: usize) {
         self.cursor.row = row.min(self.lines.len() - 1);
-        if self.visual.is_none() {
-            self.normal_column();
-        } else {
-            self.fix_column();
-        }
+        self.apply_vertical_column();
         self.query.index = None;
         self.follow();
     }
@@ -792,11 +922,7 @@ impl App {
                 .row
                 .clamp(self.top, end)
                 .min(self.lines.len() - 1);
-            if self.visual.is_none() {
-                self.normal_column();
-            } else {
-                self.fix_column();
-            }
+            self.apply_vertical_column();
             self.query.index = None;
         }
     }
@@ -811,11 +937,7 @@ impl App {
             .body_height()
             .min(self.lines.len().saturating_sub(self.top));
         self.cursor.row = self.top + visible.saturating_sub(1) * fraction / 2;
-        if self.visual.is_none() {
-            self.normal_column();
-        } else {
-            self.fix_column();
-        }
+        self.apply_vertical_column();
         self.query.index = None;
     }
 
@@ -834,6 +956,7 @@ impl App {
             edges.into_iter().rfind(|&col| col < self.cursor.col)
         } {
             self.cursor.col = next;
+            self.curswant = Some(next);
         } else if self.visual.is_some() {
             let next = if right {
                 (self.cursor.row + 1).min(self.lines.len() - 1)
@@ -848,8 +971,12 @@ impl App {
                     self.active_line().content_width().saturating_sub(1)
                 };
                 self.fix_column();
+                self.curswant = Some(self.cursor.col);
             }
+        } else if !self.active_line().content.is_empty() {
+            self.curswant = Some(self.cursor.col);
         }
+        self.ensure_horizontal_visible();
         self.query.index = None;
     }
 
@@ -878,26 +1005,69 @@ impl App {
         let Some(id) = self.current_block() else {
             return;
         };
-        let width = self
-            .lines
-            .iter()
-            .filter(|line| line.block == Some(id))
-            .map(Line::horizontal_overflow)
-            .max()
-            .unwrap_or(0);
-        let pan = self.pan.entry(id).or_default();
+        let max_overflow = self.block_max_overflow(id);
+        if max_overflow == 0 {
+            self.pan.remove(&id);
+            return;
+        }
         let step = if matches!(self.view, View::Zoom(_)) {
             1
         } else {
             4
         };
-        *pan = if right {
-            pan.saturating_add(step).min(width)
+        let line = self.active_line();
+        let active_limit = if line.content.is_empty() {
+            max_overflow
         } else {
-            pan.saturating_sub(step)
+            max_overflow.min(self.last_glyph_col())
         };
-        if self.visual.is_none() {
-            self.normal_column();
+        let current = self.pan.get(&id).copied().unwrap_or(0);
+        let next = if right {
+            current.saturating_add(step).min(active_limit)
+        } else {
+            current.saturating_sub(step)
+        };
+        if next == 0 {
+            self.pan.remove(&id);
+        } else {
+            self.pan.insert(id, next);
+        }
+        let line = self.active_line();
+        if line.content.is_empty() {
+            return;
+        }
+        let visible_w = self.visible_content_width(line);
+        let content_w = line.content_width();
+        if visible_w > 0 && content_w > 0 {
+            let max_col = content_w.saturating_sub(1);
+            let min_visible = next.min(max_col);
+            let max_visible = next
+                .saturating_add(visible_w)
+                .saturating_sub(1)
+                .min(max_col);
+            if self.cursor.col < min_visible {
+                self.cursor.col = self.first_col_at_or_after(min_visible);
+                self.curswant = Some(self.cursor.col);
+            } else {
+                let glyph_w = self
+                    .glyph_at_cursor()
+                    .map_or(1, |glyph| glyph.width().max(1));
+                if self.cursor.col + glyph_w > next + visible_w {
+                    self.cursor.col = max_visible;
+                    self.fix_column();
+                    let gw = self
+                        .glyph_at_cursor()
+                        .map_or(1, |glyph| glyph.width().max(1));
+                    if self.cursor.col + gw > next + visible_w
+                        && self.cursor.col > min_visible
+                        && let Some(prev) = motion::prev_cell_col(self.active_line(), self.cursor.col)
+                        && prev >= min_visible
+                    {
+                        self.cursor.col = prev;
+                    }
+                    self.curswant = Some(self.cursor.col);
+                }
+            }
         }
     }
 
@@ -905,27 +1075,15 @@ impl App {
         if self.pan.is_empty() {
             return;
         }
-        let mut overflow = HashMap::<_, usize>::with_capacity(self.pan.len());
-        for line in &self.lines {
-            if let Some(id) = line.block.filter(|id| self.pan.contains_key(id)) {
-                let max = overflow.entry(id).or_default();
-                *max = (*max).max(line.horizontal_overflow());
-            }
-        }
         self.pan.retain(|id, offset| {
-            *offset = (*offset).min(overflow.get(id).copied().unwrap_or(0));
+            *offset = (*offset).min(self.block_overflow.get(id).copied().unwrap_or(0));
             *offset > 0
         });
     }
 
     fn can_pan(&self) -> bool {
-        match self.current_kind() {
-            Some(Kind::Code { .. } | Kind::SourceFile { .. } | Kind::Math { .. }) => {
-                !self.config.code_wrap || matches!(self.view, View::Raw(_))
-            }
-            Some(Kind::Table(_) | Kind::Diagram { .. }) => true,
-            _ => false,
-        }
+        self.current_block()
+            .is_some_and(|id| self.block_max_overflow(id) > 0)
     }
 
     fn open_view(&mut self, raw: bool) {
@@ -969,9 +1127,11 @@ impl App {
         });
         if same_row {
             self.cursor = place.cursor;
+            self.curswant = place.curswant;
             self.top = place.top.min(self.max_top());
             self.fix_column();
             self.ensure_visible();
+            self.ensure_horizontal_visible();
         } else {
             self.reposition_place(source, place);
         }
@@ -1084,6 +1244,7 @@ impl App {
             self.push_history();
         }
         self.visual = None;
+        self.curswant = None;
         self.unfold_to(source);
         self.move_to(layout::closest(&self.lines, source));
     }
@@ -1183,7 +1344,7 @@ impl App {
             .iter()
             .enumerate()
             .filter_map(|(i, section)| {
-                navigation::fuzzy(query, &self.doc.folds[section.fold].key.title)
+                navigation::fuzzy(query, &self.doc.folds[section.fold].title)
                     .map(|score| (score, i))
             })
             .collect();
@@ -1211,6 +1372,7 @@ impl App {
                             self.query.backward = back;
                             self.search_next(false);
                         }
+                        self.clamp_pan();
                         if self.cursor != prompt.origin.cursor {
                             self.previous.push(prompt.origin);
                             self.next.clear();
@@ -1267,6 +1429,7 @@ impl App {
             && (self.query.input != prompt.input || self.query.backward != back)
         {
             self.update_search(&mut prompt, back);
+            self.clamp_pan();
         }
         self.overlay = Some(Overlay::Prompt(prompt));
         Action::None
@@ -1375,6 +1538,8 @@ impl App {
                     if let Some((row, col, target)) = links.get(index) {
                         self.move_to(*row);
                         self.cursor.col = *col;
+                        self.curswant = Some(*col);
+                        self.ensure_horizontal_visible();
                         return self.activate(target.clone());
                     }
                     if let Some((_, _, block)) = copies.get(index)
@@ -1480,11 +1645,15 @@ impl App {
             }
             "0" => {
                 self.cursor.col = 0;
+                self.curswant = Some(0);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Exclusive)
             }
             "^" => {
                 self.cursor.col = motion::first_non_blank(self.active_line());
+                self.curswant = Some(self.cursor.col);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Exclusive)
             }
@@ -1494,6 +1663,8 @@ impl App {
                 }
                 self.cursor.col = motion::line_end(self.active_line());
                 self.fix_column();
+                self.curswant = Some(usize::MAX);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Inclusive)
             }
@@ -1503,8 +1674,10 @@ impl App {
                     let op_last = for_operator && step + 1 == count;
                     self.cursor = motion::step_word_forward(&self.lines, self.cursor, big, op_last);
                 }
+                self.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
+                self.ensure_horizontal_visible();
                 Some(MotionKind::Exclusive)
             }
             "b" | "B" => {
@@ -1512,8 +1685,10 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_backward(&self.lines, self.cursor, big);
                 }
+                self.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
+                self.ensure_horizontal_visible();
                 Some(MotionKind::Exclusive)
             }
             "e" | "E" => {
@@ -1521,8 +1696,10 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_end_forward(&self.lines, self.cursor, big);
                 }
+                self.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
+                self.ensure_horizontal_visible();
                 Some(MotionKind::Inclusive)
             }
             "{" => {
@@ -1556,8 +1733,10 @@ impl App {
             "%" => {
                 if let Some(target) = motion::matching_bracket(&self.lines, self.cursor) {
                     self.cursor = target;
+                    self.curswant = Some(self.cursor.col);
                     self.query.index = None;
                     self.follow();
+                    self.ensure_horizontal_visible();
                     Some(MotionKind::Inclusive)
                 } else {
                     None
@@ -1570,6 +1749,8 @@ impl App {
                 }
                 let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
                 self.cursor.col = col;
+                self.curswant = Some(col);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(if search.forward {
                     MotionKind::Inclusive
@@ -1599,8 +1780,10 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_end_backward(&self.lines, self.cursor, big);
                 }
+                self.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
+                self.ensure_horizontal_visible();
                 Some(MotionKind::Inclusive)
             }
             (PrefixKey::Go, "_") => {
@@ -1608,6 +1791,8 @@ impl App {
                     self.move_by((count - 1) as isize);
                 }
                 self.cursor.col = motion::last_non_blank(self.active_line());
+                self.curswant = Some(self.cursor.col);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Inclusive)
             }
@@ -1649,6 +1834,8 @@ impl App {
                 self.last_char_search = Some(search);
                 let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
                 self.cursor.col = col;
+                self.curswant = Some(col);
+                self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(if forward {
                     MotionKind::Inclusive
@@ -1678,6 +1865,20 @@ impl App {
             (PrefixKey::Fold, "z") => self.screen_position(1),
             (PrefixKey::Fold, "t") => self.screen_position(0),
             (PrefixKey::Fold, "b") => self.screen_position(2),
+            (PrefixKey::Fold, "h") => {
+                if self.can_pan() {
+                    for _ in 0..count {
+                        self.pan(false);
+                    }
+                }
+            }
+            (PrefixKey::Fold, "l") => {
+                if self.can_pan() {
+                    for _ in 0..count {
+                        self.pan(true);
+                    }
+                }
+            }
             (PrefixKey::Fold, "f") => self.focus = !self.focus,
             (PrefixKey::Fold, "i") => {
                 self.config.org_indent = !self.config.org_indent;
@@ -1770,6 +1971,9 @@ impl App {
         {
             self.visual = None;
         } else {
+            if !linewise && self.curswant.is_none() && self.cursor.col > 0 {
+                self.curswant = Some(self.cursor.col);
+            }
             self.visual = Some((
                 self.visual.map_or(self.cursor, |(anchor, _)| anchor),
                 linewise,
@@ -1797,15 +2001,24 @@ impl App {
             }
             let origin = self.cursor;
             let origin_top = self.top;
+            let origin_curswant = self.curswant;
+            let origin_pan = self.pan.clone();
             if let Some(kind) = self.apply_prefixed_motion(prefix, key, count, true) {
                 let end = self.cursor;
                 self.cursor = origin;
                 self.top = origin_top;
+                self.curswant = origin_curswant;
+                self.pan = origin_pan;
                 if let Some(selection) =
                     motion::selection_for_motion(&self.lines, origin, end, kind)
                 {
                     return self.yank_selection(selection);
                 }
+            } else {
+                self.cursor = origin;
+                self.top = origin_top;
+                self.curswant = origin_curswant;
+                self.pan = origin_pan;
             }
             return Action::None;
         }
@@ -1872,13 +2085,22 @@ impl App {
         self.operator = None;
         let origin = self.cursor;
         let origin_top = self.top;
+        let origin_curswant = self.curswant;
+        let origin_pan = self.pan.clone();
         if let Some(kind) = self.apply_motion(key, count, true) {
             let end = self.cursor;
             self.cursor = origin;
             self.top = origin_top;
+            self.curswant = origin_curswant;
+            self.pan = origin_pan;
             if let Some(selection) = motion::selection_for_motion(&self.lines, origin, end, kind) {
                 return self.yank_selection(selection);
             }
+        } else {
+            self.cursor = origin;
+            self.top = origin_top;
+            self.curswant = origin_curswant;
+            self.pan = origin_pan;
         }
         Action::None
     }
@@ -1919,7 +2141,9 @@ impl App {
                 {
                     self.visual = Some((sel.anchor, sel.linewise));
                     self.cursor = sel.end;
+                    self.curswant = Some(self.cursor.col);
                     self.follow();
+                    self.ensure_horizontal_visible();
                 }
                 return Action::None;
             }
@@ -1980,7 +2204,9 @@ impl App {
                         let current = self.cursor;
                         self.visual = Some((current, linewise));
                         self.cursor = anchor;
+                        self.curswant = Some(self.cursor.col);
                         self.follow();
+                        self.ensure_horizontal_visible();
                     }
                     self.motion_count = None;
                     return Action::None;
@@ -2024,8 +2250,6 @@ impl App {
             }
             "j" | "Down" => self.move_by(1),
             "k" | "Up" => self.move_by(-1),
-            "h" | "Left" if self.visual.is_none() && self.can_pan() => self.pan(false),
-            "l" | "Right" if self.visual.is_none() && self.can_pan() => self.pan(true),
             "h" | "Left" => self.move_column(false),
             "l" | "Right" => self.move_column(true),
             "W" if matches!(self.current_kind(), Some(Kind::Code { .. } | Kind::SourceFile { .. })) => {
@@ -2078,9 +2302,18 @@ impl App {
                     self.overlay = Some(Overlay::Help(0));
                 }
             }
-            "n" => self.search_next(false),
-            "N" => self.search_next(true),
-            "*" => self.word_search(false),
+            "n" => {
+                self.search_next(false);
+                self.clamp_pan();
+            }
+            "N" => {
+                self.search_next(true);
+                self.clamp_pan();
+            }
+            "*" => {
+                self.word_search(false);
+                self.clamp_pan();
+            }
             "#" if self
                 .current_kind()
                 .is_some_and(|kind| kind.snippet().is_some()) =>
@@ -2088,7 +2321,10 @@ impl App {
                 self.config.line_numbers = !self.config.line_numbers;
                 self.relayout();
             }
-            "#" => self.word_search(true),
+            "#" => {
+                self.word_search(true);
+                self.clamp_pan();
+            }
             "]" => self.prefix = Some(PrefixKey::Next),
             "[" => self.prefix = Some(PrefixKey::Previous),
             "m" => self.prefix = Some(PrefixKey::Mark),
@@ -2234,6 +2470,8 @@ impl App {
                         .saturating_sub(self.sidebar_width() + line.x + prefix)
                         .saturating_add(pan);
                     self.fix_column();
+                    self.curswant = Some(self.cursor.col);
+                    self.ensure_horizontal_visible();
                 }
             }
             _ => (),
