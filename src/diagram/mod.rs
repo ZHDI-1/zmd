@@ -1,6 +1,7 @@
 mod arch;
 mod canvas;
 mod charts;
+pub mod glyphs;
 mod graph;
 mod sequence;
 mod trees;
@@ -12,6 +13,7 @@ use crate::{
     theme::Role,
 };
 
+pub use self::glyphs::{DiagramGlyphs, DiagramOverrides, DiagramPack};
 use self::graph::{Direction, Family, Graph};
 
 /// Result of Mermaid v11 global preprocessing (BOM, CRLF, YAML frontmatter, `%%{init:...}%%`,
@@ -223,7 +225,10 @@ pub(super) fn wrap_lines(raw: &[String], max_w: Option<usize>) -> Vec<String> {
     let max_w = max_w.max(4);
     raw.iter()
         .flat_map(|line| {
-            if line == "──" || line == "┄┄" || text::width(line) <= max_w {
+            if line == canvas::SEP_SOLID
+                || line == canvas::SEP_DASHED
+                || text::width(line) <= max_w
+            {
                 vec![line.clone()]
             } else {
                 let glyphs = text::glyphs(&[Span::new(line)], false);
@@ -489,6 +494,18 @@ pub fn render(source: &str, limit: usize) -> Option<Vec<Vec<Span>>> {
 }
 
 pub fn render_detailed(source: &str, limit: usize) -> Result<Vec<Vec<Span>>, String> {
+    render_detailed_with(source, limit, &DiagramGlyphs::default())
+}
+
+pub fn render_with(source: &str, limit: usize, glyphs: &DiagramGlyphs) -> Option<Vec<Vec<Span>>> {
+    render_detailed_with(source, limit, glyphs).ok()
+}
+
+pub fn render_detailed_with(
+    source: &str,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Result<Vec<Vec<Span>>, String> {
     if source.len() > 48_000 {
         return Err("diagram source exceeds 48 KiB limit".into());
     }
@@ -511,23 +528,23 @@ pub fn render_detailed(source: &str, limit: usize) -> Result<Vec<Vec<Span>>, Str
 
     // 1. Sequence & ZenUML
     if name == "sequenceDiagram" || name_lower == "zenuml" {
-        let rows = sequence::render_family(name, &rest_raw, &pre.config, limit)?;
+        let rows = sequence::render_family(name, &rest_raw, &pre.config, limit, glyphs)?;
         return Ok(prepend_title(rows, fm_title, limit));
     }
 
     // 2. Charts (pie, gantt, timeline, journey, quadrantChart, xychart, sankey, radar)
-    if let Some(res) = charts::render(name, header, &rest_raw, &pre.config, limit) {
+    if let Some(res) = charts::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
         return res.map(|rows| prepend_title(rows, fm_title, limit));
     }
 
     // 3. Trees / Boards / Protocols / Misc (mindmap, treeView, gitGraph, kanban, packet, treemap,
     //    ishikawa, venn, cynefin, railroad*, info)
-    if let Some(res) = trees::render(name, header, &rest_raw, &pre.config, limit) {
+    if let Some(res) = trees::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
         return res.map(|rows| prepend_title(rows, fm_title, limit));
     }
 
     // 4. Architecture / C4 / Block / Requirement / EventModeling / Wardley
-    if let Some(res) = arch::render(name, header, &rest_raw, &pre.config, limit) {
+    if let Some(res) = arch::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
         return res.map(|rows| prepend_title(rows, fm_title, limit));
     }
 
@@ -551,6 +568,6 @@ pub fn render_detailed(source: &str, limit: usize) -> Result<Vec<Vec<Span>>, Str
     let stmts = statements_all(&rest_trimmed);
     let graph = Graph::parse(&stmts, family, direction)
         .ok_or_else(|| format!("unsupported {name} syntax"))?;
-    let rows = graph.draw(limit)?;
+    let rows = graph.draw(limit, glyphs)?;
     Ok(prepend_title(rows, fm_title, limit))
 }

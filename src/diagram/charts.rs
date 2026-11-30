@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,8 +8,10 @@ use crate::{
 };
 
 use super::{
-    canvas::{Canvas, Shape},
-    clean_label, prepend_title, valid_id, wrap_row, wrap_str,
+    canvas::{Canvas, SEP_SOLID, Shape},
+    clean_label,
+    glyphs::DiagramGlyphs,
+    prepend_title, valid_id, wrap_row, wrap_str,
 };
 
 type Rows = Vec<Vec<Span>>;
@@ -20,30 +23,28 @@ pub(super) fn render(
     raw_lines: &[&str],
     config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<Result<Vec<Vec<Span>>, String>> {
     let args = header
         .split_once(char::is_whitespace)
         .map_or("", |(_, args)| args.trim());
     let limit = limit.min(144);
     let rows = match name.to_ascii_lowercase().as_str() {
-        "pie" => pie(args, raw_lines, config, limit).ok_or_else(|| "unsupported pie syntax".into()),
-        "gantt" => gantt(raw_lines, config, limit),
-        "timeline" => {
-            timeline(args, raw_lines, limit).ok_or_else(|| "unsupported timeline syntax".into())
-        }
-        "journey" => journey(raw_lines, limit).ok_or_else(|| "unsupported journey syntax".into()),
-        "quadrantchart" => {
-            quadrant(raw_lines, limit).ok_or_else(|| "unsupported quadrantChart syntax".into())
-        }
-        "xychart" | "xychart-beta" => {
-            xy_chart(args, raw_lines, limit).ok_or_else(|| "unsupported xychart syntax".into())
-        }
-        "sankey" | "sankey-beta" => {
-            sankey(raw_lines, limit).ok_or_else(|| "unsupported sankey syntax".into())
-        }
-        "radar" | "radar-beta" => {
-            radar(raw_lines, config, limit).ok_or_else(|| "unsupported radar syntax".into())
-        }
+        "pie" => pie(args, raw_lines, config, limit, glyphs)
+            .ok_or_else(|| "unsupported pie syntax".into()),
+        "gantt" => gantt(raw_lines, config, limit, glyphs),
+        "timeline" => timeline(args, raw_lines, limit, glyphs)
+            .ok_or_else(|| "unsupported timeline syntax".into()),
+        "journey" => journey(raw_lines, limit, glyphs)
+            .ok_or_else(|| "unsupported journey syntax".into()),
+        "quadrantchart" => quadrant(raw_lines, limit, glyphs)
+            .ok_or_else(|| "unsupported quadrantChart syntax".into()),
+        "xychart" | "xychart-beta" => xy_chart(args, raw_lines, limit, glyphs)
+            .ok_or_else(|| "unsupported xychart syntax".into()),
+        "sankey" | "sankey-beta" => sankey(raw_lines, limit, glyphs)
+            .ok_or_else(|| "unsupported sankey syntax".into()),
+        "radar" | "radar-beta" => radar(raw_lines, config, limit, glyphs)
+            .ok_or_else(|| "unsupported radar syntax".into()),
         _ => return None,
     };
     Some(rows)
@@ -378,23 +379,32 @@ fn interpolate(min: f64, max: f64, position: f64) -> f64 {
     min * (1.0 - position) + max * position
 }
 
-fn block_bar(ratio: f64, width: usize, track: char) -> String {
-    const FRACTIONS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+fn block_bar_cells<'a>(
+    ratio: f64,
+    width: usize,
+    track: &'a str,
+    glyphs: &'a DiagramGlyphs,
+) -> Vec<&'a str> {
     let units = (ratio.clamp(0.0, 1.0) * width as f64 * 8.0).round() as usize;
     let units = if ratio > 0.0 && width > 0 {
         units.max(1)
     } else {
         units
     };
-    let mut bar = "█".repeat(units / 8);
-    if units % 8 != 0 {
-        bar.push(FRACTIONS[units % 8]);
+    let mut cells = Vec::with_capacity(width);
+    let full = (units / 8).min(width);
+    cells.extend(std::iter::repeat_n(glyphs.charts.block_full.as_ref(), full));
+    if units % 8 != 0 && cells.len() < width {
+        cells.push(glyphs.charts.block_bar[units % 8].as_ref());
     }
-    bar.extend(std::iter::repeat_n(
-        track,
-        width.saturating_sub(text::width(&bar)),
-    ));
-    bar
+    while cells.len() < width {
+        cells.push(track);
+    }
+    cells
+}
+
+fn block_bar(ratio: f64, width: usize, track: &str, glyphs: &DiagramGlyphs) -> String {
+    block_bar_cells(ratio, width, track, glyphs).concat()
 }
 
 fn pie(
@@ -402,6 +412,7 @@ fn pie(
     raw_lines: &[&str],
     config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<Rows> {
     let mut show_data = false;
     let mut title = String::new();
@@ -481,7 +492,11 @@ fn pie(
         .or_else(|| config.get("donutHole"))
         .and_then(|value| value.parse::<f64>().ok())
         .is_some_and(|value| value > 0.0);
-    let track = if has_hole { '·' } else { '░' };
+    let track = if has_hole {
+        glyphs.charts.track_dot.as_ref()
+    } else {
+        glyphs.charts.track_shade.as_ref()
+    };
     let mut out = Output::new(limit);
     for (index, ((name, value), stats)) in slices.iter().zip(&stats).enumerate() {
         let role = if highlight.is_some_and(|key| key == name || key.parse() == Ok(index)) {
@@ -490,7 +505,7 @@ fn pie(
             Role::Node
         };
         let share = (value.value / scale) / total;
-        let bar = block_bar(share.max(f64::MIN_POSITIVE), bar_width, track);
+        let bar = block_bar(share.max(f64::MIN_POSITIVE), bar_width, track, glyphs);
         out.measured_bar(name, stats, &bar, layout, role);
     }
     out.space();
@@ -512,7 +527,7 @@ struct Period {
     events: Vec<String>,
 }
 
-fn timeline(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
+fn timeline(args: &str, raw_lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     if !matches!(args, "" | "LR" | "TD") {
         return None;
     }
@@ -554,22 +569,29 @@ fn timeline(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
     if sections.iter().all(|section| section.entries.is_empty()) {
         return None;
     }
+    let bx = &glyphs.box_draw;
+    let period_lead = format!("{} ", glyphs.markers.score_filled);
+    let period_cont = format!("{} ", bx.v);
+    let last_prefix = format!("{}  {}{} ", bx.v, bx.bl, bx.h);
+    let mid_prefix = format!("{}  {}{} ", bx.v, bx.tee_left, bx.h);
+    let last_cont = format!("{}     ", bx.v);
+    let mid_cont = format!("{}  {}  ", bx.v, bx.v);
     let mut out = Output::new(limit);
     for section in sections {
         out.section(&section.title);
         if args != "TD"
-            && let Some(rows) = timeline_cards(&section.entries, limit)
+            && let Some(rows) = timeline_cards(&section.entries, limit, glyphs)
         {
             out.rows.extend(rows);
             continue;
         }
         for period in section.entries {
-            out.indented("● ", "│ ", &period.title, Role::Node);
+            out.indented(&period_lead, &period_cont, &period.title, Role::Node);
             let events_len = period.events.len();
             for (index, event) in period.events.into_iter().enumerate() {
                 let last = index + 1 == events_len;
-                let prefix = if last { "│  └─ " } else { "│  ├─ " };
-                let continuation = if last { "│     " } else { "│  │  " };
+                let prefix = if last { &last_prefix } else { &mid_prefix };
+                let continuation = if last { &last_cont } else { &mid_cont };
                 out.indented(prefix, continuation, &event, Role::Text);
             }
         }
@@ -577,7 +599,7 @@ fn timeline(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
     Some(out.finish(&title))
 }
 
-fn timeline_cards(periods: &[Period], limit: usize) -> Option<Rows> {
+fn timeline_cards(periods: &[Period], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     if periods.is_empty() || limit < 36 {
         return None;
     }
@@ -588,16 +610,17 @@ fn timeline_cards(periods: &[Period], limit: usize) -> Option<Rows> {
     }
     let slot = slot.min(35);
     let inner = slot - 5;
+    let bullet = format!("{} ", glyphs.punct.bullet);
     let cards: Vec<_> = periods
         .iter()
         .map(|period| {
             let mut lines = wrap_str(&period.title, Some(inner));
             if !period.events.is_empty() {
-                lines.push("──".to_owned());
+                lines.push(SEP_SOLID.to_owned());
             }
             for event in &period.events {
                 for (i, line) in wrap_str(event, Some(inner - 2)).into_iter().enumerate() {
-                    let prefix = if i == 0 { "• " } else { "  " };
+                    let prefix = if i == 0 { bullet.as_str() } else { "  " };
                     lines.push(format!("{prefix}{line}").trim_end().to_owned());
                 }
             }
@@ -608,9 +631,9 @@ fn timeline_cards(periods: &[Period], limit: usize) -> Option<Rows> {
     let mut canvas = Canvas::new(count * slot - 1, height + 2, limit).ok()?;
     for (index, mut lines) in cards.into_iter().enumerate() {
         lines.resize(height, String::new());
-        canvas.rectangle((index * slot, 0), slot - 1, &lines, Shape::Round);
+        canvas.rectangle((index * slot, 0), slot - 1, &lines, Shape::Round, glyphs);
     }
-    Some(canvas.finish())
+    Some(canvas.finish(glyphs))
 }
 
 struct JourneyTask {
@@ -619,7 +642,7 @@ struct JourneyTask {
     actors: Vec<String>,
 }
 
-fn journey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
+fn journey(raw_lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     let mut title = String::new();
     let mut sections = vec![Section::<JourneyTask> {
         title: String::new(),
@@ -663,8 +686,8 @@ fn journey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
         for task in section.entries {
             let meter = format!(
                 "{}{} {}/5",
-                "●".repeat(task.score),
-                "○".repeat(5 - task.score),
+                glyphs.markers.score_filled.repeat(task.score),
+                glyphs.markers.score_empty.repeat(5 - task.score),
                 task.score
             );
             let pills: Vec<_> = task
@@ -718,11 +741,11 @@ impl AxisEnds {
         }
     }
 
-    fn draw(&self, out: &mut Output, axis: &str) {
-        let ends = self
-            .high
-            .as_ref()
-            .map_or_else(|| self.low.clone(), |high| format!("{} → {high}", self.low));
+    fn draw(&self, out: &mut Output, axis: &str, glyphs: &DiagramGlyphs) {
+        let ends = self.high.as_ref().map_or_else(
+            || self.low.clone(),
+            |high| format!("{} {} {high}", self.low, glyphs.arrows.thin_right),
+        );
         out.indented(axis, "   ", &ends, Role::Muted);
     }
 }
@@ -734,7 +757,7 @@ struct QuadrantPoint<'a> {
     y: Number<'a>,
 }
 
-fn quadrant(raw_lines: &[&str], limit: usize) -> Option<Rows> {
+fn quadrant(raw_lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     let mut title = String::new();
     let mut x_axis = None;
     let mut y_axis = None;
@@ -783,14 +806,14 @@ fn quadrant(raw_lines: &[&str], limit: usize) -> Option<Rows> {
 
     let mut out = Output::new(limit);
     if let Some(axis) = &y_axis {
-        axis.draw(&mut out, "Y  ");
+        axis.draw(&mut out, "Y  ", glyphs);
     }
     if limit >= 48 {
         let (rows, overlaps, keyed_quadrants) =
-            quadrant_plot(&quadrants, &points, &classes, limit)?;
+            quadrant_plot(&quadrants, &points, &classes, limit, glyphs)?;
         out.rows.extend(rows);
         if let Some(axis) = &x_axis {
-            axis.draw(&mut out, "X  ");
+            axis.draw(&mut out, "X  ", glyphs);
         }
         if keyed_quadrants {
             out.space();
@@ -800,12 +823,17 @@ fn quadrant(raw_lines: &[&str], limit: usize) -> Option<Rows> {
         }
         if !points.is_empty() {
             out.space();
+            let coll = &glyphs.markers.quadrant_collision;
             if overlaps.iter().any(|&overlap| overlap) {
-                out.line("◎  Points share a cell", Role::Muted);
+                out.line(&format!("{coll}  Points share a cell"), Role::Muted);
             }
             for (index, point) in points.iter().enumerate() {
-                let suffix = if overlaps[index] { "  ◎" } else { "" };
-                let prefix = format!("{}  ", quadrant_marker(index));
+                let suffix = if overlaps[index] {
+                    format!("  {coll}")
+                } else {
+                    String::new()
+                };
+                let prefix = format!("{}  ", quadrant_marker(index, glyphs));
                 out.indented(
                     &prefix,
                     "    ",
@@ -816,8 +844,9 @@ fn quadrant(raw_lines: &[&str], limit: usize) -> Option<Rows> {
         }
     } else {
         if let Some(axis) = &x_axis {
-            axis.draw(&mut out, "X  ");
+            axis.draw(&mut out, "X  ", glyphs);
         }
+        let bullet = format!("{} ", glyphs.punct.bullet);
         for (index, name) in quadrants.iter().enumerate() {
             out.section(&format!("{}  {name}", index + 1));
             for point in points
@@ -825,7 +854,7 @@ fn quadrant(raw_lines: &[&str], limit: usize) -> Option<Rows> {
                 .filter(|point| quadrant_index(point.x.value, point.y.value) == index)
             {
                 out.indented(
-                    "• ",
+                    &bullet,
                     "  ",
                     &format!("{}  [{}, {}]", point.name, point.x.raw, point.y.raw),
                     Role::Text,
@@ -845,11 +874,14 @@ fn quadrant_index(x: f64, y: f64) -> usize {
     }
 }
 
-fn quadrant_marker(index: usize) -> String {
-    "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        .chars()
-        .nth(index)
-        .map_or_else(|| format!("◆[{}]", index + 1), |mark| mark.to_string())
+fn quadrant_marker(index: usize, glyphs: &DiagramGlyphs) -> String {
+    glyphs
+        .markers
+        .quadrant_point(index)
+        .map_or_else(
+            || format!("{}[{}]", glyphs.markers.quadrant_fallback, index + 1),
+            Cow::into_owned,
+        )
 }
 
 fn quadrant_plot(
@@ -857,6 +889,7 @@ fn quadrant_plot(
     points: &[QuadrantPoint<'_>],
     classes: &HashMap<&str, usize>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<(Rows, Vec<bool>, bool)> {
     let width = limit.min(101) | 1;
     let width = width.min(if limit % 2 == 0 { limit - 1 } else { limit });
@@ -891,14 +924,18 @@ fn quadrant_plot(
 
     let mut occupied = HashMap::new();
     let mut overlaps = vec![false; points.len()];
+    // Reserve 1-column right margin inside each half (max x = middle_x - 2 / width - 3)
+    // so scatter markers (especially non-Mono Nerd Font circles) never touch vertical borders.
+    let half_span = middle_x.saturating_sub(3);
     for (index, point) in points.iter().enumerate() {
         let right = point.x.value >= 0.5;
         let upper = point.y.value >= 0.5;
-        let x = 1 + (point.x.value * 2.0 % 1.0 * (middle_x - 2) as f64).round() as usize;
-        let x = if point.x.value == 1.0 {
-            width - 2
+        let x = if right {
+            let local_x = ((point.x.value - 0.5) * 2.0).clamp(0.0, 1.0);
+            middle_x + 1 + (local_x * half_span as f64).round() as usize
         } else {
-            x + if right { middle_x } else { 0 }
+            let local_x = (point.x.value * 2.0).clamp(0.0, 1.0);
+            1 + (local_x * half_span as f64).round() as usize
         };
         let local_y = if upper {
             (point.y.value - 0.5) * 2.0
@@ -912,14 +949,13 @@ fn quadrant_plot(
         if let Some(&first) = occupied.get(&position) {
             overlaps[first] = true;
             overlaps[index] = true;
-            canvas.label(position, "◎", Role::Node);
+            canvas.label(position, &glyphs.markers.quadrant_collision, Role::Node);
         } else {
             occupied.insert(position, index);
-            let mark = if index < 46 {
-                quadrant_marker(index)
-            } else {
-                "◆".into()
-            };
+            let mark = glyphs
+                .markers
+                .quadrant_point(index)
+                .unwrap_or_else(|| Cow::Borrowed(glyphs.markers.quadrant_fallback.as_ref()));
             let role = point
                 .class
                 .and_then(|class| classes.get(class))
@@ -927,7 +963,7 @@ fn quadrant_plot(
             canvas.label(position, &mark, role);
         }
     }
-    Some((canvas.finish(), overlaps, keyed_quadrants))
+    Some((canvas.finish(glyphs), overlaps, keyed_quadrants))
 }
 
 enum CsvEnd {
@@ -973,7 +1009,7 @@ struct Flow {
     raw: String,
 }
 
-fn sankey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
+fn sankey(raw_lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     // Scan the joined input so a quoted CSV field can contain a line break.
     let input = raw_lines.join("\n").replace("\r\n", "\n");
     let mut rest = input.as_str();
@@ -1017,6 +1053,7 @@ fn sankey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
         .map(|(_, group)| group.iter().map(|flow| flow.value / scale).sum())
         .collect();
     let total: f64 = sub_totals.iter().sum();
+    let flow_arrow = format!("{h}{h}{r}", h = glyphs.box_draw.h, r = glyphs.arrows.right);
     let mut out = Output::new(limit);
     for ((source, flows), subtotal) in groups.into_iter().zip(sub_totals) {
         let source = text::safe(&source).replace('\t', " ");
@@ -1026,7 +1063,7 @@ fn sankey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
             .into_iter()
             .map(|flow| {
                 let share = ((flow.value / scale) / total).max(f64::MIN_POSITIVE);
-                let arrow = format!("{source} ──▶ {}", flow.target);
+                let arrow = format!("{source} {flow_arrow} {}", flow.target);
                 let value = format!("{} ({:.1}%)", flow.raw, share * 100.0);
                 (arrow, value, share)
             })
@@ -1047,7 +1084,7 @@ fn sankey(raw_lines: &[&str], limit: usize) -> Option<Rows> {
             stack: limit < 44,
         };
         for (arrow, value, share) in entries {
-            let bar = block_bar(share, bar_width, '░');
+            let bar = block_bar(share, bar_width, &glyphs.charts.track_shade, glyphs);
             out.measured_bar(&arrow, &value, &bar, layout, Role::Edge);
         }
         out.line(
@@ -1083,7 +1120,12 @@ impl<'a> NamedId<'a> {
     }
 }
 
-fn radar(raw_lines: &[&str], config: &HashMap<String, String>, limit: usize) -> Option<Rows> {
+fn radar(
+    raw_lines: &[&str],
+    config: &HashMap<String, String>,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Option<Rows> {
     let mut title = String::new();
     let mut axes = Vec::new();
     let mut curves = Vec::new();
@@ -1186,38 +1228,45 @@ fn radar(raw_lines: &[&str], config: &HashMap<String, String>, limit: usize) -> 
             .unwrap_or(0),
         stack: limit < 36,
     };
-    let tick = if graticule == "polygon" { '┆' } else { '·' };
+    let tick = if graticule == "polygon" {
+        glyphs.box_draw.dash_v.as_ref()
+    } else {
+        glyphs.charts.track_dot.as_ref()
+    };
+    let shade = glyphs.charts.track_shade.as_ref();
     out.line(
-        &format!("Scale  {} → {}", short_number(min), short_number(max)),
+        &format!(
+            "Scale  {} {} {}",
+            short_number(min),
+            glyphs.arrows.thin_right,
+            short_number(max)
+        ),
         Role::Muted,
     );
     for (axis, data) in axes.iter().zip(values_by_axis) {
         out.section(&axis.name);
         if data.is_empty() {
-            out.line("— No values", Role::Muted);
+            out.line(&format!("{} No values", glyphs.punct.em_dash), Role::Muted);
         }
         for (index, value) in data {
             let series = &curves[index].0.name;
-            let mut bar = block_bar(fraction(value.value, min, max), bar_width, '░');
-            if min == max && value.value > 0.0 {
-                bar = block_bar(1.0, bar_width, '░');
-            }
+            let ratio = if min == max && value.value > 0.0 {
+                1.0
+            } else {
+                fraction(value.value, min, max)
+            };
+            let mut cells = block_bar_cells(ratio, bar_width, shade, glyphs);
             let visible_ticks = ticks.min(bar_width);
-            bar = bar
-                .chars()
-                .enumerate()
-                .map(|(position, ch)| {
-                    let position = position + 1;
-                    if ch == '░'
-                        && position * visible_ticks / bar_width
-                            != (position - 1) * visible_ticks / bar_width
-                    {
-                        tick
-                    } else {
-                        ch
-                    }
-                })
-                .collect();
+            for (position, cell) in cells.iter_mut().enumerate() {
+                let position = position + 1;
+                if *cell == shade
+                    && position * visible_ticks / bar_width
+                        != (position - 1) * visible_ticks / bar_width
+                {
+                    *cell = tick;
+                }
+            }
+            let bar = cells.concat();
             out.measured_bar(series, value.raw, &bar, layout, series_role(index));
         }
     }
@@ -1332,7 +1381,7 @@ struct XyChart<'a> {
     max: f64,
 }
 
-fn xy_chart(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
+fn xy_chart(args: &str, raw_lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
     if !matches!(args, "" | "horizontal" | "vertical") {
         return None;
     }
@@ -1417,8 +1466,8 @@ fn xy_chart(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
 
     let mut out = Output::new(limit);
     if args == "horizontal" {
-        chart.horizontal(&mut out);
-    } else if let Some((rows, collisions)) = chart.vertical(limit) {
+        chart.horizontal(&mut out, glyphs);
+    } else if let Some((rows, collisions)) = chart.vertical(limit, glyphs) {
         if !chart.y.title.is_empty() {
             out.indented("Y  ", "   ", &chart.y.title, Role::Muted);
         }
@@ -1426,27 +1475,29 @@ fn xy_chart(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
         if !chart.x.title.is_empty() {
             out.indented("X  ", "   ", &chart.x.title, Role::Muted);
         }
+        let coll = &glyphs.markers.xy_collision;
         if !collisions.is_empty() {
-            out.line("✦  Line points share a cell", Role::Muted);
+            out.line(&format!("{coll}  Line points share a cell"), Role::Muted);
         }
+        let coll_prefix = format!("{coll} ");
         for (series_index, series) in chart.series.iter().enumerate() {
             for (index, value) in series.values.iter().enumerate() {
                 let collision = collisions.contains(&(series_index, index));
                 let outside = !(chart.min..=chart.max).contains(&value.number.value);
                 if collision || outside || !value.annotation.is_empty() {
-                    let marker = if collision { "✦ " } else { "" };
+                    let marker = if collision { coll_prefix.as_str() } else { "" };
                     let description = chart.describe_value(index, value);
                     out.indented(
                         marker,
                         "  ",
-                        &format!("{} · {description}", series.name),
+                        &format!("{} {} {description}", series.name, glyphs.punct.mid_dot),
                         series_role(series_index),
                     );
                 }
             }
         }
     } else {
-        chart.axes(&mut out);
+        chart.axes(&mut out, glyphs);
         for (index, series) in chart.series.iter().enumerate() {
             out.section(&series.name);
             for (category, value) in series.values.iter().enumerate() {
@@ -1466,7 +1517,7 @@ fn xy_chart(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
         } else {
             "line"
         };
-        let mark = xy_marker(series.kind, index);
+        let mark = xy_marker(series.kind, index, glyphs);
         out.indented(
             &format!("{mark}  "),
             "   ",
@@ -1477,22 +1528,23 @@ fn xy_chart(args: &str, raw_lines: &[&str], limit: usize) -> Option<Rows> {
     Some(out.finish(&title))
 }
 
-fn xy_marker(kind: SeriesKind, index: usize) -> char {
+fn xy_marker(kind: SeriesKind, index: usize, glyphs: &DiagramGlyphs) -> &str {
     match kind {
-        SeriesKind::Bar => ['█', '▓', '▒', '▇', '▆', '▅', '▃', '▂', '▁'][index % 9],
-        SeriesKind::Line => ['●', '◆', '▲', '◇', '○', '△', '■', '□', '◈'][index % 9],
+        SeriesKind::Bar => glyphs.charts.bar_fills[index % 9].as_ref(),
+        SeriesKind::Line => glyphs.markers.xy_series[index % 9].as_ref(),
     }
 }
 
 impl XyChart<'_> {
-    fn axes(&self, out: &mut Output) {
+    fn axes(&self, out: &mut Output, glyphs: &DiagramGlyphs) {
         if !self.x.title.is_empty() {
             out.indented("X  ", "   ", &self.x.title, Role::Muted);
         }
         let axis = format!(
-            "{}  {} → {}",
+            "{}  {} {} {}",
             self.y.title,
             short_number(self.min),
+            glyphs.arrows.thin_right,
             short_number(self.max)
         );
         out.indented("Y  ", "   ", axis.trim_start(), Role::Muted);
@@ -1507,8 +1559,8 @@ impl XyChart<'_> {
         }
     }
 
-    fn horizontal(&self, out: &mut Output) {
-        self.axes(out);
+    fn horizontal(&self, out: &mut Output, glyphs: &DiagramGlyphs) {
+        self.axes(out, glyphs);
         let bar_width = (out.limit / 3).clamp(7, 53);
         let layout = BarLayout {
             width: bar_width,
@@ -1533,12 +1585,12 @@ impl XyChart<'_> {
         let baseline = column(0.0);
         for (index, series) in self.series.iter().enumerate() {
             out.section(&series.name);
-            let mark = xy_marker(series.kind, index);
+            let mark = xy_marker(series.kind, index, glyphs);
             let role = series_role(index);
             for (category, value) in series.values.iter().enumerate() {
                 let position = column(value.number.value);
-                let mut bar = vec!['░'; bar_width];
-                bar[baseline] = '│';
+                let mut bar = vec![glyphs.charts.track_shade.as_ref(); bar_width];
+                bar[baseline] = glyphs.box_draw.v.as_ref();
                 if series.kind == SeriesKind::Bar {
                     let range = if position < baseline {
                         position..baseline
@@ -1548,15 +1600,15 @@ impl XyChart<'_> {
                     bar[range].fill(mark);
                     if position == baseline && value.number.value != 0.0 {
                         bar[baseline] = if value.number.value < 0.0 {
-                            '▏'
+                            glyphs.charts.xy_neg_tick.as_ref()
                         } else {
-                            '▌'
+                            glyphs.charts.xy_pos_tick.as_ref()
                         };
                     }
                 } else {
                     bar[position] = mark;
                 }
-                let bar: String = bar.into_iter().collect();
+                let bar = bar.concat();
                 let exact = if value.annotation.is_empty() {
                     value.number.raw.to_owned()
                 } else {
@@ -1567,7 +1619,11 @@ impl XyChart<'_> {
         }
     }
 
-    fn vertical(&self, limit: usize) -> Option<(Rows, HashSet<(usize, usize)>)> {
+    fn vertical(
+        &self,
+        limit: usize,
+        glyphs: &DiagramGlyphs,
+    ) -> Option<(Rows, HashSet<(usize, usize)>)> {
         if limit < 46 || self.series.len() > 9 {
             return None;
         }
@@ -1623,14 +1679,14 @@ impl XyChart<'_> {
         let mut bar_index = 0;
         for (index, series) in self.series.iter().enumerate() {
             if series.kind == SeriesKind::Bar {
-                let mark = xy_marker(SeriesKind::Bar, index).to_string();
+                let mark = xy_marker(SeriesKind::Bar, index, glyphs);
                 let role = series_role(index);
                 for (category, value) in series.values.iter().enumerate() {
                     let row = position(value.number.value);
                     let x = center(category) - bar_count / 2 + bar_index;
                     for y in row.min(baseline)..=row.max(baseline) {
                         if y != baseline || value.number.value != 0.0 && row == baseline {
-                            canvas.label((x, y), &mark, role);
+                            canvas.label((x, y), mark, role);
                         }
                     }
                 }
@@ -1643,26 +1699,28 @@ impl XyChart<'_> {
             if series.kind != SeriesKind::Line {
                 continue;
             }
-            let mark = xy_marker(SeriesKind::Line, index).to_string();
+            let mark = xy_marker(SeriesKind::Line, index, glyphs);
             let role = series_role(index);
             let mut previous = None;
             for (category, value) in series.values.iter().enumerate() {
                 let point = (center(category), position(value.number.value));
                 if let Some((previous_x, previous_y)) = previous {
                     let (x, y) = point;
-                    let ch = match y.cmp(&previous_y) {
-                        std::cmp::Ordering::Less => "╱",
-                        std::cmp::Ordering::Equal => "─",
-                        std::cmp::Ordering::Greater => "╲",
+                    let ch: &str = match y.cmp(&previous_y) {
+                        std::cmp::Ordering::Less => &glyphs.box_draw.diag_up,
+                        std::cmp::Ordering::Equal => &glyphs.box_draw.h,
+                        std::cmp::Ordering::Greater => &glyphs.box_draw.diag_down,
                     };
                     for column in previous_x + 1..x {
                         let ratio = (column - previous_x) as f64 / (x - previous_x) as f64;
                         let row = interpolate(previous_y as f64, y as f64, ratio).round() as usize;
                         if let Some(cell) = canvas.cell((column, row)) {
                             if cell.text.is_empty()
-                                || cell.text == "█"
-                                || cell.text == "▓"
-                                || cell.text == "▒"
+                                || glyphs
+                                    .charts
+                                    .bar_fills
+                                    .iter()
+                                    .any(|fill| cell.text == fill.as_ref())
                             {
                                 canvas.label((column, row), ch, role);
                             }
@@ -1672,10 +1730,10 @@ impl XyChart<'_> {
                 if let Some(&first) = occupied.get(&point) {
                     collisions.insert(first);
                     collisions.insert((index, category));
-                    canvas.label(point, "✦", Role::Node);
+                    canvas.label(point, &glyphs.markers.xy_collision, Role::Node);
                 } else {
                     occupied.insert(point, (index, category));
-                    canvas.label(point, &mark, role);
+                    canvas.label(point, mark, role);
                 }
                 previous = Some(point);
             }
@@ -1686,7 +1744,7 @@ impl XyChart<'_> {
                 canvas.label((x, height + line + 1), label, Role::Text);
             }
         }
-        Some((canvas.finish(), collisions))
+        Some((canvas.finish(glyphs), collisions))
     }
 }
 
@@ -2228,34 +2286,40 @@ impl TaskTags {
         true
     }
 
-    fn symbols(&self) -> String {
+    fn is_plain(&self) -> bool {
+        !self.critical && !self.done && !self.active && !self.milestone && !self.vertical
+    }
+
+    fn symbols(&self, glyphs: &DiagramGlyphs) -> String {
+        let m = &glyphs.markers;
         let mut symbols = String::new();
         for (set, icon) in [
-            (self.critical, '!'),
-            (self.done, '✓'),
-            (self.active, '▶'),
-            (self.milestone, '◆'),
-            (self.vertical, '┆'),
+            (self.critical, m.gantt_crit.as_ref()),
+            (self.done, m.gantt_done.as_ref()),
+            (self.active, m.gantt_active.as_ref()),
+            (self.milestone, m.gantt_milestone.as_ref()),
+            (self.vertical, m.gantt_vert.as_ref()),
         ] {
             if set {
-                symbols.push(icon);
+                symbols.push_str(icon);
             }
         }
         if symbols.is_empty() {
-            symbols.push('·');
+            symbols.push_str(&glyphs.punct.mid_dot);
         }
         symbols
     }
 
-    fn bar(&self) -> char {
+    fn bar<'a>(&self, glyphs: &'a DiagramGlyphs) -> &'a str {
+        let c = &glyphs.charts;
         if self.critical {
-            '╋'
+            &c.gantt_bar_crit
         } else if self.done {
-            '▓'
+            &c.gantt_bar_done
         } else if self.active {
-            '█'
+            &c.gantt_bar_active
         } else {
-            '━'
+            &c.gantt_bar_normal
         }
     }
 
@@ -2347,7 +2411,12 @@ struct Gantt<'a> {
     includes: Vec<&'a str>,
 }
 
-fn gantt<'a>(raw_lines: &'a [&'a str], config: &'a HashMap<String, String>, limit: usize) -> Chart {
+fn gantt<'a>(
+    raw_lines: &'a [&'a str],
+    config: &'a HashMap<String, String>,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Chart {
     let mut chart = Gantt {
         title: String::new(),
         sections: vec![String::new()],
@@ -2412,7 +2481,7 @@ fn gantt<'a>(raw_lines: &'a [&'a str], config: &'a HashMap<String, String>, limi
     let excludes = CalendarRules::parse(&chart.excludes, chart.date_format, chart.weekend)?;
     let calendar = Calendar::new(includes, excludes);
     let times = chart.resolve(&calendar)?;
-    Ok(chart.draw(&times, limit))
+    Ok(chart.draw(&times, limit, glyphs))
 }
 
 impl Gantt<'_> {
@@ -2527,7 +2596,9 @@ impl Gantt<'_> {
         Ok(times)
     }
 
-    fn draw(&self, times: &[i64], limit: usize) -> Rows {
+    fn draw(&self, times: &[i64], limit: usize, glyphs: &DiagramGlyphs) -> Rows {
+        let bx = &glyphs.box_draw;
+        let m = &glyphs.markers;
         let min = times.iter().copied().min().unwrap_or(0);
         let max = times.iter().copied().max().unwrap_or(min);
         let today = self
@@ -2542,25 +2613,26 @@ impl Gantt<'_> {
         let mut out = Output::new(limit);
         let mut current_section = None;
         if limit < 54 {
+            let arrow_prefix = format!("{} ", glyphs.arrows.thin_right);
             for (task, range) in self.tasks.iter().zip(times.chunks_exact(2)) {
                 if current_section != Some(task.section) {
                     out.section(&self.sections[task.section]);
                     current_section = Some(task.section);
                 }
                 out.indented(
-                    &format!("{} ", task.tags.symbols()),
+                    &format!("{} ", task.tags.symbols(glyphs)),
                     "  ",
                     &task.title,
                     task.tags.role(),
                 );
                 let start = schedule_date(range[0]);
                 let end = schedule_date(range[1]);
-                let dates = format!("{start} → {end}");
+                let dates = format!("{start} {} {end}", glyphs.arrows.thin_right);
                 if text::width(&dates) + 2 <= limit {
                     out.indented("  ", "  ", &dates, Role::Muted);
                 } else {
                     out.indented("  ", "  ", &start, Role::Muted);
-                    out.indented("→ ", "  ", &end, Role::Muted);
+                    out.indented(&arrow_prefix, "  ", &end, Role::Muted);
                 }
                 if let Some(start) = task
                     .start
@@ -2579,7 +2651,7 @@ impl Gantt<'_> {
             let label_width = self
                 .tasks
                 .iter()
-                .map(|task| text::width(&task.title) + text::width(&task.tags.symbols()) + 1)
+                .map(|task| text::width(&task.title) + text::width(&task.tags.symbols(glyphs)) + 1)
                 .max()
                 .unwrap_or(0)
                 .clamp(10, limit / 2 - 2);
@@ -2589,25 +2661,22 @@ impl Gantt<'_> {
                     as usize
             };
             let today_column = today.map(column);
-            let (labels, mut ruler) = self.ruler(min, max, width, column);
-            let mut track = vec![' '; width];
+            let (labels, mut ruler) = self.ruler(min, max, width, column, glyphs);
+            let mut track = vec![" "; width];
             for (task, range) in self.tasks.iter().zip(times.chunks_exact(2)) {
                 if task.tags.vertical {
                     let x = column(range[0]);
-                    track[x] = '┆';
-                    ruler[x] = '┼';
+                    track[x] = bx.dash_v.as_ref();
+                    ruler[x] = bx.cross.as_ref();
                 }
             }
             if let Some(today) = today_column {
-                track[today] = '┆';
-                ruler[today] = '┼';
+                track[today] = bx.dash_v.as_ref();
+                ruler[today] = bx.cross.as_ref();
             }
             let prefix = " ".repeat(label_width + 2);
             out.line(&format!("{prefix}{labels}"), Role::Muted);
-            out.line(
-                &format!("{prefix}{}", ruler.iter().collect::<String>()),
-                Role::Guide,
-            );
+            out.line(&format!("{prefix}{}", ruler.concat()), Role::Guide);
             for (task, range) in self.tasks.iter().zip(times.chunks_exact(2)) {
                 if current_section != Some(task.section) {
                     if !self.sections[task.section].is_empty() {
@@ -2619,17 +2688,18 @@ impl Gantt<'_> {
                 let end = column(range[1]);
                 let mut bar = track.clone();
                 if task.tags.milestone {
-                    bar[column(range[0] + (range[1] - range[0]) / 2)] = '◆';
+                    bar[column(range[0] + (range[1] - range[0]) / 2)] = m.gantt_milestone.as_ref();
                 } else if task.tags.vertical {
-                    bar[start] = '┆';
+                    bar[start] = m.gantt_vert.as_ref();
                 } else {
-                    bar[start..end.max(start + 1)].fill(task.tags.bar());
+                    let fill = task.tags.bar(glyphs);
+                    bar[start..end.max(start + 1)].fill(fill);
                     if range[1] == max && end > start {
-                        bar[end] = task.tags.bar();
+                        bar[end] = fill;
                     }
                 }
-                let bar = bar.iter().collect::<String>();
-                let tags = task.tags.symbols();
+                let bar = bar.concat();
+                let tags = task.tags.symbols(glyphs);
                 let left = label_width - text::width(&tags) - 1;
                 for (index, line) in wrap_str(&task.title, Some(left)).into_iter().enumerate() {
                     if index == 0 {
@@ -2644,46 +2714,54 @@ impl Gantt<'_> {
                 }
             }
             if today.is_some() {
-                out.line("┼ Today", Role::Muted);
+                out.line(&format!("{} Today", bx.cross), Role::Muted);
             }
         }
         out.space();
         let mut legend = Vec::new();
         for (shown, item) in [
-            (self.tasks.iter().any(|task| task.tags.done), "✓ Done"),
-            (self.tasks.iter().any(|task| task.tags.active), "▶ Active"),
+            (
+                self.tasks.iter().any(|task| task.tags.done),
+                format!("{} Done", m.gantt_done),
+            ),
+            (
+                self.tasks.iter().any(|task| task.tags.active),
+                format!("{} Active", m.gantt_active),
+            ),
             (
                 self.tasks.iter().any(|task| task.tags.critical),
-                "! Critical",
+                format!("{} Critical", m.gantt_crit),
             ),
             (
                 self.tasks.iter().any(|task| task.tags.milestone),
-                "◆ Milestone",
+                format!("{} Milestone", m.gantt_milestone),
             ),
             (
                 self.tasks.iter().any(|task| task.tags.vertical),
-                "┆ Vertical",
+                format!("{} Vertical", m.gantt_vert),
             ),
             (
-                self.tasks.iter().any(|task| task.tags.symbols() == "·"),
-                "· Task",
+                self.tasks.iter().any(|task| task.tags.is_plain()),
+                format!("{} Task", glyphs.punct.mid_dot),
             ),
         ] {
             if shown {
                 legend.push(item);
             }
         }
-        out.packed("", legend, Role::Muted);
+        let legend_refs: Vec<&str> = legend.iter().map(String::as_str).collect();
+        out.packed("", legend_refs, Role::Muted);
         out.finish(&self.title)
     }
 
-    fn ruler(
+    fn ruler<'g>(
         &self,
         min: i64,
         max: i64,
         width: usize,
         column: impl Fn(i64) -> usize,
-    ) -> (String, Vec<char>) {
+        glyphs: &'g DiagramGlyphs,
+    ) -> (String, Vec<&'g str>) {
         let format = if self.axis_format.is_empty() {
             let span = max - min;
             if min == max && min.rem_euclid(DAY_MS) == 0 {
@@ -2755,14 +2833,14 @@ impl Gantt<'_> {
                 }
             }));
         }
-        let mut ruler = vec!['─'; width];
-        ruler[0] = '┬';
-        ruler[width - 1] = '┬';
+        let mut ruler = vec![glyphs.box_draw.h.as_ref(); width];
+        ruler[0] = glyphs.box_draw.tee_top.as_ref();
+        ruler[width - 1] = glyphs.box_draw.tee_top.as_ref();
         let mut label = text::clip(&start, width).to_owned();
         let right = width.saturating_sub(text::width(&end));
         for time in ticks.into_iter().filter(|time| (min..=max).contains(time)) {
             let x = column(time);
-            ruler[x] = '┬';
+            ruler[x] = glyphs.box_draw.tee_top.as_ref();
             let tick = format_date(time, format);
             let start = x.saturating_sub(text::width(&tick) / 2);
             if start > text::width(&label) && start + text::width(&tick) < right {

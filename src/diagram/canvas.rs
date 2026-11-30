@@ -4,6 +4,12 @@ use crate::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::glyphs::DiagramGlyphs;
+
+/// Internal box-compartment separator sentinels rendered via `DiagramBoxGlyphs`.
+pub(super) const SEP_SOLID: &str = "\x1e";
+pub(super) const SEP_DASHED: &str = "\x1f";
+
 pub(super) type Point = (usize, usize);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -40,7 +46,7 @@ impl Canvas {
             return Err("diagram too large".into());
         };
         if rows > 600 || len > 500_000 {
-            return Err(format!("diagram too large ({cols}×{rows})"));
+            return Err(format!("diagram too large ({cols}x{rows})"));
         }
         Ok(Self {
             cols,
@@ -146,16 +152,22 @@ impl Canvas {
         top: usize,
         bot: usize,
         title: &str,
+        glyphs: &DiagramGlyphs,
     ) {
         if right <= left + 2 || bot <= top + 1 {
             return;
         }
-        self.frame_cell((left, top), "╭", Role::Guide);
-        self.frame_cell((left + 1, top), "─", Role::Guide);
+        let bx = &glyphs.box_draw;
+        self.frame_cell((left, top), &bx.round_tl, Role::Guide);
+        self.frame_cell((left + 1, top), &bx.h, Role::Guide);
         let max_title = right.saturating_sub(left + 4);
         let title_str = if !title.is_empty() && max_title >= 3 {
             let clipped = if text::width(title) > max_title {
-                format!("{}…", text::clip(title, max_title.saturating_sub(1)))
+                format!(
+                    "{}{}",
+                    text::clip(title, max_title.saturating_sub(1)),
+                    glyphs.punct.ellipsis
+                )
             } else {
                 title.to_owned()
             };
@@ -168,18 +180,18 @@ impl Canvas {
             self.label((left + 2, top), &title_str, Role::Node);
         }
         for x in (left + 2 + title_w)..right {
-            self.frame_cell((x, top), "─", Role::Guide);
+            self.frame_cell((x, top), &bx.h, Role::Guide);
         }
-        self.frame_cell((right, top), "╮", Role::Guide);
+        self.frame_cell((right, top), &bx.round_tr, Role::Guide);
         for y in (top + 1)..bot {
-            self.frame_cell((left, y), "│", Role::Guide);
-            self.frame_cell((right, y), "│", Role::Guide);
+            self.frame_cell((left, y), &bx.v, Role::Guide);
+            self.frame_cell((right, y), &bx.v, Role::Guide);
         }
-        self.frame_cell((left, bot), "╰", Role::Guide);
+        self.frame_cell((left, bot), &bx.round_bl, Role::Guide);
         for x in (left + 1)..right {
-            self.frame_cell((x, bot), "─", Role::Guide);
+            self.frame_cell((x, bot), &bx.h, Role::Guide);
         }
-        self.frame_cell((right, bot), "╯", Role::Guide);
+        self.frame_cell((right, bot), &bx.round_br, Role::Guide);
     }
 
     pub(super) fn rectangle(
@@ -188,37 +200,27 @@ impl Canvas {
         width: usize,
         labels: &[String],
         shape: Shape,
+        glyphs: &DiagramGlyphs,
     ) {
         if width < 2 {
             return;
         }
-        let (tl, tr, bl, br, hch, vch_l, vch_r, sep_l, sep_r) = match shape {
-            Shape::Round => ('╭', '╮', '╰', '╯', '─', '│', '│', '├', '┤'),
-            Shape::Stadium => ('╭', '╮', '╰', '╯', '─', '(', ')', '├', '┤'),
-            Shape::Diamond => ('╒', '╕', '╘', '╛', '─', '│', '│', '├', '┤'),
-            Shape::Square => ('┌', '┐', '└', '┘', '─', '│', '│', '├', '┤'),
-            Shape::DoubleSquare => ('╔', '╗', '╚', '╝', '═', '║', '║', '╠', '╣'),
-            Shape::Cylinder => ('╭', '╮', '╰', '╯', '═', '│', '│', '├', '┤'),
-            Shape::Hexagon => ('╓', '╖', '╙', '╜', '─', '║', '║', '╟', '╢'),
-            Shape::Asymmetric => ('┌', '╮', '└', '╯', '─', '│', '│', '├', '┤'),
-            Shape::Note => ('┌', '┐', '└', '┘', '┄', '┆', '┆', '├', '┤'),
-        };
-        let bar: String = std::iter::repeat_n(hch, width - 2).collect();
-        let dash_bar: String = std::iter::repeat_n('┄', width - 2).collect();
-        let vl = vch_l.to_string();
-        let vr = vch_r.to_string();
+        let bx = &glyphs.box_draw;
+        let (tl, tr, bl, br, hch, vl, vr, sep_l, sep_r) = bx.shape_borders(shape);
+        let bar = hch.repeat(width - 2);
+        let dash_bar = bx.dash_h.repeat(width - 2);
         self.label((x, y), &format!("{tl}{bar}{tr}"), Role::Node);
         for (i, line) in labels.iter().enumerate() {
             let inner = y + i + 1;
-            if line == "──" {
+            if line == SEP_SOLID {
                 self.label((x, inner), &format!("{sep_l}{bar}{sep_r}"), Role::Node);
                 continue;
             }
-            if line == "┄┄" {
+            if line == SEP_DASHED {
                 self.label((x, inner), &format!("{sep_l}{dash_bar}{sep_r}"), Role::Guide);
                 continue;
             }
-            self.label((x, inner), &vl, Role::Node);
+            self.label((x, inner), vl, Role::Node);
             self.label(
                 (
                     x + 1 + (width - 2).saturating_sub(text::width(line)) / 2,
@@ -227,7 +229,7 @@ impl Canvas {
                 line,
                 Role::Text,
             );
-            self.label((x + width - 1, inner), &vr, Role::Node);
+            self.label((x + width - 1, inner), vr, Role::Node);
         }
         self.label(
             (x, y + labels.len() + 1),
@@ -236,13 +238,16 @@ impl Canvas {
         );
     }
 
-    pub(super) fn finish(self) -> Vec<Vec<Span>> {
-        let wires = [
-            " ", "│", "─", "└", "│", "│", "┌", "├", "─", "┘", "─", "┴", "┐", "┤", "┬", "┼",
-        ];
-        let thick_wires = [
-            " ", "┃", "━", "┗", "┃", "┃", "┏", "┣", "━", "┛", "━", "┻", "┓", "┫", "┳", "╋",
-        ];
+    pub(super) fn finish(self, glyphs: &DiagramGlyphs) -> Vec<Vec<Span>> {
+        self.finish_with_dash(glyphs, &glyphs.box_draw.dash_h)
+    }
+
+    pub(super) fn finish_with_dash(
+        self,
+        glyphs: &DiagramGlyphs,
+        dashed_h: &str,
+    ) -> Vec<Vec<Span>> {
+        let bx = &glyphs.box_draw;
         let mut rows: Vec<Vec<Span>> = self
             .cells
             .chunks(self.cols)
@@ -256,16 +261,16 @@ impl Canvas {
                         continue;
                     }
                     let (text, role) = if cell.text.is_empty() {
-                        let wire = if cell.edges > 0 && cell.thick_edges == cell.edges {
-                            thick_wires[cell.edges as usize]
+                        let wire: &str = if cell.edges > 0 && cell.thick_edges == cell.edges {
+                            bx.thick_wires[cell.edges as usize].as_ref()
                         } else if cell.edges > 0 && cell.dashed_edges == cell.edges {
                             match cell.edges {
-                                1 | 4 | 5 => "┆",
-                                2 | 8 | 10 => "┄",
-                                e => wires[e as usize],
+                                1 | 4 | 5 => bx.dash_v.as_ref(),
+                                2 | 8 | 10 => dashed_h,
+                                e => bx.wires[e as usize].as_ref(),
                             }
                         } else {
-                            wires[cell.edges as usize]
+                            bx.wires[cell.edges as usize].as_ref()
                         };
                         (wire, Role::Edge)
                     } else {

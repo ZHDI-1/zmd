@@ -10,7 +10,14 @@ use crate::{
     theme::Role,
 };
 
-use super::{canvas::Canvas, clean_label, prepend_title, valid_id};
+use super::{
+    canvas::Canvas,
+    clean_label,
+    glyphs::{
+        DiagramGlyphs, TREE_INPUT_BRANCH_CHARS, TREE_INPUT_STRIP_LEADING, TREE_INPUT_TRIM_BRANCH,
+    },
+    prepend_title, valid_id,
+};
 
 type Rows = Vec<Vec<Span>>;
 type Diagram = Result<Rows, String>;
@@ -21,31 +28,37 @@ pub(super) fn render(
     raw_lines: &[&str],
     config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<Diagram> {
     let rows = match name.to_ascii_lowercase().as_str() {
-        "mindmap" => hierarchy(raw_lines, TreeKind::Mindmap, limit),
-        "treeview-beta" | "treeview" => hierarchy(raw_lines, TreeKind::Files, limit),
-        "gitgraph" | "gitgraph:" => git_graph(header, raw_lines, config, limit),
-        "kanban" => kanban(raw_lines, limit),
-        "packet" | "packet-beta" => packet(raw_lines, config, limit),
-        "treemap-beta" | "treemap" => hierarchy(raw_lines, TreeKind::Treemap, limit),
-        "ishikawa-beta" | "ishikawa" => hierarchy(raw_lines, TreeKind::Fishbone, limit),
-        "venn-beta" | "venn" => venn(raw_lines, limit),
-        "cynefin-beta" | "cynefin" => cynefin(raw_lines, limit),
-        "railroad-beta" => railroad(raw_lines, Dialect::Ir, limit),
-        "railroad-ebnf-beta" => railroad(raw_lines, Dialect::Ebnf, limit),
-        "railroad-abnf-beta" => railroad(raw_lines, Dialect::Abnf, limit),
-        "railroad-peg-beta" => railroad(raw_lines, Dialect::Peg, limit),
+        "mindmap" => hierarchy(raw_lines, TreeKind::Mindmap, limit, glyphs),
+        "treeview-beta" | "treeview" => hierarchy(raw_lines, TreeKind::Files, limit, glyphs),
+        "gitgraph" | "gitgraph:" => git_graph(header, raw_lines, config, limit, glyphs),
+        "kanban" => kanban(raw_lines, limit, glyphs),
+        "packet" | "packet-beta" => packet(raw_lines, config, limit, glyphs),
+        "treemap-beta" | "treemap" => hierarchy(raw_lines, TreeKind::Treemap, limit, glyphs),
+        "ishikawa-beta" | "ishikawa" => hierarchy(raw_lines, TreeKind::Fishbone, limit, glyphs),
+        "venn-beta" | "venn" => venn(raw_lines, limit, glyphs),
+        "cynefin-beta" | "cynefin" => cynefin(raw_lines, limit, glyphs),
+        "railroad-beta" => railroad(raw_lines, Dialect::Ir, limit, glyphs),
+        "railroad-ebnf-beta" => railroad(raw_lines, Dialect::Ebnf, limit, glyphs),
+        "railroad-abnf-beta" => railroad(raw_lines, Dialect::Abnf, limit, glyphs),
+        "railroad-peg-beta" => railroad(raw_lines, Dialect::Peg, limit, glyphs),
         "info" => Ok(panel(
             "zmd Mermaid Renderer",
             wrap_spans(
                 &[Span::styled(
-                    "Target v11.17.2 · Pure-Text Unicode",
+                    format!(
+                        "Target v11.17.2 {} Pure-Text Unicode",
+                        glyphs.punct.mid_dot
+                    ),
                     Role::Text,
                 )],
                 limit.saturating_sub(4),
+                glyphs,
             ),
             limit.clamp(8, 40),
+            glyphs,
         )),
         _ => return None,
     };
@@ -56,7 +69,7 @@ pub(super) fn render(
                 if row.iter().any(|span| span.text.contains(['\n', '\t']))
                     || row_width(&row) > limit
                 {
-                    wrap_spans(&row, limit)
+                    wrap_spans(&row, limit, glyphs)
                 } else {
                     vec![row]
                 }
@@ -83,20 +96,21 @@ fn trim_row(row: &mut Vec<Span>) {
     }
 }
 
-fn wrap_spans(spans: &[Span], width: usize) -> Rows {
+fn wrap_spans(spans: &[Span], width: usize, glyphs: &DiagramGlyphs) -> Rows {
     let width = width.max(1);
-    let mut glyphs = text::glyphs(spans, false);
-    for glyph in &mut glyphs {
+    let fallback = glyphs.punct.fallback_char.as_ref();
+    let mut cells = text::glyphs(spans, false);
+    for glyph in &mut cells {
         if glyph.width() > width {
-            glyph.text = "�".into();
+            glyph.text = fallback.into();
             glyph.set_width(1);
         }
     }
-    text::wrap(&glyphs, width)
+    text::wrap(&cells, width)
         .into_iter()
         .map(|range| {
             let mut row: Vec<Span> = Vec::new();
-            for glyph in &glyphs[range] {
+            for glyph in &cells[range] {
                 if let Some(last) = row.last_mut().filter(|span| span.style == glyph.style) {
                     last.text.push_str(&glyph.text);
                 } else {
@@ -113,9 +127,16 @@ fn wrap_spans(spans: &[Span], width: usize) -> Rows {
         .collect()
 }
 
-fn hanging(rows: &mut Rows, first: Vec<Span>, next: Vec<Span>, body: &[Span], limit: usize) {
+fn hanging(
+    rows: &mut Rows,
+    first: Vec<Span>,
+    next: Vec<Span>,
+    body: &[Span],
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) {
     let available = limit.saturating_sub(row_width(&first).max(row_width(&next)));
-    for (index, line) in wrap_spans(body, available).into_iter().enumerate() {
+    for (index, line) in wrap_spans(body, available, glyphs).into_iter().enumerate() {
         let mut row = if index == 0 {
             first.clone()
         } else {
@@ -227,31 +248,40 @@ fn invalid(line: usize, message: &str) -> String {
     format!("line {}: {message}", line + 2)
 }
 
-fn panel(heading: &str, body: Rows, width: usize) -> Rows {
+fn panel(heading: &str, body: Rows, width: usize, glyphs: &DiagramGlyphs) -> Rows {
+    let bx = &glyphs.box_draw;
     let inside = width - 4;
+    let bar = bx.h.repeat(width - 2);
     let mut rows = vec![vec![Span::styled(
-        format!("╭{}╮", "─".repeat(width - 2)),
+        format!("{}{bar}{}", bx.round_tl, bx.round_tr),
         Role::Guide,
     )]];
     let mut heading_span = Span::styled(heading, Role::Node);
     heading_span.style.bold = true;
     let frame = |row: Vec<Span>| {
         let pad = inside.saturating_sub(row_width(&row));
-        let mut framed = vec![Span::styled("│ ", Role::Guide)];
+        let mut framed = vec![Span::styled(format!("{} ", bx.v), Role::Guide)];
         framed.extend(row);
-        framed.push(Span::styled(format!("{} │", " ".repeat(pad)), Role::Guide));
+        framed.push(Span::styled(
+            format!("{} {}", " ".repeat(pad), bx.v),
+            Role::Guide,
+        ));
         framed
     };
-    rows.extend(wrap_spans(&[heading_span], inside).into_iter().map(frame));
+    rows.extend(
+        wrap_spans(&[heading_span], inside, glyphs)
+            .into_iter()
+            .map(frame),
+    );
     if !body.is_empty() {
         rows.push(vec![Span::styled(
-            format!("├{}┤", "─".repeat(width - 2)),
+            format!("{}{bar}{}", bx.tee_left, bx.tee_right),
             Role::Guide,
         )]);
         rows.extend(body.into_iter().map(frame));
     }
     rows.push(vec![Span::styled(
-        format!("╰{}╯", "─".repeat(width - 2)),
+        format!("{}{bar}{}", bx.round_bl, bx.round_br),
         Role::Guide,
     )]);
     rows
@@ -286,6 +316,38 @@ enum TreeKind {
     Fishbone,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TreeMarker {
+    #[default]
+    None,
+    MindmapRoot,
+    MindmapBang,
+    MindmapHex,
+    MindmapCircle,
+    MindmapSquare,
+    MindmapCloud,
+    MindmapDefault,
+    Folder,
+    File,
+}
+
+impl TreeMarker {
+    fn render(self, glyphs: &DiagramGlyphs) -> &str {
+        match self {
+            Self::None => "",
+            Self::MindmapRoot => &glyphs.markers.mindmap_root,
+            Self::MindmapBang => &glyphs.markers.mindmap_bang,
+            Self::MindmapHex => &glyphs.markers.mindmap_hex,
+            Self::MindmapCircle => &glyphs.markers.mindmap_circle,
+            Self::MindmapSquare => &glyphs.markers.mindmap_square,
+            Self::MindmapCloud => &glyphs.markers.mindmap_cloud,
+            Self::MindmapDefault => &glyphs.punct.bullet,
+            Self::Folder => &glyphs.badges.folder,
+            Self::File => &glyphs.badges.file,
+        }
+    }
+}
+
 #[derive(Default)]
 struct TreeNode {
     indent: usize,
@@ -294,7 +356,7 @@ struct TreeNode {
     last: bool,
     label: Vec<Span>,
     description: String,
-    marker: &'static str,
+    marker: TreeMarker,
     icon: Option<String>,
     class: Option<String>,
     weight: Option<String>,
@@ -480,11 +542,11 @@ fn indent(line: &str) -> usize {
 
 fn tree_input(line: &str, kind: TreeKind) -> Option<(usize, &str)> {
     if kind == TreeKind::Files {
-        let prefix = line.trim_start_matches([' ', '\t', '│']);
-        if let Some(branch) = prefix.strip_prefix(['├', '└', '┌']) {
+        let prefix = line.trim_start_matches(TREE_INPUT_STRIP_LEADING);
+        if let Some(branch) = prefix.strip_prefix(TREE_INPUT_BRANCH_CHARS) {
             return Some((
                 text::width(&line[..line.len() - prefix.len()]),
-                branch.trim_start_matches(['─', ' ', '\t']),
+                branch.trim_start_matches(TREE_INPUT_TRIM_BRANCH),
             ));
         }
         if prefix.is_empty() {
@@ -533,15 +595,15 @@ fn inline_attributes(input: &str, files: bool) -> (&str, &str) {
     })
 }
 
-fn mind_shape(input: &str) -> (&str, &'static str, &str) {
+fn mind_shape(input: &str) -> (&str, TreeMarker, &str) {
     let (body, attrs) = inline_attributes(input, false);
     for (open, close, marker) in [
-        ("((", "))", "◎"),
-        ("))", "((", "✦"),
-        ("{{", "}}", "⬡"),
-        ("(", ")", "○"),
-        ("[", "]", "□"),
-        (")", "(", "☁"),
+        ("((", "))", TreeMarker::MindmapRoot),
+        ("))", "((", TreeMarker::MindmapBang),
+        ("{{", "}}", TreeMarker::MindmapHex),
+        ("(", ")", TreeMarker::MindmapCircle),
+        ("[", "]", TreeMarker::MindmapSquare),
+        (")", "(", TreeMarker::MindmapCloud),
     ] {
         if let Some((id, rest)) = body.split_once(open)
             && valid_id(id.trim())
@@ -550,7 +612,7 @@ fn mind_shape(input: &str) -> (&str, &'static str, &str) {
             return (label, marker, attrs);
         }
     }
-    (body, "•", attrs)
+    (body, TreeMarker::MindmapDefault, attrs)
 }
 
 fn class_definition(line: &str) -> Option<(&str, Role)> {
@@ -581,7 +643,7 @@ fn class_definition(line: &str) -> Option<(&str, Role)> {
     Some((name, code.map_or(Role::Node, Role::Syntax)))
 }
 
-fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize) -> Diagram {
+fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut nodes: Vec<TreeNode> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut previous_siblings: Vec<usize> = Vec::new();
@@ -662,8 +724,8 @@ fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize) -> Diagram {
             TreeKind::Mindmap => {
                 let (label, marker, attrs) = mind_shape(line);
                 node.label = mind_label(label);
-                node.marker = if parent.is_none() && marker == "•" {
-                    "◎"
+                node.marker = if parent.is_none() && marker == TreeMarker::MindmapDefault {
+                    TreeMarker::MindmapRoot
                 } else {
                     marker
                 };
@@ -678,21 +740,25 @@ fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize) -> Diagram {
                 } else {
                     value(label)
                 };
-                node.marker = if label.ends_with('/') { "▣" } else { "▪" };
+                node.marker = if label.ends_with('/') {
+                    TreeMarker::Folder
+                } else {
+                    TreeMarker::File
+                };
                 node.description = plain(description);
                 node.label = vec![Span::new(label)];
                 (node.icon, node.class) = attributes(attrs, true);
                 match node.icon.as_deref() {
                     Some("folder") => {
-                        node.marker = "▣";
+                        node.marker = TreeMarker::Folder;
                         node.icon = None;
                     }
                     Some("file") => {
-                        node.marker = "▪";
+                        node.marker = TreeMarker::File;
                         node.icon = None;
                     }
                     Some(icon) if icon.is_empty() || icon.eq_ignore_ascii_case("none") => {
-                        node.marker = "";
+                        node.marker = TreeMarker::None;
                         node.icon = None;
                     }
                     _ => {}
@@ -715,12 +781,16 @@ fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize) -> Diagram {
                 } else if !body[end..].trim().is_empty() {
                     return Err(invalid(line_no, "unexpected treemap label suffix"));
                 }
-                node.marker = if node.weight.is_some() { "▪" } else { "▣" };
+                node.marker = if node.weight.is_some() {
+                    TreeMarker::File
+                } else {
+                    TreeMarker::Folder
+                };
                 (_, node.class) = attributes(attrs, false);
             }
             TreeKind::Fishbone => {
                 node.label = vec![Span::new(value(line))];
-                node.marker = if parent.is_none() { "◄─" } else { "" };
+                node.marker = TreeMarker::None;
             }
         }
         if let Some(&previous) = previous_siblings.get(depth)
@@ -756,16 +826,20 @@ fn hierarchy(lines: &[&str], kind: TreeKind, limit: usize) -> Diagram {
     }
     if kind == TreeKind::Fishbone
         && limit >= 64
-        && let Some(rows) = fishbone(&nodes, limit)
+        && let Some(rows) = fishbone(&nodes, limit, glyphs)
     {
         return Ok(rows);
     }
-    Ok(tree_rows(&nodes, 0, kind, grand_total, &classes, limit))
+    Ok(tree_rows(&nodes, 0, kind, grand_total, &classes, limit, glyphs))
 }
 
-fn proportion(ratio: f64, width: usize) -> String {
+fn proportion(ratio: f64, width: usize, glyphs: &DiagramGlyphs) -> String {
     let filled = (ratio.clamp(0.0, 1.0) * width as f64).round() as usize;
-    format!("{}{}", "━".repeat(filled), "─".repeat(width - filled))
+    format!(
+        "{}{}",
+        glyphs.box_draw.thick_h.repeat(filled),
+        glyphs.box_draw.h.repeat(width - filled)
+    )
 }
 
 fn percent(part: f64, total: f64) -> f64 {
@@ -779,7 +853,13 @@ fn tree_rows(
     total: f64,
     classes: &HashMap<String, Role>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Rows {
+    let bx = &glyphs.box_draw;
+    let guide_v = format!("{}  ", bx.v);
+    let branch_last = format!("{}{} ", bx.bl, bx.h);
+    let branch_mid = format!("{}{} ", bx.tee_left, bx.h);
+    let fish_root_arrow = format!(" {}{}", glyphs.arrows.left, bx.h);
     let mut rows = Vec::new();
     let mut ancestors = Vec::new();
     let shown_levels = limit.saturating_sub(13) / 3;
@@ -801,18 +881,19 @@ fn tree_rows(
             .skip(usize::from(!forest))
             .take(shown_levels)
         {
-            let guide = if ancestor_is_last { "   " } else { "│  " };
+            let guide = if ancestor_is_last { "   " } else { guide_v.as_str() };
             first.push_str(guide);
             next.push_str(guide);
         }
         if indent_depth > shown_levels + 1 {
-            let mark = format!("{}{depth} ", if node.last { '└' } else { '├' });
-            next.push(if node.last { ' ' } else { '│' });
+            let elbow: &str = if node.last { &bx.bl } else { &bx.tee_left };
+            let mark = format!("{elbow}{depth} ");
+            next.push_str(if node.last { " " } else { bx.v.as_ref() });
             next.push_str(&" ".repeat(text::width(&mark) - 1));
             first.push_str(&mark);
         } else if indent_depth > 0 {
-            first.push_str(if node.last { "└─ " } else { "├─ " });
-            next.push_str(if node.last { "   " } else { "│  " });
+            first.push_str(if node.last { &branch_last } else { &branch_mid });
+            next.push_str(if node.last { "   " } else { guide_v.as_str() });
         }
         let role = node.class.as_deref().map_or(Role::Node, |class| {
             classes.get(class).copied().unwrap_or(Role::Callout(1))
@@ -826,14 +907,23 @@ fn tree_rows(
         if let Some(icon) = &node.icon
             && !icon.is_empty()
         {
-            label.push(Span::styled(format!(" ‹{icon}›"), Role::Muted));
+            label.push(Span::styled(
+                format!(
+                    " {}{icon}{}",
+                    glyphs.punct.chevron_open, glyphs.punct.chevron_close
+                ),
+                Role::Muted,
+            ));
         }
-        if kind == TreeKind::Fishbone && depth == 0 {
-            label.push(Span::styled(" ◄─", Role::Edge));
-        } else if !node.marker.is_empty() && kind != TreeKind::Fishbone {
-            first.push_str(node.marker);
-            first.push(' ');
-            next.push_str(&" ".repeat(text::width(node.marker) + 1));
+        if kind == TreeKind::Fishbone && base_depth == 0 && depth == 0 {
+            label.push(Span::styled(fish_root_arrow.clone(), Role::Edge));
+        } else if kind != TreeKind::Fishbone {
+            let marker = node.marker.render(glyphs);
+            if !marker.is_empty() {
+                first.push_str(marker);
+                first.push(' ');
+                next.push_str(&" ".repeat(text::width(marker) + 1));
+            }
         }
         let first = vec![Span::styled(first, Role::Guide)];
         let next = vec![Span::styled(next, Role::Guide)];
@@ -845,38 +935,43 @@ fn tree_rows(
                 && row_width(&first) + row_width(&label) + text::width(&description.text) <= limit
             {
                 label.push(description);
-                hanging(&mut rows, first, next.clone(), &label, limit);
+                hanging(&mut rows, first, next.clone(), &label, limit, glyphs);
             } else {
-                hanging(&mut rows, first, next.clone(), &label, limit);
+                hanging(&mut rows, first, next.clone(), &label, limit, glyphs);
                 description.text = description.text.trim_start().to_owned();
-                hanging(&mut rows, next.clone(), next.clone(), &[description], limit);
+                hanging(&mut rows, next.clone(), next.clone(), &[description], limit, glyphs);
             }
         } else {
-            hanging(&mut rows, first, next.clone(), &label, limit);
+            hanging(&mut rows, first, next.clone(), &label, limit, glyphs);
         }
         if kind == TreeKind::Treemap {
             let ratio = percent(node.total, total);
             let width = limit.saturating_sub(row_width(&next));
-            let bar = Span::styled(proportion(ratio, (width / 3).clamp(2, 16)), role);
+            let bar = Span::styled(proportion(ratio, (width / 3).clamp(2, 16), glyphs), role);
             let amount = node.weight.clone().unwrap_or_else(|| {
                 node.exact_total
                     .map_or_else(|| node.total.to_string(), |sum| sum.to_string())
             });
-            let qualifier = if node.weight.is_some() { "" } else { "Σ " };
+            let qualifier = if node.weight.is_some() {
+                String::new()
+            } else {
+                format!("{} ", glyphs.markers.treemap_sum)
+            };
             let share = if ratio > 0.0 && ratio < 0.0005 {
                 "<0.1%".into()
             } else {
                 format!("{:.1}%", ratio * 100.0)
             };
             let size = Span::styled(format!(" {qualifier}{amount} ({share})"), Role::Muted);
-            hanging(&mut rows, next.clone(), next, &[bar, size], limit);
+            hanging(&mut rows, next.clone(), next, &[bar, size], limit, glyphs);
         }
         ancestors.push(node.last);
     }
     rows
 }
 
-fn fishbone(nodes: &[TreeNode], limit: usize) -> Option<Rows> {
+fn fishbone(nodes: &[TreeNode], limit: usize, glyphs: &DiagramGlyphs) -> Option<Rows> {
+    let bx = &glyphs.box_draw;
     let mut starts: Vec<usize> = nodes
         .iter()
         .enumerate()
@@ -895,7 +990,7 @@ fn fishbone(nodes: &[TreeNode], limit: usize) -> Option<Rows> {
     if effect.contains('\n') {
         return None;
     }
-    let effect = format!("▶ [{effect}]");
+    let effect = format!("{} [{effect}]", glyphs.arrows.right);
     let mut groups = Vec::new();
     for pair in starts.windows(2) {
         let group = &nodes[pair[0]..pair[1]];
@@ -912,19 +1007,18 @@ fn fishbone(nodes: &[TreeNode], limit: usize) -> Option<Rows> {
         if needed > limit {
             return None;
         }
-        let detail = tree_rows(group, 1, TreeKind::Fishbone, 0.0, &HashMap::new(), limit);
-        // The cause root has its own diagonal into the spine.
+        let detail = tree_rows(
+            group,
+            1,
+            TreeKind::Fishbone,
+            0.0,
+            &HashMap::new(),
+            limit,
+            glyphs,
+        );
         let detail: Vec<String> = detail
             .into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let label = row.into_iter().map(|s| s.text).collect::<String>();
-                if i == 0 {
-                    label.strip_suffix(" ◄─").unwrap_or(&label).to_owned()
-                } else {
-                    label
-                }
-            })
+            .map(|row| row.into_iter().map(|s| s.text).collect::<String>())
             .collect();
         let width = detail.iter().map(|s| text::width(s)).max()?;
         groups.push((width + 4, detail));
@@ -956,29 +1050,41 @@ fn fishbone(nodes: &[TreeNode], limit: usize) -> Option<Rows> {
         };
         for (y, label) in rows.iter().enumerate() {
             if y == 0 {
-                let elbow = if upper {
-                    "┌"
+                let elbow: &str = if upper {
+                    &bx.tl
                 } else if rows.len() == 1 {
-                    "└"
+                    &bx.bl
                 } else {
-                    "├"
+                    &bx.tee_left
                 };
                 canvas.label((x, start), elbow, Role::Edge);
-                canvas.label((x + 1, start), "─", Role::Edge);
+                canvas.label((x + 1, start), &bx.h, Role::Edge);
             } else {
-                canvas.label((x, start + y), "│", Role::Edge);
+                canvas.label((x, start + y), &bx.v, Role::Edge);
             }
             canvas.label((x + 2, start + y), label, Role::Text);
         }
         canvas.label(
             (x + 1, if upper { above - 1 } else { above + 1 }),
-            if upper { "╲" } else { "╱" },
+            if upper {
+                bx.diag_down.as_ref()
+            } else {
+                bx.diag_up.as_ref()
+            },
             Role::Edge,
         );
-        canvas.label((x + 2, above), if upper { "┴" } else { "┬" }, Role::Edge);
+        canvas.label(
+            (x + 2, above),
+            if upper {
+                bx.tee_bottom.as_ref()
+            } else {
+                bx.tee_top.as_ref()
+            },
+            Role::Edge,
+        );
         x += width;
     }
-    Some(canvas.finish())
+    Some(canvas.finish(glyphs))
 }
 
 #[derive(Clone, Copy)]
@@ -1010,15 +1116,41 @@ enum GitDirection {
     BottomUp,
 }
 
-impl Commit {
-    fn marker(&self) -> &'static str {
-        match self.kind {
-            CommitType::Normal if self.parents.len() == 2 => "◈",
-            CommitType::Normal if self.picked.is_some() => "◆",
-            CommitType::Normal => "●",
-            CommitType::Reverse => "⊗",
-            CommitType::Highlight => "◉",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitMarker {
+    Normal,
+    Merge,
+    CherryPick,
+    Reverse,
+    Highlight,
+}
+
+impl CommitMarker {
+    fn render(self, glyphs: &DiagramGlyphs) -> &str {
+        let m = &glyphs.markers;
+        match self {
+            Self::Normal => &m.git_normal,
+            Self::Merge => &m.git_merge,
+            Self::CherryPick => &m.git_cherry_pick,
+            Self::Reverse => &m.git_reverse,
+            Self::Highlight => &m.git_highlight,
         }
+    }
+}
+
+impl Commit {
+    fn marker_kind(&self) -> CommitMarker {
+        match self.kind {
+            CommitType::Normal if self.parents.len() == 2 => CommitMarker::Merge,
+            CommitType::Normal if self.picked.is_some() => CommitMarker::CherryPick,
+            CommitType::Normal => CommitMarker::Normal,
+            CommitType::Reverse => CommitMarker::Reverse,
+            CommitType::Highlight => CommitMarker::Highlight,
+        }
+    }
+
+    fn marker<'a>(&self, glyphs: &'a DiagramGlyphs) -> &'a str {
+        self.marker_kind().render(glyphs)
     }
 }
 
@@ -1055,6 +1187,7 @@ fn git_graph(
     lines: &[&str],
     config: &HashMap<String, String>,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Diagram {
     let direction = header
         .split_once(char::is_whitespace)
@@ -1225,10 +1358,14 @@ fn git_graph(
     if commits.is_empty() {
         return Ok(wrap_spans(
             &[Span::styled(
-                format!("[{}] · no commits", branches[current].name),
+                format!(
+                    "[{}] {} no commits",
+                    branches[current].name, glyphs.punct.mid_dot
+                ),
                 Role::Muted,
             )],
             limit,
+            glyphs,
         ));
     }
     let mut order: Vec<usize> = (0..branches.len()).collect();
@@ -1245,6 +1382,7 @@ fn git_graph(
         show_branches,
         show_commit_label,
         limit,
+        glyphs,
     ) {
         return Ok(rows);
     }
@@ -1258,18 +1396,24 @@ fn git_graph(
             true,
             show_branches,
             show_commit_label,
+            glyphs,
         );
         hanging(
             &mut rows,
-            vec![Span::styled(format!("{} ", commit.marker()), Role::Edge)],
+            vec![Span::styled(
+                format!("{} ", commit.marker(glyphs)),
+                Role::Edge,
+            )],
             vec![Span::new("  ")],
             &label,
             limit,
+            glyphs,
         );
     }
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_label(
     commit: &Commit,
     commits: &[Commit],
@@ -1278,6 +1422,7 @@ fn commit_label(
     compact: bool,
     show_branches: bool,
     show_commit_label: bool,
+    glyphs: &DiagramGlyphs,
 ) -> Vec<Span> {
     let mut label = Vec::new();
     if show_branches {
@@ -1297,17 +1442,20 @@ fn commit_label(
             .collect::<Vec<_>>()
             .join(", ");
         if !parents.is_empty() {
-            label.push(Span::styled(format!(" ← {parents}"), Role::Muted));
+            label.push(Span::styled(
+                format!(" {} {parents}", glyphs.arrows.thin_left),
+                Role::Muted,
+            ));
         }
     }
     if let Some((origin, parent)) = commit.picked {
         label.push(Span::styled(
-            format!(" · pick {}", commits[origin].id),
+            format!(" {} pick {}", glyphs.punct.mid_dot, commits[origin].id),
             Role::Muted,
         ));
         if let Some(parent) = parent {
             label.push(Span::styled(
-                format!(" · parent {}", commits[parent].id),
+                format!(" {} parent {}", glyphs.punct.mid_dot, commits[parent].id),
                 Role::Muted,
             ));
         }
@@ -1326,13 +1474,105 @@ fn lane_role(lane: usize) -> Role {
     Role::Callout((lane % 6) as u8)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaneGlyph {
+    Space,
+    Vertical,
+    Horizontal,
+    DiagUp,
+    DiagDown,
+    TeeTop,
+    TeeBottom,
+    TeeLeft,
+    TeeRight,
+    Cross,
+    Commit(CommitMarker),
+}
+
+impl LaneGlyph {
+    fn flip_vertical(self) -> Self {
+        match self {
+            Self::DiagUp => Self::DiagDown,
+            Self::DiagDown => Self::DiagUp,
+            Self::TeeBottom => Self::TeeTop,
+            other => other,
+        }
+    }
+
+    fn transpose(self) -> Self {
+        match self {
+            Self::Vertical => Self::Horizontal,
+            Self::Horizontal => Self::Vertical,
+            Self::TeeTop => Self::TeeLeft,
+            Self::TeeBottom => Self::TeeRight,
+            Self::TeeLeft => Self::TeeTop,
+            Self::TeeRight => Self::TeeBottom,
+            other => other,
+        }
+    }
+
+    fn render(self, glyphs: &DiagramGlyphs) -> &str {
+        let bx = &glyphs.box_draw;
+        match self {
+            Self::Space => " ",
+            Self::Vertical => &bx.v,
+            Self::Horizontal => &bx.h,
+            Self::DiagUp => &bx.diag_up,
+            Self::DiagDown => &bx.diag_down,
+            Self::TeeTop => &bx.tee_top,
+            Self::TeeBottom => &bx.tee_bottom,
+            Self::TeeLeft => &bx.tee_left,
+            Self::TeeRight => &bx.tee_right,
+            Self::Cross => &bx.cross,
+            Self::Commit(marker) => marker.render(glyphs),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LaneCell {
+    glyph: LaneGlyph,
+    role: Role,
+}
+
+impl LaneCell {
+    fn space() -> Self {
+        Self {
+            glyph: LaneGlyph::Space,
+            role: Role::Text,
+        }
+    }
+
+    fn styled(glyph: LaneGlyph, role: Role) -> Self {
+        Self { glyph, role }
+    }
+
+    fn into_span(self, glyphs: &DiagramGlyphs) -> Span {
+        if self.glyph == LaneGlyph::Space {
+            Span::new(" ")
+        } else {
+            Span::styled(self.glyph.render(glyphs), self.role)
+        }
+    }
+}
+
 struct LaneRow {
-    rails: Vec<Span>,
+    rails: Vec<LaneCell>,
     commit: Option<usize>,
+}
+
+fn trim_lane_cells(cells: &mut Vec<LaneCell>) {
+    while cells
+        .last()
+        .is_some_and(|cell| cell.glyph == LaneGlyph::Space)
+    {
+        cells.pop();
+    }
 }
 
 // Pending lanes each refer to one specific older commit. A separate lane is needed
 // when two descendants on the same branch refer to different commit IDs.
+#[allow(clippy::too_many_arguments)]
 fn git_lanes(
     commits: &[Commit],
     branches: &[Branch],
@@ -1341,6 +1581,7 @@ fn git_lanes(
     show_branches: bool,
     show_commit_label: bool,
     limit: usize,
+    glyphs: &DiagramGlyphs,
 ) -> Option<Rows> {
     let labels: Vec<_> = commits
         .iter()
@@ -1353,6 +1594,7 @@ fn git_lanes(
                 false,
                 show_branches,
                 show_commit_label,
+                glyphs,
             )
         })
         .collect();
@@ -1376,7 +1618,10 @@ fn git_lanes(
     for (index, commit) in commits.iter().enumerate().rev() {
         let lane = git_lane(&mut pending, index, lanes[commit.branch], budget)?;
         let mut active_row = git_lane_row(&pending, commits, lanes);
-        active_row[lane * 2] = Span::styled(commit.marker(), lane_role(lanes[commit.branch]));
+        active_row[lane * 2] = LaneCell::styled(
+            LaneGlyph::Commit(commit.marker_kind()),
+            lane_role(lanes[commit.branch]),
+        );
 
         pending[lane] = None;
         let mut links = Vec::new();
@@ -1394,35 +1639,38 @@ fn git_lanes(
         let mut connector = git_lane_row(&pending, commits, lanes);
         for (target, role) in links {
             let (left, right) = (lane.min(target) * 2, lane.max(target) * 2);
-            for (x, span) in connector.iter_mut().enumerate().take(right + 1).skip(left) {
+            for (x, cell) in connector.iter_mut().enumerate().take(right + 1).skip(left) {
                 let mark = if x == target * 2 {
-                    if target < lane { "╱" } else { "╲" }
+                    if target < lane {
+                        LaneGlyph::DiagUp
+                    } else {
+                        LaneGlyph::DiagDown
+                    }
                 } else if x == lane * 2 {
                     if pending[lane].is_some() {
-                        if target < lane { "┤" } else { "├" }
+                        if target < lane {
+                            LaneGlyph::TeeRight
+                        } else {
+                            LaneGlyph::TeeLeft
+                        }
                     } else {
-                        "┴"
+                        LaneGlyph::TeeBottom
                     }
-                } else if span.text == "│" || span.text == "┼" {
-                    "┼"
+                } else if matches!(cell.glyph, LaneGlyph::Vertical | LaneGlyph::Cross) {
+                    LaneGlyph::Cross
                 } else {
-                    "─"
+                    LaneGlyph::Horizontal
                 };
-                *span = Span::styled(mark, role);
+                *cell = LaneCell::styled(mark, role);
             }
         }
         for row in [&mut active_row, &mut connector] {
             if direction != GitDirection::BottomUp {
-                for span in row.iter_mut() {
-                    match span.text.as_str() {
-                        "╱" => span.text = "╲".into(),
-                        "╲" => span.text = "╱".into(),
-                        "┴" => span.text = "┬".into(),
-                        _ => {}
-                    }
+                for cell in row.iter_mut() {
+                    cell.glyph = cell.glyph.flip_vertical();
                 }
             }
-            trim_row(row);
+            trim_lane_cells(row);
         }
         graph.push(LaneRow {
             rails: active_row,
@@ -1439,7 +1687,7 @@ fn git_lanes(
         graph.reverse();
     }
     if direction == GitDirection::Horizontal
-        && let Some(rows) = horizontal_git(&graph, &labels, limit)
+        && let Some(rows) = horizontal_git(&graph, &labels, limit, glyphs)
     {
         return Some(rows);
     }
@@ -1447,20 +1695,29 @@ fn git_lanes(
     Some(
         graph
             .into_iter()
-            .map(|LaneRow { mut rails, commit }| {
+            .map(|LaneRow { rails, commit }| {
+                let mut spans: Vec<Span> = rails
+                    .into_iter()
+                    .map(|cell| cell.into_span(glyphs))
+                    .collect();
                 if let Some(index) = commit {
-                    rails.push(Span::new(
-                        " ".repeat(label_column.saturating_sub(row_width(&rails))),
+                    spans.push(Span::new(
+                        " ".repeat(label_column.saturating_sub(row_width(&spans))),
                     ));
-                    rails.extend(labels[index].iter().cloned());
+                    spans.extend(labels[index].iter().cloned());
                 }
-                rails
+                spans
             })
             .collect(),
     )
 }
 
-fn horizontal_git(graph: &[LaneRow], labels: &[Vec<Span>], limit: usize) -> Option<Rows> {
+fn horizontal_git(
+    graph: &[LaneRow],
+    labels: &[Vec<Span>],
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Option<Rows> {
     if labels.len() > 35 || graph.len() > limit {
         return None;
     }
@@ -1482,19 +1739,14 @@ fn horizontal_git(graph: &[LaneRow], labels: &[Vec<Span>], limit: usize) -> Opti
         let mut row: Vec<_> = graph
             .iter()
             .map(|line| {
-                let Some(origin) = line.rails.get(y) else {
+                let Some(origin) = line.rails.get(y).copied() else {
                     return Span::new(" ");
                 };
-                let mark = match origin.text.as_str() {
-                    "│" => "─",
-                    "─" => "│",
-                    "┬" => "├",
-                    "┴" => "┤",
-                    "├" => "┬",
-                    "┤" => "┴",
-                    mark => mark,
-                };
-                Span::styled(mark, origin.style.role)
+                LaneCell {
+                    glyph: origin.glyph.transpose(),
+                    role: origin.role,
+                }
+                .into_span(glyphs)
             })
             .collect();
         trim_row(&mut row);
@@ -1508,6 +1760,7 @@ fn horizontal_git(graph: &[LaneRow], labels: &[Vec<Span>], limit: usize) -> Opti
             vec![Span::new("  ")],
             label,
             limit,
+            glyphs,
         );
     }
     Some(rows)
@@ -1537,15 +1790,14 @@ fn git_lane(
     Some(lane)
 }
 
-fn git_lane_row(pending: &[Option<usize>], commits: &[Commit], lanes: &[usize]) -> Vec<Span> {
+fn git_lane_row(pending: &[Option<usize>], commits: &[Commit], lanes: &[usize]) -> Vec<LaneCell> {
     pending
         .iter()
         .flat_map(|target| {
-            let mark = target.map_or_else(
-                || Span::new(" "),
-                |i| Span::styled("│", lane_role(lanes[commits[i].branch])),
-            );
-            [mark, Span::new(" ")]
+            let mark = target.map_or_else(LaneCell::space, |i| {
+                LaneCell::styled(LaneGlyph::Vertical, lane_role(lanes[commits[i].branch]))
+            });
+            [mark, LaneCell::space()]
         })
         .collect()
 }
@@ -1589,7 +1841,7 @@ struct Card {
     details: Vec<Span>,
 }
 
-fn kanban(lines: &[&str], limit: usize) -> Diagram {
+fn kanban(lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut columns: Vec<Column> = Vec::new();
     let mut column_indent = None;
     for (line_no, raw) in lines.iter().enumerate() {
@@ -1693,7 +1945,7 @@ fn kanban(lines: &[&str], limit: usize) -> Diagram {
                 } else {
                     preferred.min(share)
                 };
-                (width, kanban_column(column, width))
+                (width, kanban_column(column, width, glyphs))
             })
             .collect::<Vec<_>>();
         Ok(join_panels(&panels))
@@ -1703,13 +1955,13 @@ fn kanban(lines: &[&str], limit: usize) -> Diagram {
             if !rows.is_empty() {
                 rows.push(Vec::new());
             }
-            rows.extend(kanban_column(column, limit.min(72)));
+            rows.extend(kanban_column(column, limit.min(72), glyphs));
         }
         Ok(rows)
     }
 }
 
-fn kanban_column(column: &Column, width: usize) -> Rows {
+fn kanban_column(column: &Column, width: usize, glyphs: &DiagramGlyphs) -> Rows {
     let width = width.max(8);
     let inner = width - 4;
     let mut cards = Vec::new();
@@ -1717,11 +1969,11 @@ fn kanban_column(column: &Column, width: usize) -> Rows {
         let details = if card.details.is_empty() {
             Vec::new()
         } else {
-            wrap_spans(&card.details, inner - 4)
+            wrap_spans(&card.details, inner - 4, glyphs)
         };
-        cards.extend(panel(&card.title, details, inner));
+        cards.extend(panel(&card.title, details, inner, glyphs));
     }
-    panel(&column.title, cards, width)
+    panel(&column.title, cards, width, glyphs)
 }
 
 struct Field {
@@ -1731,11 +1983,11 @@ struct Field {
 }
 
 impl Field {
-    fn range(&self) -> String {
+    fn range(&self, glyphs: &DiagramGlyphs) -> String {
         if self.start == self.end {
             self.start.to_string()
         } else {
-            format!("{}–{}", self.start, self.end)
+            format!("{}{}{}", self.start, glyphs.punct.en_dash, self.end)
         }
     }
 
@@ -1744,7 +1996,12 @@ impl Field {
     }
 }
 
-fn packet(lines: &[&str], config: &HashMap<String, String>, limit: usize) -> Diagram {
+fn packet(
+    lines: &[&str],
+    config: &HashMap<String, String>,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Diagram {
     let word_bits = config
         .get("bitsPerRow")
         .and_then(|s| s.parse::<u64>().ok())
@@ -1810,18 +2067,20 @@ fn packet(lines: &[&str], config: &HashMap<String, String>, limit: usize) -> Dia
         return Err("empty packet".into());
     }
     let rows = if limit >= 46 {
-        packet_grid(&fields, word_bits, show_bits, limit)
-            .unwrap_or_else(|| packet_table(&fields, show_bits, limit))
+        packet_grid(&fields, word_bits, show_bits, limit, glyphs)
+            .unwrap_or_else(|| packet_table(&fields, show_bits, limit, glyphs))
     } else {
-        packet_table(&fields, show_bits, limit)
+        packet_table(&fields, show_bits, limit, glyphs)
     };
     Ok(prepend_title(rows, caption.as_deref(), limit))
 }
 
-fn packet_table(fields: &[Field], show_bits: bool, limit: usize) -> Rows {
+fn packet_table(fields: &[Field], show_bits: bool, limit: usize, glyphs: &DiagramGlyphs) -> Rows {
+    let v = &glyphs.box_draw.v;
+    let dot = &glyphs.punct.mid_dot;
     let range_width = fields
         .iter()
-        .map(|f| text::width(&f.range()))
+        .map(|f| text::width(&f.range(glyphs)))
         .max()
         .unwrap_or(0)
         .max(4);
@@ -1832,45 +2091,47 @@ fn packet_table(fields: &[Field], show_bits: bool, limit: usize) -> Rows {
         .unwrap_or(0)
         .max(5);
     if show_bits && range_width + count_width + 10 <= limit {
-        let first = format!("{:<range_width$} │ {:>count_width$} │ ", "bits", "width");
-        let base = first.len() - 4;
+        let first = format!("{:<range_width$} {v} {:>count_width$} {v} ", "bits", "width");
+        let base = text::width(&first);
         let mut rows = vec![vec![Span::styled(format!("{first}field"), Role::Node)]];
         for field in fields {
             let first = vec![Span::styled(
                 format!(
-                    "{:<range_width$} │ {:>count_width$} │ ",
-                    field.range(),
+                    "{:<range_width$} {v} {:>count_width$} {v} ",
+                    field.range(glyphs),
                     field.width()
                 ),
                 Role::Guide,
             )];
             let next = vec![Span::styled(
-                format!("{}│ ", " ".repeat(base - 2)),
+                format!("{}{v} ", " ".repeat(base - 2)),
                 Role::Guide,
             )];
-            hanging(&mut rows, first, next, &[Span::new(&field.label)], limit);
+            hanging(
+                &mut rows,
+                first,
+                next,
+                &[Span::new(&field.label)],
+                limit,
+                glyphs,
+            );
         }
         return rows;
     }
-    let mut rows = wrap_spans(
-        &[Span::styled(
-            if show_bits {
-                "bits · width · field"
-            } else {
-                "width │ field"
-            },
-            Role::Node,
-        )],
-        limit,
-    );
+    let header = if show_bits {
+        format!("bits {dot} width {dot} field")
+    } else {
+        format!("width {v} field")
+    };
+    let mut rows = wrap_spans(&[Span::styled(header, Role::Node)], limit, glyphs);
     for field in fields {
         let range = if show_bits {
-            format!("{} · ", field.range())
+            format!("{} {dot} ", field.range(glyphs))
         } else {
             String::new()
         };
         let size = vec![Span::styled(
-            format!("{range}{}b │ ", field.width()),
+            format!("{range}{}b {v} ", field.width()),
             Role::Guide,
         )];
         if row_width(&size) + 4 <= limit {
@@ -1880,15 +2141,17 @@ fn packet_table(fields: &[Field], show_bits: bool, limit: usize) -> Rows {
                 vec![Span::new(" ".repeat(row_width(&size)))],
                 &[Span::new(&field.label)],
                 limit,
+                glyphs,
             );
         } else {
-            rows.extend(wrap_spans(&size, limit));
+            rows.extend(wrap_spans(&size, limit, glyphs));
             hanging(
                 &mut rows,
                 vec![Span::new("  ")],
                 vec![Span::new("  ")],
                 &[Span::new(&field.label)],
                 limit,
+                glyphs,
             );
         }
     }
@@ -1903,7 +2166,14 @@ struct PacketCell {
     continued_after: bool,
 }
 
-fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) -> Option<Rows> {
+fn packet_grid(
+    fields: &[Field],
+    word_bits: u64,
+    show_bits: bool,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Option<Rows> {
+    let bx = &glyphs.box_draw;
     let bits = usize::try_from(word_bits).ok()?;
     if bits >= limit || bits > 128 {
         return None;
@@ -1984,6 +2254,7 @@ fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) 
                     Role::Muted,
                 )],
                 limit,
+                glyphs,
             ));
         }
         let end = cells.last()?.last;
@@ -2007,22 +2278,34 @@ fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) 
                 continue;
             };
             let field = &fields[index];
-            let prefix = if cell.continued_before { "‹" } else { "" };
-            let suffix = if cell.continued_after { "›" } else { "" };
+            let prefix = if cell.continued_before {
+                glyphs.punct.chevron_open.as_ref()
+            } else {
+                ""
+            };
+            let suffix = if cell.continued_after {
+                glyphs.punct.chevron_close.as_ref()
+            } else {
+                ""
+            };
             if width >= 4 {
                 let label = format!("{prefix}{}{suffix}", field.label);
-                content.push(wrap_spans(&[Span::styled(label, lane_role(index))], width));
+                content.push(wrap_spans(
+                    &[Span::styled(label, lane_role(index))],
+                    width,
+                    glyphs,
+                ));
             } else {
                 keyed.insert(index);
                 let key = format!("{prefix}{}{suffix}", index + 1);
                 let marker = if text::width(&key) <= width {
                     key
                 } else if cell.continued_before {
-                    "‹".into()
+                    glyphs.punct.chevron_open.to_string()
                 } else if cell.continued_after {
-                    "›".into()
+                    glyphs.punct.chevron_close.to_string()
                 } else {
-                    "•".into()
+                    glyphs.punct.bullet.to_string()
                 };
                 content.push(vec![vec![Span::styled(
                     text::clip(&marker, width),
@@ -2030,21 +2313,27 @@ fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) 
                 )]]);
             }
         }
-        for (left, join, right) in [('┌', '┬', '┐'), ('└', '┴', '┘')] {
+        for (is_top, (left, join, right)) in [
+            (true, (bx.tl.as_ref(), bx.tee_top.as_ref(), bx.tr.as_ref())),
+            (
+                false,
+                (bx.bl.as_ref(), bx.tee_bottom.as_ref(), bx.br.as_ref()),
+            ),
+        ] {
             let border = format!(
                 "{left}{}{right}",
                 widths
                     .iter()
-                    .map(|&w| "─".repeat(w))
+                    .map(|&w| bx.h.repeat(w))
                     .collect::<Vec<_>>()
-                    .join(&join.to_string())
+                    .join(join)
             );
             rows.push(vec![Span::styled(border, Role::Guide)]);
-            if left != '┌' {
+            if !is_top {
                 continue;
             }
             for y in 0..content.iter().map(Vec::len).max().unwrap_or(1) {
-                let mut row = vec![Span::styled("│", Role::Guide)];
+                let mut row = vec![Span::styled(bx.v.as_ref(), Role::Guide)];
                 for (cell, &width) in content.iter().zip(&widths) {
                     if let Some(label) = cell.get(y) {
                         let pad = width.saturating_sub(row_width(label));
@@ -2054,7 +2343,7 @@ fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) 
                     } else {
                         row.push(Span::new(" ".repeat(width)));
                     }
-                    row.push(Span::styled("│", Role::Guide));
+                    row.push(Span::styled(bx.v.as_ref(), Role::Guide));
                 }
                 rows.push(row);
             }
@@ -2063,18 +2352,20 @@ fn packet_grid(fields: &[Field], word_bits: u64, show_bits: bool, limit: usize) 
     if !keyed.is_empty() {
         rows.push(Vec::new());
     }
+    let dot = &glyphs.punct.mid_dot;
     for (index, field) in fields.iter().enumerate().filter(|(i, _)| keyed.contains(i)) {
         let range = if show_bits {
-            format!(" · bits {}", field.range())
+            format!(" {dot} bits {}", field.range(glyphs))
         } else {
             String::new()
         };
         rows.extend(wrap_spans(
             &[
                 Span::styled(format!("{}{}", index + 1, range), lane_role(index)),
-                Span::new(format!(" · {}", field.label)),
+                Span::new(format!(" {dot} {}", field.label)),
             ],
             limit,
+            glyphs,
         ));
     }
     Some(rows)
@@ -2087,7 +2378,7 @@ struct Region {
     notes: Vec<String>,
 }
 
-fn venn(lines: &[&str], limit: usize) -> Diagram {
+fn venn(lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut caption = None;
     let mut regions: Vec<Region> = Vec::new();
     let mut sets = HashSet::new();
@@ -2171,41 +2462,51 @@ fn venn(lines: &[&str], limit: usize) -> Diagram {
         .fold(0.0_f64, f64::max);
     let width = limit.min(68);
     let mut rows = Vec::new();
+    let intersect_sep = format!(" {} ", glyphs.markers.venn_intersect);
+    let bullet = format!("{} ", glyphs.punct.bullet);
     for (index, region) in regions.iter().enumerate() {
         if !rows.is_empty() {
             rows.push(Vec::new());
         }
-        let membership = region.members.join(" ∩ ");
+        let membership = region.members.join(&intersect_sep);
         let mut body = Vec::new();
         if region.label.is_some() {
             body.extend(wrap_spans(
                 &[Span::styled(membership.as_str(), Role::Muted)],
                 width - 4,
+                glyphs,
             ));
         }
         if let Some((original, number)) = &region.size {
-            let bar = proportion(percent(*number, largest), ((width - 4) / 2).clamp(2, 24));
+            let bar = proportion(
+                percent(*number, largest),
+                ((width - 4) / 2).clamp(2, 24),
+                glyphs,
+            );
             body.extend(wrap_spans(
                 &[
                     Span::styled(bar, lane_role(index)),
                     Span::styled(format!(" {original}"), Role::Muted),
                 ],
                 width - 4,
+                glyphs,
             ));
         }
         for note in &region.notes {
             hanging(
                 &mut body,
-                vec![Span::styled("• ", Role::Guide)],
+                vec![Span::styled(bullet.clone(), Role::Guide)],
                 vec![Span::new("  ")],
                 &[Span::new(note)],
                 width - 4,
+                glyphs,
             );
         }
         rows.extend(panel(
             region.label.as_deref().unwrap_or(&membership),
             body,
             width,
+            glyphs,
         ));
     }
     Ok(prepend_title(rows, caption.as_deref(), limit))
@@ -2219,21 +2520,23 @@ fn domain(key: &str) -> Option<usize> {
         .position(|name| name.eq_ignore_ascii_case(key))
 }
 
-fn domain_panel(index: usize, items: &[String], width: usize) -> Rows {
+fn domain_panel(index: usize, items: &[String], width: usize, glyphs: &DiagramGlyphs) -> Rows {
     let mut body = Vec::new();
+    let bullet = format!("{} ", glyphs.punct.bullet);
     for item in items {
         hanging(
             &mut body,
-            vec![Span::styled("• ", lane_role(index))],
+            vec![Span::styled(bullet.clone(), lane_role(index))],
             vec![Span::new("  ")],
             &[Span::new(item)],
             width - 4,
+            glyphs,
         );
     }
-    panel(DOMAINS[index], body, width)
+    panel(DOMAINS[index], body, width, glyphs)
 }
 
-fn cynefin(lines: &[&str], limit: usize) -> Diagram {
+fn cynefin(lines: &[&str], limit: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut items: [Vec<String>; 5] = Default::default();
     let mut transitions = Vec::new();
     let mut current = None;
@@ -2280,12 +2583,12 @@ fn cynefin(lines: &[&str], limit: usize) -> Diagram {
         let cell = (width - 2) / 2;
         for left in [0, 2] {
             rows.extend(join_panels(&[
-                (cell, domain_panel(left, &items[left], cell)),
-                (cell, domain_panel(left + 1, &items[left + 1], cell)),
+                (cell, domain_panel(left, &items[left], cell, glyphs)),
+                (cell, domain_panel(left + 1, &items[left + 1], cell, glyphs)),
             ]));
         }
         let padding = (cell + 2) / 2;
-        for mut row in domain_panel(4, &items[4], cell) {
+        for mut row in domain_panel(4, &items[4], cell, glyphs) {
             row.insert(0, Span::new(" ".repeat(padding)));
             rows.push(row);
         }
@@ -2294,20 +2597,24 @@ fn cynefin(lines: &[&str], limit: usize) -> Diagram {
             if index > 0 {
                 rows.push(Vec::new());
             }
-            rows.extend(domain_panel(index, domain_items, width));
+            rows.extend(domain_panel(index, domain_items, width, glyphs));
         }
     }
     if !transitions.is_empty() {
         rows.push(Vec::new());
         rows.push(vec![Span::styled("Transitions", Role::Node)]);
+        let arrow = format!(" {} ", glyphs.arrows.thin_right);
         for (from, to, label) in transitions {
             let mut transition = vec![
                 Span::styled(DOMAINS[from], lane_role(from)),
-                Span::styled(" → ", Role::Edge),
+                Span::styled(arrow.clone(), Role::Edge),
                 Span::styled(DOMAINS[to], lane_role(to)),
             ];
             if !label.is_empty() {
-                transition.push(Span::styled(format!(" · {label}"), Role::Muted));
+                transition.push(Span::styled(
+                    format!(" {} {label}", glyphs.punct.mid_dot),
+                    Role::Muted,
+                ));
             }
             hanging(
                 &mut rows,
@@ -2315,6 +2622,7 @@ fn cynefin(lines: &[&str], limit: usize) -> Diagram {
                 vec![Span::new("  ")],
                 &transition,
                 limit,
+                glyphs,
             );
         }
     }
@@ -2433,6 +2741,8 @@ fn grammar_tokens(input: &str, dialect: Dialect) -> Result<Vec<Token<'_>>, Strin
 
 enum Expr {
     Atom(String),
+    Terminal(String),
+    Reference(String),
     Sequence(Vec<Expr>),
     Choice(Vec<Expr>, char),
     Repeat(Box<Expr>, String),
@@ -2630,14 +2940,14 @@ impl<'a> Grammar<'a> {
 }
 
 fn terminal(text: &str) -> Expr {
-    Expr::Atom(format!("[“{text}”]"))
+    Expr::Terminal(text.to_owned())
 }
 
 fn reference(name: &str) -> Expr {
-    Expr::Atom(format!("⟨{name}⟩"))
+    Expr::Reference(name.to_owned())
 }
 
-fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
+fn railroad(lines: &[&str], dialect: Dialect, limit: usize, glyphs: &DiagramGlyphs) -> Diagram {
     let mut caption = None;
     let input = lines
         .iter()
@@ -2660,6 +2970,8 @@ fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
     };
     let mut rows = Vec::new();
     let width = limit.min(126);
+    let entry_lead = format!("{}{}{} ", glyphs.box_draw.h, glyphs.box_draw.h, glyphs.arrows.right);
+    let entry_tail = format!(" {}{}{}", glyphs.box_draw.h, glyphs.box_draw.h, glyphs.arrows.right);
     while let Some(token) = grammar.tokens.next() {
         if token == Token::End {
             continue;
@@ -2686,7 +2998,7 @@ fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
             rows.push(Vec::new());
         }
         let inner = width - 4;
-        let body = if let Some(track) = Track::render(&expr, inner.saturating_sub(8)) {
+        let body = if let Some(track) = Track::render(&expr, inner.saturating_sub(8), glyphs) {
             track
                 .rows
                 .into_iter()
@@ -2694,9 +3006,9 @@ fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
                 .map(|(y, line)| {
                     if y == track.entry {
                         vec![
-                            Span::styled("──▶ ", Role::Edge),
+                            Span::styled(entry_lead.clone(), Role::Edge),
                             Span::styled(line, Role::Code),
-                            Span::styled(" ──▶", Role::Edge),
+                            Span::styled(entry_tail.clone(), Role::Edge),
                         ]
                     } else {
                         vec![Span::new("    "), Span::styled(line, Role::Edge)]
@@ -2704,9 +3016,9 @@ fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
                 })
                 .collect()
         } else {
-            grammar_outline(&expr, inner)
+            grammar_outline(&expr, inner, glyphs)
         };
-        rows.extend(panel(name, body, width));
+        rows.extend(panel(name, body, width, glyphs));
     }
     if rows.is_empty() {
         return Err("empty railroad grammar".into());
@@ -2714,12 +3026,13 @@ fn railroad(lines: &[&str], dialect: Dialect, limit: usize) -> Diagram {
     Ok(prepend_title(rows, caption.as_deref(), limit))
 }
 
-fn grammar_outline(expr: &Expr, width: usize) -> Rows {
+fn grammar_outline(expr: &Expr, width: usize, glyphs: &DiagramGlyphs) -> Rows {
     let mut rows = Vec::new();
+    let head = format!("{} ", glyphs.arrows.right);
     if let Expr::Choice(parts, separator) = expr {
         for (index, part) in parts.iter().enumerate() {
             let prefix = if index == 0 {
-                "▶ ".into()
+                head.clone()
             } else {
                 format!("{separator} ")
             };
@@ -2727,29 +3040,49 @@ fn grammar_outline(expr: &Expr, width: usize) -> Rows {
                 &mut rows,
                 vec![Span::styled(prefix, Role::Edge)],
                 vec![Span::new("  ")],
-                &[Span::styled(grammar_inline(part), Role::Code)],
+                &[Span::styled(grammar_inline(part, glyphs), Role::Code)],
                 width,
+                glyphs,
             );
         }
     } else {
         hanging(
             &mut rows,
-            vec![Span::styled("▶ ", Role::Edge)],
+            vec![Span::styled(head, Role::Edge)],
             vec![Span::new("  ")],
-            &[Span::styled(grammar_inline(expr), Role::Code)],
+            &[Span::styled(grammar_inline(expr, glyphs), Role::Code)],
             width,
+            glyphs,
         );
     }
     rows
 }
 
-fn grammar_inline(expr: &Expr) -> String {
+fn grammar_atom(expr: &Expr, glyphs: &DiagramGlyphs) -> Option<String> {
     match expr {
-        Expr::Atom(text) => text.clone(),
+        Expr::Atom(text) => Some(text.clone()),
+        Expr::Terminal(text) => Some(format!(
+            "[{}{text}{}]",
+            glyphs.punct.quote_open, glyphs.punct.quote_close
+        )),
+        Expr::Reference(name) => Some(format!(
+            "{}{name}{}",
+            glyphs.markers.railroad_open, glyphs.markers.railroad_close
+        )),
+        _ => None,
+    }
+}
+
+fn grammar_inline(expr: &Expr, glyphs: &DiagramGlyphs) -> String {
+    if let Some(atom) = grammar_atom(expr, glyphs) {
+        return atom;
+    }
+    match expr {
+        Expr::Atom(_) | Expr::Terminal(_) | Expr::Reference(_) => unreachable!(),
         Expr::Sequence(parts) => parts
             .iter()
             .map(|part| {
-                let text = grammar_inline(part);
+                let text = grammar_inline(part, glyphs);
                 if matches!(part, Expr::Choice(_, _)) {
                     format!("({text})")
                 } else {
@@ -2757,24 +3090,29 @@ fn grammar_inline(expr: &Expr) -> String {
                 }
             })
             .collect::<Vec<_>>()
-            .join(" → "),
+            .join(&format!(" {} ", glyphs.arrows.thin_right)),
         Expr::Choice(parts, op) => parts
             .iter()
-            .map(grammar_inline)
+            .map(|part| grammar_inline(part, glyphs))
             .collect::<Vec<_>>()
             .join(&format!(" {op} ")),
         Expr::Repeat(part, repeat) => {
-            let part = grammar_inline(part);
+            let part = grammar_inline(part, glyphs);
             if matches!(repeat.as_str(), "?" | "*" | "+") {
                 format!("({part}){repeat}")
             } else {
-                format!("{repeat}×({part})")
+                format!("{repeat}{}({part})", glyphs.punct.times)
             }
         }
-        Expr::Group(part) => format!("({})", grammar_inline(part)),
-        Expr::Prefix(op, part) => format!("{op}({})", grammar_inline(part)),
+        Expr::Group(part) => format!("({})", grammar_inline(part, glyphs)),
+        Expr::Prefix(op, part) => format!("{op}({})", grammar_inline(part, glyphs)),
         Expr::Except(left, right) => {
-            format!("({} − {})", grammar_inline(left), grammar_inline(right))
+            format!(
+                "({} {} {})",
+                grammar_inline(left, glyphs),
+                glyphs.punct.minus,
+                grammar_inline(right, glyphs)
+            )
         }
     }
 }
@@ -2786,26 +3124,28 @@ struct Track {
 }
 
 impl Track {
-    fn render(expr: &Expr, budget: usize) -> Option<Self> {
+    fn render(expr: &Expr, budget: usize, glyphs: &DiagramGlyphs) -> Option<Self> {
         if budget < 3 {
             return None;
         }
+        let bx = &glyphs.box_draw;
+        if let Some(label) = grammar_atom(expr, glyphs) {
+            let width = text::width(&label);
+            return (!label.contains(['\n', '\t']) && width <= budget).then(|| Self {
+                width,
+                entry: 0,
+                rows: vec![label],
+            });
+        }
         match expr {
-            Expr::Atom(label) => {
-                let width = text::width(label);
-                (!label.contains(['\n', '\t']) && width <= budget).then(|| Self {
-                    width,
-                    entry: 0,
-                    rows: vec![label.clone()],
-                })
-            }
-            Expr::Group(part) => Self::render(part, budget),
+            Expr::Atom(_) | Expr::Terminal(_) | Expr::Reference(_) => unreachable!(),
+            Expr::Group(part) => Self::render(part, budget, glyphs),
             Expr::Sequence(parts) => {
                 let mut tracks = Vec::new();
                 let mut width = 0;
                 for part in parts {
                     let gap = if tracks.is_empty() { 0 } else { 3 };
-                    let track = Self::render(part, budget.checked_sub(width + gap)?)?;
+                    let track = Self::render(part, budget.checked_sub(width + gap)?, glyphs)?;
                     width += gap + track.width;
                     tracks.push(track);
                 }
@@ -2814,12 +3154,13 @@ impl Track {
                     .iter()
                     .map(|track| track.rows.len() - track.entry - 1)
                     .max()?;
+                let join = format!("{}{} ", bx.h, glyphs.arrows.right);
                 let mut rows = Vec::new();
                 for y in 0..=entry + trailing {
                     let mut row = String::new();
                     for (i, track) in tracks.iter().enumerate() {
                         if i > 0 {
-                            row.push_str(if y == entry { "─▶ " } else { "   " });
+                            row.push_str(if y == entry { join.as_str() } else { "   " });
                         }
                         let label = (y + track.entry)
                             .checked_sub(entry)
@@ -2836,7 +3177,7 @@ impl Track {
                 let mut tracks = Vec::new();
                 let mut height = 0;
                 for part in parts {
-                    let track = Self::render(part, budget.checked_sub(4)?)?;
+                    let track = Self::render(part, budget.checked_sub(4)?, glyphs)?;
                     height += track.rows.len();
                     if height > 96 {
                         return None;
@@ -2852,24 +3193,39 @@ impl Track {
                         let pad = width.saturating_sub(text::width(&label));
                         let row = if y == branch.entry {
                             let (left, right) = match (i, last) {
-                                (0, true) => ("──", "──"),
-                                (0, false) => ("┬─", "─┬"),
-                                (_, true) => ("╰─", "─╯"),
-                                _ => ("├─", "─┤"),
+                                (0, true) => {
+                                    (format!("{}{}", bx.h, bx.h), format!("{}{}", bx.h, bx.h))
+                                }
+                                (0, false) => (
+                                    format!("{}{}", bx.tee_top, bx.h),
+                                    format!("{}{}", bx.h, bx.tee_top),
+                                ),
+                                (_, true) => (
+                                    format!("{}{}", bx.round_bl, bx.h),
+                                    format!("{}{}", bx.h, bx.round_br),
+                                ),
+                                _ => (
+                                    format!("{}{}", bx.tee_left, bx.h),
+                                    format!("{}{}", bx.h, bx.tee_right),
+                                ),
                             };
                             let left = if *separator == '/' && i > 0 {
-                                if last { "╰/" } else { "├/" }
+                                if last {
+                                    format!("{}/", bx.round_bl)
+                                } else {
+                                    format!("{}/", bx.tee_left)
+                                }
                             } else {
                                 left
                             };
-                            format!("{left}{label}{}{right}", "─".repeat(pad))
+                            format!("{left}{label}{}{right}", bx.h.repeat(pad))
                         } else {
-                            let edge = if (i == 0 && y < branch.entry) || (last && y > branch.entry)
-                            {
-                                ' '
-                            } else {
-                                '│'
-                            };
+                            let edge: &str =
+                                if (i == 0 && y < branch.entry) || (last && y > branch.entry) {
+                                    " "
+                                } else {
+                                    &bx.v
+                                };
                             format!("{edge} {label}{} {edge}", " ".repeat(pad))
                         };
                         rows.push(row);
@@ -2882,7 +3238,7 @@ impl Track {
                 })
             }
             Expr::Repeat(part, repeat) => {
-                let mut track = Self::render(part, budget.checked_sub(4)?)?;
+                let mut track = Self::render(part, budget.checked_sub(4)?, glyphs)?;
                 if track.rows.len() > 94 {
                     return None;
                 }
@@ -2895,19 +3251,28 @@ impl Track {
                     return None;
                 }
                 for (y, line) in track.rows.iter_mut().enumerate() {
-                    let edge = if y < track.entry && optional || y > track.entry && loops {
-                        "│"
+                    let edge: &str = if y < track.entry && optional || y > track.entry && loops {
+                        &bx.v
                     } else {
                         " "
                     };
                     let pad = width.saturating_sub(text::width(line));
                     *line = if y == track.entry {
                         let (left, right) = match (optional, loops) {
-                            (true, true) => ("┼─", "─┼"),
-                            (true, false) => ("┴─", "─┴"),
-                            _ => ("┬─", "─┬"),
+                            (true, true) => (
+                                format!("{}{}", bx.cross, bx.h),
+                                format!("{}{}", bx.h, bx.cross),
+                            ),
+                            (true, false) => (
+                                format!("{}{}", bx.tee_bottom, bx.h),
+                                format!("{}{}", bx.h, bx.tee_bottom),
+                            ),
+                            _ => (
+                                format!("{}{}", bx.tee_top, bx.h),
+                                format!("{}{}", bx.h, bx.tee_top),
+                            ),
                         };
-                        format!("{left}{line}{}{right}", "─".repeat(pad))
+                        format!("{left}{line}{}{right}", bx.h.repeat(pad))
                     } else {
                         format!("{edge} {line}{} {edge}", " ".repeat(pad))
                     };
@@ -2917,23 +3282,32 @@ impl Track {
                     track.rows.insert(
                         0,
                         format!(
-                            "╭─{annotation}{}─╮",
-                            "─".repeat(width - text::width(annotation))
+                            "{}{}{annotation}{}{}{}",
+                            bx.round_tl,
+                            bx.h,
+                            bx.h.repeat(width - text::width(annotation)),
+                            bx.h,
+                            bx.round_tr,
                         ),
                     );
                     track.entry += 1;
                 }
                 if loops {
                     track.rows.push(format!(
-                        "╰─◀{repeat}{}─╯",
-                        "─".repeat(width - 1 - text::width(repeat))
+                        "{}{}{}{repeat}{}{}{}",
+                        bx.round_bl,
+                        bx.h,
+                        glyphs.arrows.left,
+                        bx.h.repeat(width - 1 - text::width(repeat)),
+                        bx.h,
+                        bx.round_br,
                     ));
                 }
                 track.width = width + 4;
                 Some(track)
             }
             Expr::Prefix(_, _) | Expr::Except(_, _) => {
-                let text = grammar_inline(expr);
+                let text = grammar_inline(expr, glyphs);
                 let width = text::width(&text);
                 (width <= budget).then_some(Self {
                     width,

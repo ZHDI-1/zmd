@@ -8,6 +8,8 @@ use crate::{
     theme::Role,
 };
 
+pub use crate::diagram::glyphs::{DiagramGlyphs, DiagramOverrides, DiagramPack};
+
 /// Semantic task-list checkbox states decoupled from glyph presentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskState {
@@ -399,6 +401,7 @@ pub struct IconOverrides {
     pub box_chars: Option<BoxGlyphOverrides>,
     pub rails: Option<RailGlyphOverrides>,
     pub typo: Option<TypoGlyphOverrides>,
+    pub diagram: Option<DiagramOverrides>,
 }
 
 /// Resolved icon set consumed uniformly across document, layout, and TUI chrome.
@@ -427,6 +430,7 @@ pub struct IconSet {
     pub box_chars: BoxGlyphs,
     pub rails: RailGlyphs,
     pub typo: TypoGlyphs,
+    pub diagram: DiagramGlyphs,
 }
 
 impl Default for IconSet {
@@ -534,6 +538,7 @@ impl IconSet {
             box_chars: BoxGlyphs::unicode(),
             rails: RailGlyphs::unicode(),
             typo: TypoGlyphs::unicode(),
+            diagram: DiagramGlyphs::nerd(),
         }
     }
 
@@ -617,6 +622,7 @@ impl IconSet {
             box_chars: BoxGlyphs::unicode(),
             rails: RailGlyphs::unicode(),
             typo: TypoGlyphs::unicode(),
+            diagram: DiagramGlyphs::unicode(),
         }
     }
 
@@ -700,6 +706,7 @@ impl IconSet {
             box_chars: BoxGlyphs::ascii(),
             rails: RailGlyphs::ascii(),
             typo: TypoGlyphs::ascii(),
+            diagram: DiagramGlyphs::ascii(),
         }
     }
 
@@ -786,6 +793,9 @@ impl IconSet {
                 &mut self.typo.footnote_fallback,
                 typo.footnote_fallback.as_deref(),
             );
+        }
+        if let Some(diagram) = &overrides.diagram {
+            self.diagram.apply_overrides(diagram);
         }
     }
 
@@ -969,7 +979,7 @@ fn apply_slot(target: &mut Cow<'static, str>, value: Option<&str>) {
     }
 }
 
-fn apply_single_cell_slot(target: &mut Cow<'static, str>, value: Option<&str>) {
+pub(crate) fn apply_single_cell_slot(target: &mut Cow<'static, str>, value: Option<&str>) {
     let Some(raw) = value else {
         return;
     };
