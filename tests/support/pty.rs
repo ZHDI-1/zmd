@@ -41,7 +41,7 @@ impl Pty {
     ) -> io::Result<Self> {
         let mut master = -1;
         let mut slave = -1;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 19,
             ws_col: 82,
             ws_xpixel: 0,
@@ -53,8 +53,8 @@ impl Pty {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut() as _,
+                std::ptr::addr_of_mut!(size) as _,
             )
         } != 0
         {
@@ -97,7 +97,7 @@ impl Pty {
         // The child needs its own controlling terminal, including when the test runner has one.
         unsafe {
             command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY, 0) < 0 {
+                if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0 {
                     Err(io::Error::last_os_error())
                 } else {
                     Ok(())

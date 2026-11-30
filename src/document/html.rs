@@ -25,7 +25,7 @@ impl Tag<'_> {
 const TAG_LIMIT: usize = 8192;
 
 pub(super) fn tag(input: &str) -> Option<Tag<'_>> {
-    let input = &input[..input.floor_char_boundary(TAG_LIMIT)];
+    let input = &input[..crate::text::floor_char_boundary(input, TAG_LIMIT)];
     let mut rest = input.strip_prefix('<')?;
     let closing = rest.starts_with('/');
     if closing {
@@ -139,7 +139,7 @@ pub(super) fn decode(input: &str) -> String {
         output.push_str(&rest[..at]);
         rest = &rest[at + 1..];
         let decoded = rest
-            .get(..rest.floor_char_boundary(16))
+            .get(..crate::text::floor_char_boundary(rest, 16))
             .and_then(|head| head.split_once(';'))
             .and_then(|(name, _)| entity(name).map(|c| (name.len() + 1, c)));
         if let Some((len, c)) = decoded {

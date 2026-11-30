@@ -175,6 +175,68 @@ pub fn fallback_light() -> bool {
         .is_some_and(|bg| matches!(bg, 7 | 11 | 14 | 15 | 230..=255))
 }
 
+enum WaitRead {
+    Ready,
+    Timeout,
+    Closed,
+}
+
+fn wait_readable(fd: i32, timeout_ms: i32) -> io::Result<WaitRead> {
+    if fd >= 0 && (fd as usize) < libc::FD_SETSIZE {
+        let mut set = std::mem::MaybeUninit::<libc::fd_set>::uninit();
+        let mut tv = libc::timeval {
+            tv_sec: (timeout_ms / 1000) as libc::time_t,
+            tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
+        };
+        let ready = unsafe {
+            libc::FD_ZERO(set.as_mut_ptr());
+            libc::FD_SET(fd, set.as_mut_ptr());
+            libc::select(
+                fd + 1,
+                set.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(WaitRead::Timeout);
+            }
+            return Err(error);
+        }
+        return Ok(if ready > 0 {
+            WaitRead::Ready
+        } else {
+            WaitRead::Timeout
+        });
+    }
+    let mut probe = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut probe, 1, timeout_ms) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(WaitRead::Timeout);
+        }
+        return Err(error);
+    }
+    if ready == 0 {
+        return Ok(WaitRead::Timeout);
+    }
+    if probe.revents & libc::POLLIN != 0 {
+        Ok(WaitRead::Ready)
+    } else if probe.revents & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP) != 0 {
+        Ok(WaitRead::Closed)
+    } else {
+        Ok(WaitRead::Timeout)
+    }
+}
+
 fn probe_bytes(osc: Osc66, timeout: Duration) -> io::Result<Vec<u8>> {
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let mut query = String::from("\x1b[H\x1b]11;?\x07");
@@ -184,34 +246,21 @@ fn probe_bytes(osc: Osc66, timeout: Duration) -> io::Result<Vec<u8>> {
     query.push_str("\x1b[?u\x1b[5n\x1b[c");
     tty.write_all(query.as_bytes())?;
     tty.flush()?;
-    let mut probe = libc::pollfd {
-        fd: tty.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    let fd = tty.as_raw_fd();
     let start = Instant::now();
     let mut response = Vec::with_capacity(256);
     while let Some(remaining) = timeout.checked_sub(start.elapsed()) {
         if remaining.is_zero() || response.len() >= 4096 || pending_signal().is_some() {
             break;
         }
-        // The live file owns the descriptor. poll and read borrow it only within this loop.
-        let ready = unsafe { libc::poll(&mut probe, 1, remaining.as_millis().clamp(1, 20) as i32) };
-        if ready == 0 {
-            continue;
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if probe.revents & libc::POLLIN == 0 {
-            break;
+        // Use select(2) because macOS XNU poll(2) returns POLLNVAL on /dev/tty.
+        match wait_readable(fd, remaining.as_millis().clamp(1, 20) as i32)? {
+            WaitRead::Ready => {}
+            WaitRead::Timeout => continue,
+            WaitRead::Closed => break,
         }
         let mut bytes = [0; 256];
-        let n = unsafe { libc::read(probe.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+        let n = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
         if n <= 0 {
             break;
         }

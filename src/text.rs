@@ -309,6 +309,17 @@ fn safe_text(s: &str) -> Cow<'_, str> {
     )
 }
 
+pub fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 pub fn safe(s: &str) -> String {
     safe_text(s).into_owned()
 }
@@ -539,7 +550,7 @@ pub fn wrap(items: &[Glyph], limit: usize) -> Vec<Range<usize>> {
                     url_idx += 1;
                 }
                 let natural = match urls.get(url_idx) {
-                    Some((url_width, range)) if to == range.start => !close(first(&items[to])),
+                    Some((_url_width, range)) if to == range.start => !close(first(&items[to])),
                     Some((url_width, range)) if range.contains(&to) => {
                         *url_width > limit
                             && (items[to - 1].kind == GlyphKind::SoftBreak

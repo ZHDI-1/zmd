@@ -130,7 +130,8 @@ pub fn is_ansi_language(language: &str) -> bool {
 
 /// Looks for a shebang or other grammar marker in at most 256 bytes of the first line.
 pub fn infer_language(first_line: &str) -> Option<&'static str> {
-    let prefix = &first_line[..first_line.floor_char_boundary(MAX_FIRST_LINE_BYTES)];
+    let prefix =
+        &first_line[..crate::text::floor_char_boundary(first_line, MAX_FIRST_LINE_BYTES)];
     let line = prefix.split('\n').next()?.trim_end_matches('\r');
     SYNTAX
         .find_syntax_by_first_line(line)
