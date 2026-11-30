@@ -779,3 +779,17 @@ mod terminal {
         pty.quit();
     }
 }
+
+#[test]
+fn initial_search_uses_the_cursor_column_in_both_directions() {
+    let source = "ahead needle middle cursor here then needle tail\n\nafter needle\n";
+    for (direction, column) in [("/", 37), ("?", 6)] {
+        let mut app = app(source, None, None, (80, 20));
+        search(&mut app, "cursor", "Enter");
+        keys(
+            &mut app,
+            &[direction, "n", "e", "e", "d", "l", "e", "Enter"],
+        );
+        assert_eq!(app.cursor.col, column);
+    }
+}
