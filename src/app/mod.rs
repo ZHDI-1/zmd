@@ -58,6 +58,7 @@ struct Prompt {
     previous_query: search::Query,
     temp_unfolded: Vec<(HeadingKey, Option<bool>)>,
     entries: Vec<links::PickerEntry>,
+    expanded_search_lines: Option<Vec<Line>>,
 }
 
 enum Overlay {
@@ -549,6 +550,9 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        if let Some(Overlay::Prompt(prompt)) = &mut self.overlay {
+            prompt.expanded_search_lines = None;
+        }
         self.lines = self.build_lines(false);
         self.block_overflow.clear();
         for line in &self.lines {
@@ -1352,6 +1356,7 @@ impl App {
             },
             temp_unfolded: Vec::new(),
             entries,
+            expanded_search_lines: None,
         }));
     }
 

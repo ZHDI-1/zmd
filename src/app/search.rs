@@ -187,6 +187,10 @@ impl<'a> SearchRow<'a> {
 
 impl App {
     pub(super) fn refresh_search(&mut self) {
+        self.search_with_layout(&mut None);
+    }
+
+    fn search_with_layout(&mut self, expanded: &mut Option<Vec<Line>>) {
         self.query.index = None;
         self.query.hits = Arc::default();
         self.query.positions.clear();
@@ -215,16 +219,21 @@ impl App {
             }
         };
         let isolated = matches!(self.view, View::Zoom(_) | View::Raw(_) | View::Footnote);
-        let full = (!raw
+        let lines = if !raw
             && !matches!(self.view, View::Zoom(_) | View::Raw(_))
             && self
                 .doc
                 .folds
                 .iter()
                 .enumerate()
-                .any(|(id, _)| self.fold_closed(id)))
-        .then(|| self.build_lines(true));
-        let lines = full.as_deref().unwrap_or(&self.lines);
+                .any(|(id, _)| self.fold_closed(id))
+        {
+            expanded
+                .get_or_insert_with(|| self.build_lines(true))
+                .as_slice()
+        } else {
+            &self.lines
+        };
         let mut rows = search_rows(lines).peekable();
         let mut hits = Vec::new();
         let limit = MAX_SEARCH_HITS + 1;
@@ -381,7 +390,7 @@ impl App {
         self.query.input.clone_from(&prompt.input);
         self.query.backward = backward;
         self.status.clear();
-        self.refresh_search();
+        self.search_with_layout(&mut prompt.expanded_search_lines);
         if self.query.hits.is_empty() {
             return;
         }
