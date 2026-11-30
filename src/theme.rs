@@ -50,6 +50,42 @@ pub enum Surface {
     Found,
 }
 
+#[derive(Clone, Copy)]
+struct Semantic {
+    danger: Color,
+    info: Color,
+    success: Color,
+    important: Color,
+    warning: Color,
+    quote: Color,
+    inline_code: Color,
+}
+
+impl Semantic {
+    fn from_hex([danger, info, success, important, warning, quote, inline_code]: [u32; 7]) -> Self {
+        Self {
+            danger: rgb(danger),
+            info: rgb(info),
+            success: rgb(success),
+            important: rgb(important),
+            warning: rgb(warning),
+            quote: rgb(quote),
+            inline_code: rgb(inline_code),
+        }
+    }
+
+    fn slot(&self, slot: u8) -> Color {
+        match slot % 6 {
+            0 => self.danger,
+            1 => self.info,
+            2 => self.success,
+            3 => self.important,
+            4 => self.warning,
+            _ => self.quote,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Palette {
     pub name: &'static str,
@@ -60,7 +96,8 @@ pub struct Palette {
     guide: Color,
     code: Color,
     zebra: Color,
-    accents: [Color; 6],
+    headings: [Color; 6],
+    semantic: Semantic,
 }
 
 fn rgb(hex: u32) -> Color {
@@ -143,62 +180,102 @@ impl Palette {
             Theme::Auto => Theme::GruvboxDark,
             explicit => explicit,
         };
-        let (name, light, base, accent) = match theme {
+        let (name, light, base, headings, semantic) = match theme {
             Theme::Auto | Theme::GruvboxDark => (
                 "gruvbox-dark",
                 false,
                 [0x282828, 0xebdbb2, 0xa89984, 0x665c54, 0x32302f, 0x2d2b29],
-                [0xfabd2f, 0x83a598, 0x8ec07c, 0xd3869b, 0xfe8019, 0xb8bb26],
+                [0xfabd2f, 0x83a598, 0xb8bb26, 0xd3869b, 0xfe8019, 0x8ec07c],
+                [
+                    0xfc6553, 0x83a598, 0xb8bb26, 0xd3869b, 0xfabd2f, 0x8ec07c, 0xfe8019,
+                ],
             ),
             Theme::GruvboxLight => (
                 "gruvbox-light",
                 true,
                 [0xfbf1c7, 0x3c3836, 0x665c54, 0xbdae93, 0xf2e5bc, 0xf6ecc6],
                 [0x9d0006, 0x076678, 0x386c4d, 0x8f3f71, 0x9c4f0b, 0x5a6310],
+                [
+                    0x9d0006, 0x076678, 0x386c4d, 0x8f3f71, 0x9c4300, 0x5c534a, 0xaf3a03,
+                ],
             ),
             Theme::CatppuccinLatte => (
                 "catppuccin-latte",
                 true,
                 [0xeff1f5, 0x272938, 0x55576c, 0xa9adc1, 0xe6e9ef, 0xeaeef4],
                 [0x6c36a7, 0x175591, 0x255b3a, 0x96285b, 0x85450e, 0x2e575f],
+                [
+                    0xb51738, 0x175591, 0x255b3a, 0x6c36a7, 0x9a5204, 0x2e575f, 0xa14312,
+                ],
             ),
             Theme::CatppuccinMocha => (
                 "catppuccin-mocha",
                 false,
                 [0x1e1e2e, 0xcdd6f4, 0xa6adc8, 0x626680, 0x262638, 0x232334],
                 [0xcba6f7, 0x89b4fa, 0xa6e3a1, 0xf5c2e7, 0xfab387, 0x94e2d5],
+                [
+                    0xf38ba8, 0x89b4fa, 0xa6e3a1, 0xcba6f7, 0xf9e2af, 0x94e2d5, 0xfab387,
+                ],
             ),
             Theme::Paper => (
                 "paper",
                 true,
                 [0xfcfcf9, 0x22232a, 0x565661, 0xb7b8be, 0xf1f2f4, 0xf6f7f8],
                 [0x253d79, 0x185a81, 0x265c53, 0x793b70, 0x84320c, 0x43561b],
+                [
+                    0xb42318, 0x185a81, 0x265c53, 0x793b70, 0x9a4a06, 0x4b5563, 0x84320c,
+                ],
             ),
             Theme::Sepia => (
                 "sepia",
                 true,
                 [0xf4e6cd, 0x33251e, 0x635044, 0xad957e, 0xe9dac0, 0xefe2ca],
                 [0x762f2d, 0x254f62, 0x375840, 0x753955, 0x793a0e, 0x4d561b],
+                [
+                    0x9e2320, 0x254f62, 0x2f5d40, 0x753955, 0x8a4b08, 0x5b5548, 0x793a0e,
+                ],
             ),
             Theme::Terminal => {
-                let accents = if terminal_light {
-                    [
-                        Color::DarkRed,
-                        Color::DarkGreen,
-                        Color::DarkBlue,
-                        Color::DarkMagenta,
-                        Color::DarkYellow,
-                        Color::DarkCyan,
-                    ]
+                let (headings, semantic) = if terminal_light {
+                    (
+                        [
+                            Color::DarkRed,
+                            Color::DarkBlue,
+                            Color::DarkGreen,
+                            Color::DarkMagenta,
+                            Color::DarkYellow,
+                            Color::DarkCyan,
+                        ],
+                        Semantic {
+                            danger: Color::DarkRed,
+                            info: Color::DarkBlue,
+                            success: Color::DarkGreen,
+                            important: Color::DarkMagenta,
+                            warning: Color::DarkYellow,
+                            quote: Color::DarkCyan,
+                            inline_code: Color::DarkYellow,
+                        },
+                    )
                 } else {
-                    [
-                        Color::Red,
-                        Color::Green,
-                        Color::Cyan,
-                        Color::Magenta,
-                        Color::Yellow,
-                        Color::Blue,
-                    ]
+                    (
+                        [
+                            Color::Red,
+                            Color::Cyan,
+                            Color::Green,
+                            Color::Magenta,
+                            Color::Yellow,
+                            Color::Blue,
+                        ],
+                        Semantic {
+                            danger: Color::Red,
+                            info: Color::Cyan,
+                            success: Color::Green,
+                            important: Color::Magenta,
+                            warning: Color::Yellow,
+                            quote: Color::Blue,
+                            inline_code: Color::Yellow,
+                        },
+                    )
                 };
                 return Self {
                     name: "terminal",
@@ -213,7 +290,8 @@ impl Palette {
                     guide: Color::DarkGrey,
                     code: Color::Reset,
                     zebra: Color::Reset,
-                    accents,
+                    headings,
+                    semantic,
                 };
             }
         };
@@ -227,7 +305,8 @@ impl Palette {
             guide,
             code,
             zebra,
-            accents: accent.map(rgb),
+            headings: headings.map(rgb),
+            semantic: Semantic::from_hex(semantic),
         }
     }
 
@@ -252,38 +331,50 @@ impl Palette {
             Surface::Code => self.code,
             Surface::CodeHeader => mix(self.code, self.muted, if self.light { 0.07 } else { 0.09 }),
             Surface::InlineCode => mix(self.bg, self.code, 0.88),
-            Surface::Highlight => mix(self.bg, rgb(0xe3aa38), if self.light { 0.23 } else { 0.16 }),
+            Surface::Highlight => mix(
+                self.bg,
+                self.semantic.warning,
+                if self.light { 0.16 } else { 0.17 },
+            ),
             Surface::Spoiler => mix(self.bg, self.muted, 0.13),
-            Surface::LineHighlight => mix(self.code, self.accents[1], 0.16),
+            Surface::LineHighlight => mix(self.code, self.semantic.info, 0.16),
             Surface::Zebra => self.zebra,
             Surface::Card => mix(self.bg, self.muted, if self.light { 0.035 } else { 0.055 }),
             Surface::CardAlt => mix(self.bg, self.muted, if self.light { 0.03 } else { 0.045 }),
             Surface::CardBand => mix(self.bg, self.muted, if self.light { 0.075 } else { 0.095 }),
             Surface::Folded => mix(
                 self.bg,
-                self.accents[1],
+                self.semantic.info,
                 if self.light { 0.10 } else { 0.14 },
             ),
-            Surface::Header => mix(self.bg, self.accents[1], if self.light { 0.08 } else { 0.12 }),
+            Surface::Header => mix(
+                self.bg,
+                self.semantic.info,
+                if self.light { 0.08 } else { 0.12 },
+            ),
             Surface::Popup => mix(self.bg, self.muted, if self.light { 0.05 } else { 0.07 }),
             Surface::Callout(slot) => mix(
                 self.bg,
-                self.accents[usize::from(slot) % 6],
+                self.semantic.slot(slot),
                 if self.light { 0.06 } else { 0.08 },
             ),
-            Surface::Insert => mix(self.bg, self.accents[2], if self.light { 0.14 } else { 0.16 }),
+            Surface::Insert => mix(
+                self.bg,
+                self.semantic.success,
+                if self.light { 0.14 } else { 0.16 },
+            ),
             Surface::Delete => mix(
                 self.bg,
-                rgb(if self.light { 0xa32124 } else { 0xe46b72 }),
+                self.semantic.danger,
                 if self.light { 0.13 } else { 0.17 },
             ),
-            Surface::Found => mix(self.bg, self.accents[4], 0.24),
-            Surface::Selected => mix(self.bg, self.accents[1], 0.24),
+            Surface::Found => mix(self.bg, self.semantic.warning, 0.24),
+            Surface::Selected => mix(self.bg, self.semantic.info, 0.24),
         }
     }
 
-    fn accent(&self, level: u8) -> Color {
-        self.accents[usize::from(level.saturating_sub(1)).min(5)]
+    fn heading(&self, level: u8) -> Color {
+        self.headings[usize::from(level.saturating_sub(1)).min(5)]
     }
 
     pub fn foreground(&self, role: Role, surface: Option<Surface>, focused: bool) -> Color {
@@ -297,22 +388,20 @@ impl Palette {
             _ if !focused => self.muted,
             Role::Text => self.text,
             Role::Muted | Role::Edge => self.muted,
-            Role::Link | Role::Node => self.accents[1],
-            Role::Code => self.accents[4],
-            Role::Heading(level) => self.accent(level),
-            Role::Callout(slot) => self.accents[usize::from(slot) % 6],
+            Role::Link | Role::Node => self.semantic.info,
+            Role::Code => self.semantic.inline_code,
+            Role::Heading(level) => self.heading(level),
+            Role::Callout(slot) => self.semantic.slot(slot),
             Role::Syntax([r, g, b]) if self.bg != Color::Reset => Color::Rgb { r, g, b },
             Role::Syntax([r, g, b]) => {
                 if r.abs_diff(g).max(g.abs_diff(b)).max(b.abs_diff(r)) < 22 {
                     self.text
+                } else if r >= g && r >= b {
+                    self.semantic.danger
+                } else if g >= b {
+                    self.semantic.success
                 } else {
-                    self.accents[if r >= g && r >= b {
-                        0
-                    } else if g >= b {
-                        1
-                    } else {
-                        2
-                    }]
+                    self.semantic.info
                 }
             }
         };

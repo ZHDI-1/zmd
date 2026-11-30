@@ -58,11 +58,11 @@ def render_themes_sheet(out_dir, font_stack, scale):
     ]
     themes_data = [
         (
-            "gruvbox-light (基准参考)", "#fbf1c7", "#3c3836", "#665c54", "#f2e5bc", True,
+            "gruvbox-light (基准参考 · G2)", "#fbf1c7", "#3c3836", "#665c54", "#f2e5bc", True,
             ["#9d0006", "#076678", "#386c4d", "#8f3f71", "#9c4f0b", "#5a6310"],
             ["#9d0006", "#076678", "#386c4d", "#8f3f71", "#9c4f0b", "#5a6310"],
-            ["#9d0006", "#076678", "#386c4d", "#8f3f71", "#9c4f0b", "#5a6310", "#af3a03"],
-            "现行已精调；拆槽后保留全部原色，微调 InlineCode(#af3a03) 与 Warning 区分",
+            ["#9d0006", "#076678", "#386c4d", "#8f3f71", "#9c4300", "#5c534a", "#af3a03"],
+            "G2 精调：Warn 提深偏橙(#9c4300 5.2:1) + Quote 暖炭灰(#5c534a 6.0:1) 彻底拉开区分度",
         ),
         (
             "gruvbox-dark", "#282828", "#ebdbb2", "#a89984", "#32302f", False,
