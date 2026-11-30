@@ -1424,7 +1424,19 @@ fn picker(
     let count = items.len();
     let title = picker_title(app, prompt.kind);
     if items.is_empty() {
-        items.push(("No matches".into(), Role::Muted, false));
+        let empty = if prompt.scan_note.is_some() {
+            "No matches in scanned files"
+        } else {
+            "No matches"
+        };
+        items.push((empty.into(), Role::Muted, false));
+    }
+    let mut detail = format!("{count} {}", if count == 1 { "match" } else { "matches" });
+    if let Some(note) = &prompt.scan_note {
+        detail.push(' ');
+        detail.push_str(app.icons.typo.mid_dot.as_ref());
+        detail.push(' ');
+        detail.push_str(note);
     }
     let height = app.height.saturating_sub(5).max(1);
     let offset = prompt
@@ -1440,7 +1452,7 @@ fn picker(
         rows,
         Popup {
             title: &title,
-            detail: format!("{count} {}", if count == 1 { "match" } else { "matches" }),
+            detail,
             filter: Some(&prompt.input),
             keys: &keys,
             bottom: false,
@@ -1706,6 +1718,36 @@ mod tests {
         assert!(y > 0 && y < 16);
         assert!(rows[y].base.contains(" / s"));
         assert!(rows[y].base.contains(&position(x - 4, y)));
+    }
+
+    #[test]
+    fn backlink_picker_discloses_skipped_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.md");
+        let journal = dir.path().join("journal.md");
+        std::fs::write(&target, "# Destination").unwrap();
+        let mut app = App::new(
+            "# Destination".into(),
+            Some(target),
+            Some(dir.path().into()),
+            Default::default(),
+            Default::default(),
+            (80, 24),
+            navigation::Positions::new(None),
+        );
+        for (contents, expected) in [
+            ("x".repeat(256 * 1024 + 1), "1 file skipped"),
+            ("nothing here".into(), "No matches"),
+            ("[destination](target.md)".into(), "journal.md:1"),
+        ] {
+            std::fs::write(&journal, contents).unwrap();
+            app.key("g");
+            app.key("b");
+            let screen: String = frame(&app).0.into_iter().map(|row| row.base).collect();
+            assert!(screen.contains(expected), "{expected}");
+            assert_eq!(screen.contains("file skipped"), expected == "1 file skipped");
+            app.key("Esc");
+        }
     }
 
     fn reader(
