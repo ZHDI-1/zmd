@@ -428,6 +428,23 @@ fn link_keys_spoilers_rich_footnotes_and_deferred_reload() {
 }
 
 #[test]
+fn incremental_search_finds_hidden_text_after_reflow() {
+    let input = "# Folded\n\nA long sentence that wraps differently at each width. Hidden needle.\n";
+    let mut app = app(input, None, None, (32, 12));
+    keys(&mut app, &["z", "M"]);
+    search(&mut app, "absent", "");
+    app.resize(72, 14);
+    for _ in 0.."absent".len() {
+        app.key("Backspace");
+    }
+    keys(&mut app, &["n", "e", "e", "d", "l", "e"]);
+    assert_eq!(app.source_line(), 3);
+    assert!(app.active_line().plain(0, 72).contains("needle"));
+    app.key("Esc");
+    assert!(!visible(&app).contains("Hidden needle"));
+}
+
+#[test]
 fn visible_search_ignores_link_urls_restores_folds_and_keeps_yank_motion_pure() {
     let input = "[xyz](xyz) xyz\n\n# Folded\n\nHidden needle\n\n## Inner\n\nOther text\n";
     let mut app = app(input, None, None, (50, 10));
