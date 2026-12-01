@@ -101,6 +101,8 @@ pub enum ChromeKind {
     Footnote,
     Spoiler,
     Disambiguate,
+    Review,
+    CommentEdit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -156,6 +158,8 @@ pub struct ChromeIcons {
     pub footnote: Cow<'static, str>,
     pub spoiler: Cow<'static, str>,
     pub disambiguate: Cow<'static, str>,
+    pub review: Cow<'static, str>,
+    pub comment_edit: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -236,6 +240,53 @@ impl BoxGlyphs {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewIcons {
+    pub comment: Cow<'static, str>,
+    pub edit: Cow<'static, str>,
+    pub outdated: Cow<'static, str>,
+    pub resolved: Cow<'static, str>,
+}
+
+impl ReviewIcons {
+    pub fn nerd() -> Self {
+        Self {
+            comment: Cow::Borrowed("󰆉"),
+            edit: Cow::Borrowed("󱋄"),
+            outdated: Cow::Borrowed("󰅾"),
+            resolved: Cow::Borrowed("󰆀"),
+        }
+    }
+
+    pub fn unicode() -> Self {
+        Self {
+            comment: Cow::Borrowed("◈"),
+            edit: Cow::Borrowed("◈"),
+            outdated: Cow::Borrowed("~"),
+            resolved: Cow::Borrowed("✓"),
+        }
+    }
+
+    pub fn ascii() -> Self {
+        Self {
+            comment: Cow::Borrowed("*"),
+            edit: Cow::Borrowed(">"),
+            outdated: Cow::Borrowed("~"),
+            resolved: Cow::Borrowed("v"),
+        }
+    }
+}
+
+/// Partial override overlay for review icons (`IconSet::review`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReviewIconOverrides {
+    pub comment: Option<String>,
+    pub edit: Option<String>,
+    pub outdated: Option<String>,
+    pub resolved: Option<String>,
+}
+
 /// Vertical rails, hairlines, and shading glyphs for quotes, callouts, chrome, and spoilers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RailGlyphs {
@@ -246,6 +297,8 @@ pub struct RailGlyphs {
     pub scrollbar_track: Cow<'static, str>,
     pub h2_hairline: Cow<'static, str>,
     pub spoiler_shade: Cow<'static, str>,
+    pub review: Cow<'static, str>,
+    pub review_edit: Cow<'static, str>,
 }
 
 impl RailGlyphs {
@@ -258,6 +311,8 @@ impl RailGlyphs {
             scrollbar_track: Cow::Borrowed("▏"),
             h2_hairline: Cow::Borrowed("▔"),
             spoiler_shade: Cow::Borrowed("░"),
+            review: Cow::Borrowed("▎"),
+            review_edit: Cow::Borrowed("┃"),
         }
     }
 
@@ -270,6 +325,8 @@ impl RailGlyphs {
             scrollbar_track: Cow::Borrowed("|"),
             h2_hairline: Cow::Borrowed("-"),
             spoiler_shade: Cow::Borrowed("#"),
+            review: Cow::Borrowed("|"),
+            review_edit: Cow::Borrowed("|"),
         }
     }
 }
@@ -352,6 +409,8 @@ pub struct RailGlyphOverrides {
     pub scrollbar_track: Option<String>,
     pub h2_hairline: Option<String>,
     pub spoiler_shade: Option<String>,
+    pub review: Option<String>,
+    pub review_edit: Option<String>,
 }
 
 /// Partial override overlay for typographic separators, arrows, and fallbacks (`IconSet::typo`).
@@ -401,6 +460,7 @@ pub struct IconOverrides {
     pub box_chars: Option<BoxGlyphOverrides>,
     pub rails: Option<RailGlyphOverrides>,
     pub typo: Option<TypoGlyphOverrides>,
+    pub review: Option<ReviewIconOverrides>,
     pub diagram: Option<DiagramOverrides>,
 }
 
@@ -430,6 +490,7 @@ pub struct IconSet {
     pub box_chars: BoxGlyphs,
     pub rails: RailGlyphs,
     pub typo: TypoGlyphs,
+    pub review: ReviewIcons,
     pub diagram: DiagramGlyphs,
 }
 
@@ -513,6 +574,8 @@ impl IconSet {
                 footnote: Cow::Borrowed("󰃀"),
                 spoiler: Cow::Borrowed("󰛑"),
                 disambiguate: Cow::Borrowed("󰌹"),
+                review: Cow::Borrowed("󰆉"),
+                comment_edit: Cow::Borrowed("󱋄"),
             },
             code_wrap: Cow::Borrowed("󰘍"),
             rule_diamond: Cow::Borrowed("󰜌"),
@@ -538,6 +601,7 @@ impl IconSet {
             box_chars: BoxGlyphs::unicode(),
             rails: RailGlyphs::unicode(),
             typo: TypoGlyphs::unicode(),
+            review: ReviewIcons::nerd(),
             diagram: DiagramGlyphs::nerd(),
         }
     }
@@ -597,6 +661,8 @@ impl IconSet {
                 footnote: Cow::Borrowed(""),
                 spoiler: Cow::Borrowed(""),
                 disambiguate: Cow::Borrowed(""),
+                review: Cow::Borrowed("◈"),
+                comment_edit: Cow::Borrowed("◈"),
             },
             code_wrap: Cow::Borrowed("↪"),
             rule_diamond: Cow::Borrowed("◇"),
@@ -622,6 +688,7 @@ impl IconSet {
             box_chars: BoxGlyphs::unicode(),
             rails: RailGlyphs::unicode(),
             typo: TypoGlyphs::unicode(),
+            review: ReviewIcons::unicode(),
             diagram: DiagramGlyphs::unicode(),
         }
     }
@@ -681,6 +748,8 @@ impl IconSet {
                 footnote: Cow::Borrowed(""),
                 spoiler: Cow::Borrowed(""),
                 disambiguate: Cow::Borrowed(""),
+                review: Cow::Borrowed("*"),
+                comment_edit: Cow::Borrowed(">"),
             },
             code_wrap: Cow::Borrowed(">"),
             rule_diamond: Cow::Borrowed("*"),
@@ -706,6 +775,7 @@ impl IconSet {
             box_chars: BoxGlyphs::ascii(),
             rails: RailGlyphs::ascii(),
             typo: TypoGlyphs::ascii(),
+            review: ReviewIcons::ascii(),
             diagram: DiagramGlyphs::ascii(),
         }
     }
@@ -775,6 +845,14 @@ impl IconSet {
                 &mut self.rails.spoiler_shade,
                 rails.spoiler_shade.as_deref(),
             );
+            apply_single_cell_slot(&mut self.rails.review, rails.review.as_deref());
+            apply_single_cell_slot(&mut self.rails.review_edit, rails.review_edit.as_deref());
+        }
+        if let Some(review) = &overrides.review {
+            apply_single_cell_slot(&mut self.review.comment, review.comment.as_deref());
+            apply_single_cell_slot(&mut self.review.edit, review.edit.as_deref());
+            apply_single_cell_slot(&mut self.review.outdated, review.outdated.as_deref());
+            apply_single_cell_slot(&mut self.review.resolved, review.resolved.as_deref());
         }
         if let Some(typo) = &overrides.typo {
             apply_single_cell_slot(&mut self.typo.mid_dot, typo.mid_dot.as_deref());
@@ -961,6 +1039,8 @@ impl IconSet {
             ChromeKind::Footnote => self.chrome.footnote.as_ref(),
             ChromeKind::Spoiler => self.chrome.spoiler.as_ref(),
             ChromeKind::Disambiguate => self.chrome.disambiguate.as_ref(),
+            ChromeKind::Review => self.chrome.review.as_ref(),
+            ChromeKind::CommentEdit => self.chrome.comment_edit.as_ref(),
         }
     }
 
@@ -1080,6 +1160,14 @@ mod tests {
                 ("chrome.footnote", &icons.chrome.footnote),
                 ("chrome.spoiler", &icons.chrome.spoiler),
                 ("chrome.disambiguate", &icons.chrome.disambiguate),
+                ("chrome.review", &icons.chrome.review),
+                ("chrome.comment_edit", &icons.chrome.comment_edit),
+                ("review.comment", &icons.review.comment),
+                ("review.edit", &icons.review.edit),
+                ("review.outdated", &icons.review.outdated),
+                ("review.resolved", &icons.review.resolved),
+                ("rails.review", &icons.rails.review),
+                ("rails.review_edit", &icons.rails.review_edit),
                 ("code_wrap", &icons.code_wrap),
                 ("rule_diamond", &icons.rule_diamond),
                 ("rule_dot", &icons.rule_dot),
