@@ -76,9 +76,9 @@ open target/ui-lab/capture/capture.png
 
 ---
 
-### 3.2 侧栏 / 浮层弹窗 / `F1` 帮助面板打磨（Pending — macOS 本地推进）
-待 2.1 / 2.2 / 2.3 定案后，在 macOS 本地结合实时 PNG 复查再推进：
-- 侧栏 `Outline` 顶部增加轻底色/极细分隔，选中行用清晰导轨替代微小 `▸`；
+### 3.2 侧栏 / 浮层弹窗 / `F1` 帮助面板打磨（Pending — 已归档至 [docs/TODO.md](TODO.md)）
+待后续在 macOS 本地结合实时 PNG 复查推进（完整待办与待拍板项见 [docs/TODO.md](TODO.md)，包含 H5/H6 图标升级选型、`Unicode` 图标集精调、LaTeX/Kitty RFC 等）：
+- 侧栏 `Outline` 顶部增加轻底色/极细分隔（选中行 `▎` 导轨已在 2.3 完成）；
 - 浮层选择器（`t` / `r` / `gl` / `gb`）：过滤词命中字符高亮 + 右对齐轻量行号/目标类型元信息；
 - `F1` 快捷键面板按 **Navigation / Folding / Search & Links / Copy & View** 分组；
 - 代码块不折行（`code_wrap = false`）右侧截断溢出微标。
