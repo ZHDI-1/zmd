@@ -24,6 +24,7 @@ choices!(Frontmatter, Open, Closed, Hidden);
 choices!(Icons, Nerd, Unicode, Ascii);
 choices!(CodeWidth, Measure, Full);
 choices!(CodeLinks, Reader, Editor);
+choices!(CommentEditorMode, Emacs, Vim);
 choices!(
     Theme,
     Auto,
@@ -80,6 +81,7 @@ pub struct Config {
     pub icons: Icons,
     pub live_reload: bool,
     pub theme: Theme,
+    pub comment_editor_mode: CommentEditorMode,
     pub keys: BTreeMap<String, String>,
     pub tmux_hook: Vec<String>,
 }
@@ -128,6 +130,7 @@ impl Default for Config {
             icons: Icons::Nerd,
             live_reload: true,
             theme: Theme::Auto,
+            comment_editor_mode: CommentEditorMode::Emacs,
             keys: BTreeMap::new(),
             tmux_hook: Vec::new(),
         }

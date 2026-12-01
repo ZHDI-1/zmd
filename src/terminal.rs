@@ -593,7 +593,7 @@ pub fn position(x: usize, y: usize) -> String {
     format!("\x1b[{};{}H", y + 1, x + 1)
 }
 
-const RESTORE_MODES: &str = "\x1b[?2026l\x1b[?7h";
+const RESTORE_MODES: &str = "\x1b[?2004l\x1b[?2026l\x1b[?7h";
 const RESTORE_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const LEAVE_SCREEN: &str = "\x1b[?25h\x1b[0m\x1b[?1049l";
 
@@ -649,9 +649,9 @@ impl Terminal {
         self.rows.clear();
         self.cursor = None;
         self.write(if self.mouse {
-            "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?25h\x1b[0m\x1b[2J"
+            "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?25h\x1b[0m\x1b[2J"
         } else {
-            "\x1b[?1049h\x1b[?25h\x1b[0m\x1b[2J"
+            "\x1b[?1049h\x1b[?2004h\x1b[?25h\x1b[0m\x1b[2J"
         })?;
         if self.enhanced_keys {
             self.write("\x1b[>1u")?;
