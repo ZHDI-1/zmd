@@ -773,14 +773,23 @@ fn apply_list_spacing(doc: &Document, lines: &mut Vec<Line>, mode: ListSpacing) 
     *lines = out;
 }
 
-fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: usize) -> usize {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockFrame {
+    pub x: usize,
+    pub width: usize,
+    pub space_above: usize,
+    pub space_below: usize,
+}
+
+fn section_indent_for_level(
+    level: u8,
+    is_heading: bool,
+    config: &Config,
+    budget: usize,
+) -> usize {
     if config.org_indent || !config.section_indent {
         return 0;
     }
-    let Some(section) = block.section else {
-        return 0;
-    };
-    let level = doc.sections[section].level;
     let indent = config.indent_width.max(1);
     let max_depth = if budget < 36 {
         0
@@ -793,13 +802,57 @@ fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: 
     } else {
         4
     };
-    let depth = if matches!(block.kind, Kind::Heading { .. }) {
+    let depth = if is_heading {
         usize::from(level.saturating_sub(2)).min(3)
     } else {
         usize::from(level.saturating_sub(1)).max(1)
     }
     .min(max_depth);
     depth * indent
+}
+
+fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: usize) -> usize {
+    let Some(section) = block.section else {
+        return 0;
+    };
+    section_indent_for_level(
+        doc.sections[section].level,
+        matches!(block.kind, Kind::Heading { .. }),
+        config,
+        budget,
+    )
+}
+
+/// Shared horizontal + vertical geometry for inline blocks (code, cards, inline review comments)
+/// inside a document section, using the exact same `document_x` and `section_indent` rules.
+pub fn section_body_frame(
+    doc: &Document,
+    section: Option<usize>,
+    pane_width: usize,
+    config: &Config,
+    next_is_blank: bool,
+) -> BlockFrame {
+    let width = pane_width.max(1);
+    let margins = document_margins(width);
+    let body = if config.alignment == Alignment::Full {
+        width.saturating_sub(margins * 2)
+    } else {
+        config.measure.min(width.saturating_sub(margins * 2))
+    }
+    .max(1);
+    let base_x = document_x(config, width, false);
+    let sec_pad = section.map_or(0, |sec| {
+        section_indent_for_level(doc.sections[sec].level, false, config, body)
+    });
+    let x = base_x + sec_pad;
+    let avail = width.saturating_sub(x);
+    let block_w = body.saturating_sub(sec_pad).min(avail).max(16.min(avail));
+    BlockFrame {
+        x,
+        width: block_w,
+        space_above: 1,
+        space_below: usize::from(!next_is_blank),
+    }
 }
 
 impl Layout<'_> {
