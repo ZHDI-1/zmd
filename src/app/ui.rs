@@ -17,7 +17,7 @@ use crate::{
     theme::{Role, Surface},
 };
 
-pub(super) const HELP_LEN: usize = 38;
+pub(super) const HELP_LEN: usize = 39;
 
 fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] {
     [
@@ -82,7 +82,7 @@ fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] 
             Cow::Borrowed("yy y{motion} / yt / yc"),
             "Yank line, motion, TSV or CSV",
         ),
-        (Cow::Borrowed("c / Y"), "Copy code/figure or section"),
+        (Cow::Borrowed("gc / Y"), "Copy code/figure or section"),
         (Cow::Borrowed("Enter / T"), "Zoom table or show cards"),
         (Cow::Borrowed("R / W  #"), "Raw code, wrap, line numbers"),
         (Cow::Borrowed("A / zi / zp"), "Width, Org guides, spacing"),
@@ -107,6 +107,10 @@ fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] 
             "Find backlinks or toggle spoiler",
         ),
         (Cow::Borrowed("raw:"), "Search source text"),
+        (
+            Cow::Borrowed("c / gr / gY / ]c"),
+            "Comment, review list, copy open, jump",
+        ),
     ]
 }
 
@@ -526,6 +530,34 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         row.pair = Some(y - 1);
     }
     marker(app, y, marker_x, app.cursor.row == index, row);
+    if !app.reviews.is_empty() {
+        let on_row = app.active_reviews_on_visual_row(index);
+        if !on_row.is_empty() {
+            let has_outdated = on_row
+                .iter()
+                .any(|c| c.status == crate::review::CommentStatus::Outdated);
+            let col = if marker_x >= horizontal + 3 {
+                Some(marker_x - 3)
+            } else if marker_x >= horizontal + 2 {
+                Some(marker_x - 2)
+            } else {
+                None
+            };
+            if let Some(cx) = col {
+                let icon = if has_outdated {
+                    app.icons.review.outdated.as_ref()
+                } else {
+                    app.icons.review.comment.as_ref()
+                };
+                let role = if has_outdated {
+                    Role::Callout(3)
+                } else {
+                    Role::Link
+                };
+                label(&mut row.base, app, (cx, y), 1, icon, role, None);
+            }
+        }
+    }
     if available == 0 {
         return cursor;
     }
@@ -1318,7 +1350,8 @@ pub(super) fn overlay_fits(width: usize, height: usize, kind: super::OverlayKind
     match kind {
         OverlayKind::Prompt(PromptKind::Search(_)) | OverlayKind::Hint => width >= 2 && height > 2,
         OverlayKind::Prompt(_) => popup_geometry(width.saturating_sub(4), height, true).is_some(),
-        OverlayKind::Preview | OverlayKind::Help => {
+        OverlayKind::Comment => width >= 24 && height >= 8,
+        OverlayKind::Reviews | OverlayKind::Preview | OverlayKind::Help => {
             popup_geometry(width.saturating_sub(4), height, false).is_some()
         }
     }
@@ -1464,6 +1497,391 @@ fn picker(
     .unwrap_or((1.min(app.width - 1), app.height - 1))
 }
 
+/// Paint an Editorial Rail read-only comment card:
+/// pure surface block + thin left rail (`▎`) + `icon  Lxx` header + wrapped body + 1-row bottom padding.
+fn paint_readonly_review_card(
+    app: &App,
+    rows: &mut [Row],
+    x: usize,
+    y: usize,
+    width: usize,
+    max_y: usize,
+    comment: &crate::review::ReviewComment,
+) -> usize {
+    if y >= max_y || width < 8 {
+        return 0;
+    }
+    let surface = Surface::Popup;
+    let rail = app.icons.rails.review.as_ref();
+    let ell = app.icons.typo.ellipsis.as_ref();
+    let inner_w = width.saturating_sub(4).max(1);
+    let body_rows = super::review::readonly_card_rows(comment, inner_w);
+    // 1 header + body_rows + 1 bottom padding row
+    let total_h = (1 + body_rows.len() + 1).min(max_y - y);
+
+    let is_warn = comment.status == crate::review::CommentStatus::Outdated
+        || comment.kind == crate::review::CommentKind::Issue;
+    let accent_role = if is_warn { Role::Callout(3) } else { Role::Link };
+    let rail_style = Style::role(accent_role);
+    let mut head_style = Style::role(accent_role);
+    head_style.bold = true;
+    let body_style = Style::role(Role::Text);
+
+    let icon = if comment.status == crate::review::CommentStatus::Outdated {
+        app.icons.review.outdated.as_ref()
+    } else {
+        app.icons.review.comment.as_ref()
+    };
+    let loc = if comment.anchor.source_start == comment.anchor.source_end {
+        format!("L{}", comment.anchor.source_start)
+    } else {
+        format!("L{}-L{}", comment.anchor.source_start, comment.anchor.source_end)
+    };
+    let header = format!("  {}", ellipsis(&format!("{icon}  {loc}"), inner_w, ell));
+
+    // Header row
+    label_styled(
+        &mut rows[y].base,
+        app,
+        (x, y),
+        width,
+        &[(rail, rail_style), (&header, head_style)],
+        Some(surface),
+    );
+    // Body rows
+    let body_count = body_rows.len().min(total_h.saturating_sub(1));
+    for (idx, line) in body_rows.iter().take(body_count).enumerate() {
+        let sy = y + 1 + idx;
+        let text = format!("  {}", ellipsis(line, inner_w, ell));
+        label_styled(
+            &mut rows[sy].base,
+            app,
+            (x, sy),
+            width,
+            &[(rail, rail_style), (&text, body_style)],
+            Some(surface),
+        );
+    }
+    // Bottom-only padding row (extends surface + left rail by 1 cell)
+    let pad_y = y + 1 + body_count;
+    if pad_y < y + total_h {
+        label_styled(
+            &mut rows[pad_y].base,
+            app,
+            (x, pad_y),
+            width,
+            &[(rail, rail_style), (" ", body_style)],
+            Some(surface),
+        );
+    }
+    total_h
+}
+
+/// Paint an E2 Editorial Rail active editing comment card:
+/// pure surface block + bold focus rail (`┃`) + `icon  Lxx` header + compact auto-growing body
+/// + optional first-time hint row (`Ctrl-x` dismisses permanently) + 1-row bottom padding.
+fn paint_editing_review_card(
+    app: &App,
+    rows: &mut [Row],
+    x: usize,
+    y: usize,
+    width: usize,
+    max_y: usize,
+    modal: &super::review::CommentModal,
+) -> (usize, (usize, usize)) {
+    let avail_h = max_y.saturating_sub(y);
+    if avail_h < 3 || width < 14 {
+        return (0, (x.min(app.width - 1), y.min(app.height - 1)));
+    }
+    let surface = Surface::Popup;
+    let rail = app.icons.rails.review_edit.as_ref();
+    let ell = app.icons.typo.ellipsis.as_ref();
+    let dot = app.icons.typo.mid_dot.as_ref();
+
+    let inner_w = width.saturating_sub(4).max(1);
+    let show_hint = !app.comment_hint_dismissed;
+    let hint_rows = usize::from(show_hint);
+    let chrome_rows = 1 + hint_rows + 1; // header + optional hint + 1 bottom pad
+    let want_body = app.comment_editor_visible_rows(modal, inner_w);
+    let editor_rows = want_body.min(avail_h.saturating_sub(chrome_rows)).max(1);
+    let has_bottom_pad = (1 + editor_rows + hint_rows) < avail_h;
+    let total_h = (1 + editor_rows + hint_rows + usize::from(has_bottom_pad)).min(avail_h);
+
+    let accent_role = if modal.editor.kind == crate::review::CommentKind::Issue {
+        Role::Callout(3)
+    } else {
+        Role::Link
+    };
+    let mut rail_style = Style::role(accent_role);
+    rail_style.bold = true;
+    let mut head_style = Style::role(accent_role);
+    head_style.bold = true;
+    let muted_style = Style::role(Role::Muted);
+    let text_style = Style::role(Role::Text);
+
+    // Header row: `┃  󱋄  L57` (no kind word; right side only Vim badge / char warn)
+    let icon = app.icons.review.edit.as_ref();
+    let loc = if modal.anchor.source_start == modal.anchor.source_end {
+        format!("L{}", modal.anchor.source_start)
+    } else {
+        format!("L{}-L{}", modal.anchor.source_start, modal.anchor.source_end)
+    };
+    let left_head = format!("  {icon}  {loc}");
+
+    let mut right_parts = Vec::new();
+    if let Some(badge) = modal.editor.mode_badge() {
+        right_parts.push(badge.to_owned());
+    }
+    let chars = modal.editor.char_count();
+    if chars >= crate::review::WARN_COMMENT_CHARS {
+        right_parts.push(format!("{chars}/{}", crate::review::MAX_COMMENT_CHARS));
+    }
+    let right_head = right_parts.join(&format!(" {dot} "));
+    let right_w = text::width(&right_head);
+    let left_budget = width.saturating_sub(3 + right_w + usize::from(right_w > 0));
+    let left_clipped = ellipsis(&left_head, left_budget, ell);
+    let pad_w = width
+        .saturating_sub(1 + text::width(&left_clipped) + right_w + usize::from(right_w > 0));
+    let pad = " ".repeat(pad_w);
+    let mut head_spans = vec![(rail, rail_style), (left_clipped.as_str(), head_style)];
+    if !right_head.is_empty() {
+        let rstyle = if chars >= crate::review::WARN_COMMENT_CHARS {
+            Style::role(Role::Callout(3))
+        } else {
+            muted_style
+        };
+        head_spans.push((pad.as_str(), muted_style));
+        head_spans.push((right_head.as_str(), rstyle));
+    }
+    label_styled(
+        &mut rows[y].base,
+        app,
+        (x, y),
+        width,
+        &head_spans,
+        Some(surface),
+    );
+
+    // Compact auto-growing editor body rows
+    let (wrapped, cursor_row, cursor_col) = modal.editor.visual_lines(inner_w);
+    let scroll = modal
+        .editor
+        .scroll_top
+        .min(wrapped.len().saturating_sub(editor_rows));
+    let visual = modal.editor.visual_range();
+    let body_y = y + 1;
+    for i in 0..editor_rows {
+        let sy = body_y + i;
+        let idx = scroll + i;
+        if let Some(wrow) = wrapped.get(idx) {
+            let selected =
+                visual.is_some_and(|(vs, ve)| wrow.byte_end > vs && wrow.byte_start < ve);
+            let row_surface = if selected { Surface::Selected } else { surface };
+            let content = format!("  {}", ellipsis(&wrow.text, inner_w, ell));
+            label_styled(
+                &mut rows[sy].base,
+                app,
+                (x, sy),
+                width,
+                &[(rail, rail_style), (&content, text_style)],
+                Some(row_surface),
+            );
+        } else {
+            label_styled(
+                &mut rows[sy].base,
+                app,
+                (x, sy),
+                width,
+                &[(rail, rail_style), (" ", text_style)],
+                Some(surface),
+            );
+        }
+    }
+
+    // Optional first-time hint row (permanently dismissed with Ctrl-x)
+    let mut next_y = body_y + editor_rows;
+    if show_hint && next_y < y + total_h {
+        let hint = format!(
+            "  {}",
+            ellipsis("Ctrl-s Save  Esc Close  Ctrl-x Hide", inner_w, ell)
+        );
+        label_styled(
+            &mut rows[next_y].base,
+            app,
+            (x, next_y),
+            width,
+            &[(rail, rail_style), (&hint, muted_style)],
+            Some(surface),
+        );
+        next_y += 1;
+    }
+
+    // Bottom-only padding row
+    if has_bottom_pad && next_y < y + total_h {
+        label_styled(
+            &mut rows[next_y].base,
+            app,
+            (x, next_y),
+            width,
+            &[(rail, rail_style), (" ", text_style)],
+            Some(surface),
+        );
+    }
+
+    let cy = body_y + cursor_row.saturating_sub(scroll).min(editor_rows - 1);
+    let cx = (x + 3 + cursor_col).min(x + width.saturating_sub(1));
+    (total_h, (cx.min(app.width - 1), cy.min(app.height - 1)))
+}
+
+/// Paint the wide-pane right margin review rail, positioned right next to the prose edge
+/// with a 4-column breathing gap and vertical collision push-down.
+fn paint_wide_review_rail(
+    app: &App,
+    rows: &mut [Row],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let (rail_x, rail_w) = app.review_rail_rect()?;
+    if start >= end {
+        return None;
+    }
+    let visible_end = app.top + end.saturating_sub(start);
+
+    enum RailItem<'a> {
+        Edit(&'a super::review::CommentModal),
+        Read(&'a crate::review::ReviewComment),
+    }
+
+    let mut items: Vec<(usize, RailItem<'_>)> = Vec::new();
+    let mut editing_id: Option<&str> = None;
+    if let Some(Overlay::Comment(modal)) = &app.overlay {
+        editing_id = modal.editing_id.as_deref();
+        let vrow = app
+            .anchor_visual_row(&modal.anchor)
+            .unwrap_or(app.cursor.row);
+        let desired_y = if vrow >= app.top && vrow < visible_end {
+            start + (vrow - app.top)
+        } else {
+            start
+        };
+        items.push((desired_y, RailItem::Edit(modal)));
+    }
+    if app.reviews_expanded {
+        for comment in &app.reviews {
+            if comment.status == crate::review::CommentStatus::Resolved {
+                continue;
+            }
+            if editing_id == Some(comment.id.as_str()) {
+                continue;
+            }
+            if let Some(vrow) = app.anchor_visual_row(&comment.anchor)
+                && vrow >= app.top
+                && vrow < visible_end
+            {
+                items.push((start + (vrow - app.top), RailItem::Read(comment)));
+            }
+        }
+    }
+    items.sort_by_key(|(y, item)| (*y, matches!(item, RailItem::Read(_))));
+
+    let mut next_free_y = start;
+    let mut edit_cursor = None;
+    for (desired_y, item) in items {
+        let y = desired_y.max(next_free_y);
+        if y >= end {
+            break;
+        }
+        match item {
+            RailItem::Edit(modal) => {
+                let inner_w = rail_w.saturating_sub(4).max(1);
+                let vis_h = app.comment_editor_visible_rows(modal, inner_w);
+                let hint_h = usize::from(!app.comment_hint_dismissed);
+                let need = (1 + vis_h + hint_h + 1).min(end - start);
+                let ey = if y + need > end {
+                    end.saturating_sub(need).max(next_free_y)
+                } else {
+                    y
+                };
+                let (used, cur) = paint_editing_review_card(app, rows, rail_x, ey, rail_w, end, modal);
+                edit_cursor = Some(cur);
+                next_free_y = (ey + used + 1).min(end);
+            }
+            RailItem::Read(comment) => {
+                let used = paint_readonly_review_card(app, rows, rail_x, y, rail_w, end, comment);
+                next_free_y = (y + used + 1).min(end);
+            }
+        }
+    }
+    edit_cursor
+}
+
+fn review_picker(
+    app: &App,
+    rows: &mut [Row],
+    picker: &super::review::ReviewPicker,
+) -> (usize, usize) {
+    let indices = app.review_picker_indices(picker.filter);
+    let dot = app.icons.typo.mid_dot.as_ref();
+    let mut items: Vec<(String, Role, bool)> = indices
+        .iter()
+        .enumerate()
+        .map(|(i, &idx)| {
+            let c = &app.reviews[idx];
+            let (status_mark, role) = match c.status {
+                crate::review::CommentStatus::Open => (app.icons.review.comment.as_ref(), Role::Text),
+                crate::review::CommentStatus::Outdated => {
+                    (app.icons.review.outdated.as_ref(), Role::Callout(3))
+                }
+                crate::review::CommentStatus::Resolved => {
+                    (app.icons.review.resolved.as_ref(), Role::Muted)
+                }
+            };
+            let loc = if c.anchor.source_start == c.anchor.source_end {
+                format!("L{}", c.anchor.source_start)
+            } else {
+                format!("L{}-{}", c.anchor.source_start, c.anchor.source_end)
+            };
+            let kind_part = c
+                .kind
+                .label()
+                .map(|l| format!(" [{l}]"))
+                .unwrap_or_default();
+            let preview = c.body.lines().next().unwrap_or("");
+            (
+                format!("{status_mark} {loc}{kind_part} {dot} {preview}"),
+                role,
+                i == picker.choice,
+            )
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(("No comments".into(), Role::Muted, false));
+    }
+    let title = format!("{} Reviews", app.icons.review.comment);
+    let detail = format!("{} {}", indices.len(), picker.filter.label());
+    let height = app.height.saturating_sub(5).max(1);
+    let offset = picker
+        .choice
+        .saturating_sub(height / 2)
+        .min(items.len().saturating_sub(height));
+    let keys = "Enter Jump  e Edit  x Resolve  d Del  y Copy  Tab Filter";
+    popup(
+        app,
+        rows,
+        Popup {
+            title: &title,
+            detail,
+            filter: None,
+            keys,
+            bottom: false,
+            width: 76,
+        },
+        &items,
+        offset,
+    )
+    .unwrap_or((1.min(app.width - 1), app.height - 1))
+}
+
 fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usize) {
     match &app.overlay {
         Some(Overlay::Prompt(prompt)) => match prompt.kind {
@@ -1504,6 +1922,8 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
                 picker(app, rows, prompt, items)
             }
         },
+        Some(Overlay::Comment(_)) => cursor,
+        Some(Overlay::Reviews(picker)) => review_picker(app, rows, picker),
         Some(Overlay::Hint { links, copies }) => {
             for (i, (&row, &col)) in links
                 .iter()
@@ -1607,12 +2027,25 @@ pub(super) fn frame(app: &App) -> (Vec<Row>, (usize, usize)) {
     if !raw && app.height > 1 {
         header(app, &mut rows[0]);
     }
-    for (y, row) in rows.iter_mut().enumerate().take(end).skip(start) {
-        let index = app.top + y - start;
-        if let Some(active) = app.lines.get(index) {
+    let mut edit_cursor = None;
+    let narrow_inline = !raw
+        && app.review_rail_width() == 0
+        && (app.reviews_expanded || matches!(app.overlay, Some(Overlay::Comment(_))));
+
+    if narrow_inline {
+        let editing_anchor = match &app.overlay {
+            Some(Overlay::Comment(modal)) => Some((
+                app.anchor_visual_row(&modal.anchor).unwrap_or(app.cursor.row),
+                modal,
+            )),
+            _ => None,
+        };
+        let mut y = start;
+        let mut index = app.top;
+        while y < end && index < app.lines.len() {
             let x = line(
                 app,
-                active,
+                &app.lines[index],
                 BodyRow {
                     index,
                     y,
@@ -1620,12 +2053,97 @@ pub(super) fn frame(app: &App) -> (Vec<Row>, (usize, usize)) {
                     pane,
                     horizontal,
                 },
-                row,
+                &mut rows[y],
             );
             if app.cursor.row == index {
                 cursor = (x, y);
             }
+            y += 1;
+
+            let frame = app.narrow_inline_frame(index);
+            let card_x = horizontal + frame.x;
+            let card_w = frame.width;
+            let mut painted_any = false;
+
+            // Push subsequent prose down for active narrow editing card
+            if let Some((arow, modal)) = editing_anchor
+                && arow == index
+                && y + frame.space_above < end
+            {
+                y += frame.space_above;
+                let (used, cur) =
+                    paint_editing_review_card(app, &mut rows, card_x, y, card_w, end, modal);
+                edit_cursor = Some(cur);
+                y = (y + used).min(end);
+                painted_any = true;
+            }
+
+            // Push subsequent prose down for narrow expanded read-only cards
+            if app.reviews_expanded {
+                let edit_id = editing_anchor.and_then(|(_, m)| m.editing_id.as_deref());
+                for comment in app.active_reviews_on_visual_row(index) {
+                    if y + frame.space_above >= end {
+                        break;
+                    }
+                    if edit_id == Some(comment.id.as_str()) {
+                        continue;
+                    }
+                    y += frame.space_above;
+                    let used =
+                        paint_readonly_review_card(app, &mut rows, card_x, y, card_w, end, comment);
+                    y = (y + used).min(end);
+                    painted_any = true;
+                }
+            }
+
+            if painted_any {
+                y = (y + frame.space_below).min(end);
+            }
+            index += 1;
         }
+        // Fallback if editing anchor scrolled above viewport
+        if edit_cursor.is_none()
+            && let Some((_, modal)) = editing_anchor
+        {
+            let frame = app.narrow_inline_frame(app.cursor.row);
+            let (_, cur) = paint_editing_review_card(
+                app,
+                &mut rows,
+                horizontal + frame.x,
+                start,
+                frame.width,
+                end,
+                modal,
+            );
+            edit_cursor = Some(cur);
+        }
+    } else {
+        for (y, row) in rows.iter_mut().enumerate().take(end).skip(start) {
+            let index = app.top + y - start;
+            if let Some(active) = app.lines.get(index) {
+                let x = line(
+                    app,
+                    active,
+                    BodyRow {
+                        index,
+                        y,
+                        bottom,
+                        pane,
+                        horizontal,
+                    },
+                    row,
+                );
+                if app.cursor.row == index {
+                    cursor = (x, y);
+                }
+            }
+        }
+        if !raw && app.review_rail_rect().is_some() {
+            edit_cursor = paint_wide_review_rail(app, &mut rows, start, end);
+        }
+    }
+    if let Some(cur) = edit_cursor {
+        cursor = cur;
     }
     if !raw {
         if app.lines.len() == 1 && app.lines[0].block.is_none() && end > start {

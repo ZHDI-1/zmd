@@ -1,5 +1,7 @@
+mod editor;
 mod links;
 mod motion;
+mod review;
 mod search;
 mod ui;
 
@@ -27,6 +29,7 @@ use crate::{
     icons::{ChromeKind, IconSet, LinkKind},
     layout::{self, Cursor, HighlightCache, LayoutOptions, Line, Selection},
     navigation::{self, LiveReload, MAX_DOCUMENT_BYTES, Position, Positions, read_regular_file},
+    review::ReviewComment,
     terminal::{self, Capabilities, ClipMode, Clipboard, ClipboardResult, Terminal},
     text::{Glyph, Target},
     theme::{Palette, THEMES},
@@ -64,6 +67,8 @@ struct Prompt {
 
 enum Overlay {
     Prompt(Prompt),
+    Comment(review::CommentModal),
+    Reviews(review::ReviewPicker),
     Hint {
         links: Vec<(usize, usize, Target)>,
         copies: Vec<(usize, usize, usize)>,
@@ -79,6 +84,8 @@ enum Overlay {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OverlayKind {
     Prompt(PromptKind),
+    Comment,
+    Reviews,
     Hint,
     Preview,
     Help,
@@ -88,6 +95,8 @@ impl Overlay {
     fn kind(&self) -> OverlayKind {
         match self {
             Self::Prompt(prompt) => OverlayKind::Prompt(prompt.kind),
+            Self::Comment(_) => OverlayKind::Comment,
+            Self::Reviews(_) => OverlayKind::Reviews,
             Self::Hint { .. } => OverlayKind::Hint,
             Self::Preview { .. } => OverlayKind::Preview,
             Self::Help(_) => OverlayKind::Help,
@@ -157,6 +166,7 @@ pub enum Action {
     Copy(String),
     Editor(PathBuf, usize, bool),
     EditorRange(PathBuf, RangeInclusive<usize>),
+    ExternalComment(String),
     Open(String),
     OpenFile(PathBuf),
 }
@@ -212,6 +222,9 @@ pub struct App {
     clipboard: Option<Clipboard>,
     next_clipboard: Option<String>,
     pub last_yank: Option<String>,
+    pub reviews: Vec<ReviewComment>,
+    pub reviews_expanded: bool,
+    pub comment_hint_dismissed: bool,
     key_pending: Vec<String>,
 }
 
@@ -254,6 +267,7 @@ impl App {
             .then(|| (doc.source.clone(), Position::default()));
         let session_files = requested_path.iter().cloned().collect();
         let icons = IconSet::from_config(&config);
+        let comment_hint_dismissed = positions.comment_hint_dismissed();
         let mut app = Self {
             doc,
             config,
@@ -305,6 +319,9 @@ impl App {
             clipboard: None,
             next_clipboard: None,
             last_yank: None,
+            reviews: Vec::new(),
+            reviews_expanded: false,
+            comment_hint_dismissed,
             key_pending: Vec::new(),
         };
         app.load_position();
@@ -352,6 +369,7 @@ impl App {
             self.normal_column();
         }
         self.follow();
+        self.load_reviews();
     }
 
     pub fn override_theme(&mut self, theme: Theme) {
@@ -480,8 +498,93 @@ impl App {
     }
 
     fn width_for_document(&self) -> usize {
-        self.width
-            .saturating_sub(self.sidebar_width() + usize::from(self.width >= 8))
+        self.width.saturating_sub(
+            self.sidebar_width() + self.review_rail_reserve() + usize::from(self.width >= 8),
+        )
+    }
+
+    fn review_rail_active(&self) -> bool {
+        self.view == View::Document
+            && (matches!(self.overlay, Some(Overlay::Comment(_)))
+                || (self.reviews_expanded && self.has_active_reviews()))
+    }
+
+    /// How many columns must be reserved from `width_for_document()` for the right review rail.
+    /// Returns 0 if the centered prose ALREADY has enough natural right margin (zero reflow!).
+    pub(super) fn review_rail_reserve(&self) -> usize {
+        if !self.review_rail_active() {
+            return 0;
+        }
+        let side = self.sidebar_width();
+        let sb = usize::from(self.width >= 8);
+        let total_avail = self.width.saturating_sub(side + sb);
+        const GAP: usize = 4;
+        const RIGHT_MARGIN: usize = 2;
+        const RAIL_MIN: usize = 32;
+        const RAIL_MAX: usize = 40;
+
+        let natural_doc_x = layout::document_x(&self.config, total_avail, false);
+        let natural_margins = layout::document_margins(total_avail);
+        let natural_body = if self.config.alignment == Alignment::Full {
+            total_avail.saturating_sub(natural_margins * 2)
+        } else {
+            self.config
+                .measure
+                .min(total_avail.saturating_sub(natural_margins * 2))
+        }
+        .max(1);
+        let natural_right = total_avail.saturating_sub(natural_doc_x + natural_body);
+        if natural_right >= GAP + RAIL_MIN + RIGHT_MARGIN {
+            return 0; // Plenty of natural breathing space on the right: NO reflow!
+        }
+        if total_avail < 70 + GAP + RAIL_MIN + RIGHT_MARGIN {
+            return 0; // Too narrow for side rail: fall back to narrow inline push-down.
+        }
+        let rail = (total_avail * 28 / 100).clamp(RAIL_MIN, RAIL_MAX);
+        if total_avail.saturating_sub(rail + GAP + RIGHT_MARGIN) < 70 {
+            return 0;
+        }
+        rail + GAP + RIGHT_MARGIN
+    }
+
+    /// Exact `(x, width)` of the right-margin review rail, anchored close to the prose right edge
+    /// with a 4-column breathing gap. Returns `None` in narrow panes.
+    pub(super) fn review_rail_rect(&self) -> Option<(usize, usize)> {
+        if !self.review_rail_active() {
+            return None;
+        }
+        let side = self.sidebar_width();
+        let sb = usize::from(self.width >= 8);
+        let total_avail = self.width.saturating_sub(side + sb);
+        const GAP: usize = 4;
+        const RIGHT_MARGIN: usize = 2;
+        const RAIL_MIN: usize = 32;
+        const RAIL_MAX: usize = 40;
+
+        let doc_pane = self.width_for_document();
+        let doc_x = layout::document_x(&self.config, doc_pane, false);
+        let margins = layout::document_margins(doc_pane);
+        let body = if self.config.alignment == Alignment::Full {
+            doc_pane.saturating_sub(margins * 2)
+        } else {
+            self.config
+                .measure
+                .min(doc_pane.saturating_sub(margins * 2))
+        }
+        .max(1);
+        let prose_right = side + doc_x + body;
+        let max_right = self.width.saturating_sub(sb + RIGHT_MARGIN);
+        let rail_x = prose_right + GAP;
+        if rail_x + RAIL_MIN <= max_right {
+            let rail_w = (max_right - rail_x).clamp(RAIL_MIN, RAIL_MAX);
+            return Some((rail_x, rail_w));
+        }
+        let _ = total_avail;
+        None
+    }
+
+    pub(super) fn review_rail_width(&self) -> usize {
+        self.review_rail_rect().map_or(0, |(_, w)| w)
     }
 
     fn sidebar_width(&self) -> usize {
@@ -704,6 +807,7 @@ impl App {
         self.rebuild();
         self.reposition_place(self.doc.resolve(&place.location.anchor), &place);
         self.refresh_search();
+        self.relocate_reviews();
         self.status = "Reloaded".into();
         true
     }
@@ -802,6 +906,16 @@ impl App {
         }
         if self.cursor.row >= self.top + height {
             self.top = self.cursor.row.saturating_sub(height - 1);
+        }
+        // Account for narrow-pane inline virtual review rows between top and cursor.row.
+        if self.review_rail_width() == 0 && self.reviews_expanded && self.has_active_reviews() {
+            while self.top < self.cursor.row {
+                let extra = self.inline_extra_rows_in(self.top, self.cursor.row);
+                if (self.cursor.row - self.top) + extra < height {
+                    break;
+                }
+                self.top += 1;
+            }
         }
         self.top = self.top.min(self.max_top());
     }
@@ -1375,6 +1489,8 @@ impl App {
             OverlayKind::Prompt(PromptKind::Search(_)) => "search",
             OverlayKind::Prompt(PromptKind::Toc) => "outline",
             OverlayKind::Prompt(_) => "picker",
+            OverlayKind::Comment => "comment",
+            OverlayKind::Reviews => "reviews",
             OverlayKind::Hint => "hints",
             OverlayKind::Preview => "preview",
             OverlayKind::Help => "help",
@@ -1578,6 +1694,8 @@ impl App {
     fn overlay_key(&mut self, overlay: Overlay, key: &str) -> Action {
         match overlay {
             Overlay::Prompt(prompt) => self.prompt_key(prompt, key),
+            Overlay::Comment(modal) => self.comment_modal_key(modal, key),
+            Overlay::Reviews(picker) => self.review_picker_key(picker, key),
             Overlay::Hint { links, copies } => {
                 if let Some(ch) = alphabet_key(key) {
                     let index = (ch as u8 - b'a') as usize;
@@ -2197,6 +2315,28 @@ impl App {
                 (PrefixKey::Go, "f") => return self.follow_at_cursor(),
                 (PrefixKey::Go, "x") => return self.open_at_cursor(),
                 (PrefixKey::Go, "y") => return self.yank_target(),
+                (PrefixKey::Go, "c") => {
+                    self.hints(false);
+                    return Action::None;
+                }
+                (PrefixKey::Go, "r") => {
+                    self.open_review_picker();
+                    return Action::None;
+                }
+                (PrefixKey::Go, "R") => {
+                    let before = self.review_rail_reserve();
+                    self.reviews_expanded = !self.reviews_expanded;
+                    if self.review_rail_reserve() != before {
+                        self.relayout();
+                    }
+                    self.status = if self.reviews_expanded {
+                        "Reviews expanded".into()
+                    } else {
+                        "Reviews collapsed".into()
+                    };
+                    return Action::None;
+                }
+                (PrefixKey::Go, "Y") => return self.export_reviews_copy(),
                 (PrefixKey::Go, "l") => {
                     self.open_prompt(PromptKind::Links);
                     return Action::None;
@@ -2211,6 +2351,10 @@ impl App {
                 }
                 (PrefixKey::Next | PrefixKey::Previous, "l") => {
                     self.link_jump(prefix == PrefixKey::Next);
+                    return Action::None;
+                }
+                (PrefixKey::Next | PrefixKey::Previous, "c") => {
+                    self.jump_review(prefix == PrefixKey::Next);
                     return Action::None;
                 }
                 _ => (),
@@ -2244,6 +2388,12 @@ impl App {
                     self.visual = None;
                     self.motion_count = None;
                     return self.yank_selection(selection);
+                }
+                "c" => {
+                    self.visual = None;
+                    self.motion_count = None;
+                    self.open_comment_from_selection(selection);
+                    return Action::None;
                 }
                 "o" | "O" => {
                     if let Some((anchor, linewise)) = self.visual {
@@ -2323,13 +2473,13 @@ impl App {
             "L" => self.screen_row(2),
             "g" => self.prefix = Some(PrefixKey::Go),
             "Home" => self.move_to(0),
-            "G" => self.move_to(self.lines.len() - 1),
+            "G" | "End" => self.move_to(self.lines.len() - 1),
             "z" => self.prefix = Some(PrefixKey::Fold),
             "Tab" => self.fold_change("za"),
             "1" | "2" | "3" | "4" | "5" | "6" => self.fold_change(key),
             "v" => self.enter_visual(false),
             "V" => self.enter_visual(true),
-            "c" => self.hints(false),
+            "c" => self.open_comment_at_cursor(),
             "Y" => return Action::Copy(self.raw_section()),
             "R" if matches!(self.current_kind(), Some(Kind::Code { .. } | Kind::SourceFile { .. })) => self.open_view(true),
             "t" => self.open_prompt(PromptKind::Toc),
@@ -2427,7 +2577,12 @@ impl App {
     fn mapped_key(&mut self, key: &str) -> Action {
         if matches!(
             self.overlay,
-            Some(Overlay::Prompt(_) | Overlay::Hint { .. })
+            Some(
+                Overlay::Prompt(_)
+                    | Overlay::Comment(_)
+                    | Overlay::Reviews(_)
+                    | Overlay::Hint { .. },
+            )
         ) || self.config.keys.is_empty()
         {
             return self.key(key);
@@ -2541,27 +2696,38 @@ fn event_key(event: KeyEvent) -> Option<String> {
         return None;
     }
     let is_ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+    let is_alt = event.modifiers.contains(KeyModifiers::ALT);
+    let is_shift = event.modifiers.contains(KeyModifiers::SHIFT);
     let key = match event.code {
         KeyCode::Char(c) if is_ctrl => return Some(format!("Ctrl-{}", c.to_ascii_lowercase())),
-        KeyCode::Char(c) if event.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(c) if is_alt => {
             return Some(format!("Alt-{c}"));
         }
         KeyCode::Char(' ') => "Space",
         KeyCode::Char(c) => return Some(c.to_string()),
         KeyCode::Tab if is_ctrl => "Ctrl-i",
         KeyCode::Tab => "Tab",
+        KeyCode::BackTab => "BackTab",
+        KeyCode::Enter if is_alt => "Alt-Enter",
+        KeyCode::Enter if is_shift => "Shift-Enter",
         KeyCode::Enter => "Enter",
         KeyCode::Esc => "Esc",
+        KeyCode::Backspace if is_alt => "Alt-Backspace",
         KeyCode::Backspace => "Backspace",
-        KeyCode::Delete => "Backspace",
+        KeyCode::Delete if is_alt => "Alt-Delete",
+        KeyCode::Delete => "Delete",
         KeyCode::Up => "Up",
         KeyCode::Down => "Down",
+        KeyCode::Left if is_ctrl => "Ctrl-Left",
+        KeyCode::Left if is_alt => "Alt-Left",
         KeyCode::Left => "Left",
+        KeyCode::Right if is_ctrl => "Ctrl-Right",
+        KeyCode::Right if is_alt => "Alt-Right",
         KeyCode::Right => "Right",
         KeyCode::PageUp => "PageUp",
         KeyCode::PageDown => "PageDown",
         KeyCode::Home => "Home",
-        KeyCode::End => "G",
+        KeyCode::End => "End",
         KeyCode::F(1) => "F1",
         _ => return None,
     };
@@ -2720,6 +2886,10 @@ fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Resul
         dirty = true;
         let action = match input {
             Event::Key(event) => event_key(event).map_or(Action::None, |key| app.mapped_key(&key)),
+            Event::Paste(text) => {
+                app.paste_into_overlay(&text);
+                Action::None
+            }
             Event::Resize(mut w, mut h) => {
                 while let Some(next) = queued
                     .pop_front()
@@ -2782,6 +2952,9 @@ fn dispatch(app: &mut App, terminal: &mut Terminal, action: Action) -> io::Resul
         Action::EditorRange(path, lines) => {
             edit(app, terminal, &path, *lines.start(), *lines.end(), true)?;
         }
+        Action::ExternalComment(draft) => {
+            edit_comment_external(app, terminal, &draft)?;
+        }
         Action::Open(url) => {
             if !navigation::external_url(&url) {
                 app.status = "Unsupported link target".into();
@@ -2842,6 +3015,32 @@ fn edit(
             Err(error) => app.status = format!("Reload: {error}"),
         }
     }
+    Ok(())
+}
+
+fn edit_comment_external(app: &mut App, terminal: &mut Terminal, draft: &str) -> io::Result<()> {
+    let temp_path = std::env::temp_dir().join(format!(
+        "zmd-comment-{}-{}.md",
+        std::process::id(),
+        crate::review::now_ms()
+    ));
+    std::fs::write(&temp_path, draft)?;
+    terminal.suspend()?;
+    let result = navigation::edit_with_config(&temp_path, 1, &app.config);
+    if terminal::pending_signal().is_some() {
+        let _ = std::fs::remove_file(&temp_path);
+        return Ok(());
+    }
+    terminal.resume()?;
+    match result {
+        Ok(()) => {
+            if let Ok(updated) = std::fs::read_to_string(&temp_path) {
+                app.apply_external_comment(updated);
+            }
+        }
+        Err(error) => app.status = format!("Editor: {error}"),
+    }
+    let _ = std::fs::remove_file(&temp_path);
     Ok(())
 }
 

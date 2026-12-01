@@ -715,7 +715,7 @@ impl App {
         }
     }
 
-    fn display_path<'a>(&self, path: &'a Path) -> std::path::Display<'a> {
+    pub(super) fn display_path<'a>(&self, path: &'a Path) -> std::path::Display<'a> {
         self.root
             .as_ref()
             .and_then(|root| path.strip_prefix(root).ok())

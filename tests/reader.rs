@@ -2816,3 +2816,83 @@ fn codex_round2_regressions_cursor_pan_footnotes_folds_and_media_overrides() {
         "media_image override must update existing rendered image on relayout"
     );
 }
+
+#[test]
+fn document_review_workflow_persists_relocates_exports_and_resolves() {
+    use zmd::review::{CommentKind, CommentStatus};
+
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = temp.path().join("design.md");
+    let state_dir = temp.path().join("state");
+    let source = "# Architecture\n\nThe worker writes directly to the shared buffer.\n\n## API\n\nfn open(path: String)\n";
+    fs::write(&doc_path, source).unwrap();
+
+    let mut app = App::new(
+        source.into(),
+        Some(doc_path.clone()),
+        None,
+        Config::default(),
+        Capabilities::default(),
+        (80, 24),
+        Positions::new(Some(state_dir.clone())),
+    );
+
+    // 1. Visual selection comment (`v` + `e` + `c`) with Alt-2 (Issue) & multi-line Emacs editing
+    app.start_search("shared");
+    key(
+        &mut app,
+        &[
+            "v", "w", "e", "c", "Alt-2", "U", "s", "e", "Space", "c", "h", "a", "n", "Enter",
+            "n", "o", "w", "Ctrl-s",
+        ],
+    );
+    assert_eq!(app.reviews.len(), 1);
+    assert_eq!(app.reviews[0].kind, CommentKind::Issue);
+    assert_eq!(app.reviews[0].status, CommentStatus::Open);
+    assert!(app.reviews[0].anchor.quote.contains("shared"));
+    assert_eq!(app.reviews[0].body, "Use chan\nnow");
+
+    // 2. Normal-mode `c` comment on another line
+    app.start_search("open");
+    key(
+        &mut app,
+        &["c", "Alt-3", "A", "s", "R", "e", "f", "Alt-Enter"],
+    );
+    assert_eq!(app.reviews.len(), 2);
+    assert_eq!(app.reviews[1].kind, CommentKind::Suggestion);
+
+    // 3. Reload from sharded state dir preserves both comments
+    let mut reopened = App::new(
+        source.into(),
+        Some(doc_path.clone()),
+        None,
+        Config::default(),
+        Capabilities::default(),
+        (80, 24),
+        Positions::new(Some(state_dir.clone())),
+    );
+    assert_eq!(reopened.reviews.len(), 2);
+
+    // 4. AI rewrites line 3 and inserts lines above -> #1 becomes Outdated, #2 shifts and stays Open
+    let updated = "# Preface\n\nIntro line.\n\n# Architecture\n\nThe worker uses a bounded channel.\n\n## API\n\nfn open(path: String)\n";
+    assert!(reopened.reload(updated.into()));
+    assert_eq!(reopened.reviews[0].status, CommentStatus::Outdated);
+    assert_eq!(reopened.reviews[1].status, CommentStatus::Open);
+    assert_eq!(reopened.reviews[1].anchor.source_start, 11);
+
+    // 5. `gY` exports only Open comments as structured Markdown
+    let Action::Copy(exported) = key(&mut reopened, &["g", "Y"]) else {
+        panic!("expected gY to copy open review comments");
+    };
+    assert!(exported.contains("**[suggestion]**"));
+    assert!(exported.contains("L11"));
+    assert!(exported.contains("AsRef"));
+    assert!(!exported.contains("Use chan"));
+
+    // 6. `gr` picker: `X` batch-resolves outdated, `x` resolves open
+    key(&mut reopened, &["g", "r", "X", "x", "Esc"]);
+    assert!(reopened
+        .reviews
+        .iter()
+        .all(|c| c.status == CommentStatus::Resolved));
+}
