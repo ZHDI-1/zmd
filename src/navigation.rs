@@ -22,6 +22,7 @@ use crate::{
     char_tables,
     config::{CodeLinks, Config, Theme},
     document::{Anchor, Document, FoldState, HeadingKey},
+    review::ReviewComment,
     text::Target,
 };
 
@@ -229,42 +230,99 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 pub struct Positions {
-    file: Option<PathBuf>,
-    original: HashMap<String, Position>,
+    root: Option<PathBuf>,
     pending: HashMap<String, Position>,
 }
 
 impl Default for Positions {
     fn default() -> Self {
-        let path = env::var_os("XDG_STATE_HOME")
+        let dir = env::var_os("XDG_STATE_HOME")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|home| home.join(".local/state")))
-            .map(|p| p.join("zmd/positions.json"));
-        Self::new(path)
+            .map(|p| p.join("zmd"));
+        Self::new(dir)
     }
 }
 
 impl Positions {
-    pub fn new(file: Option<PathBuf>) -> Self {
-        let original = file.as_deref().and_then(Self::read).unwrap_or_default();
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let root = path.map(|p| {
+            if p.file_name().is_some_and(|name| name == "positions.json") {
+                p.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf()
+            } else {
+                p
+            }
+        });
+        if let Some(dir) = &root {
+            Self::migrate_legacy(dir);
+        }
         Self {
-            file,
-            original,
+            root,
             pending: HashMap::new(),
         }
     }
 
-    fn read(path: &Path) -> Option<HashMap<String, Position>> {
+    fn doc_dir(&self, key: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let prefix = key.get(..2).unwrap_or("00");
+        Some(root.join("docs").join(prefix).join(key))
+    }
+
+    /// One-shot full migration from legacy single-file `positions.json` into
+    /// sharded `docs/<xx>/<sha256>/position.json`, then deletes `positions.json`.
+    fn migrate_legacy(state_dir: &Path) {
+        let legacy = state_dir.join("positions.json");
+        let Ok(bytes) = read_regular_bytes(&legacy, MAX_DOCUMENT_BYTES) else {
+            return;
+        };
+        let Ok(map) = serde_json::from_slice::<HashMap<String, Position>>(&bytes) else {
+            let backup = state_dir.join("positions.json.corrupt");
+            if fs::symlink_metadata(&backup).is_err() {
+                let _ = Self::write_atomic(&backup, state_dir, |file| file.write_all(&bytes));
+            }
+            let _ = fs::remove_file(&legacy);
+            return;
+        };
+        let mut all_ok = true;
+        for (key, pos) in map {
+            if key.len() < 4 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let doc_dir = state_dir.join("docs").join(&key[..2]).join(&key);
+            let target = doc_dir.join("position.json");
+            if target.exists() {
+                continue;
+            }
+            if fs::create_dir_all(&doc_dir).is_err()
+                || Self::write_atomic(&target, &doc_dir, |file| {
+                    serde_json::to_writer(&mut *file, &pos)?;
+                    file.write_all(b"\n")
+                })
+                .is_err()
+            {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            let _ = fs::remove_file(&legacy);
+        }
+    }
+
+    fn read_position(path: &Path) -> Option<Position> {
         serde_json::from_slice(&read_regular_bytes(path, MAX_DOCUMENT_BYTES).ok()?).ok()
     }
 
     pub fn get(&self, path: &Path) -> Position {
         let key = document_key(path);
-        self.pending
-            .get(&key)
-            .or_else(|| self.original.get(&key))
-            .cloned()
+        if let Some(pos) = self.pending.get(&key) {
+            return pos.clone();
+        }
+        self.doc_dir(&key)
+            .and_then(|dir| Self::read_position(&dir.join("position.json")))
             .unwrap_or_default()
     }
 
@@ -276,77 +334,116 @@ impl Positions {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.file else {
-            return Ok(());
-        };
-        if self.pending.is_empty() {
+        if self.root.is_none() || self.pending.is_empty() {
             return Ok(());
         }
-        let directory = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(directory)?;
+        for (key, pending) in &self.pending {
+            let Some(doc_dir) = self.doc_dir(key) else {
+                continue;
+            };
+            fs::create_dir_all(&doc_dir)?;
+            let _lock = Self::lock_dir(&doc_dir)?;
+            let path = doc_dir.join("position.json");
+            let existing = match read_regular_bytes(&path, MAX_DOCUMENT_BYTES) {
+                Ok(data) => match serde_json::from_slice::<Position>(&data) {
+                    Ok(saved) => Some(saved),
+                    Err(_) => {
+                        Self::backup_corrupt_once(&path, &doc_dir, &data)?;
+                        None
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if existing
+                .as_ref()
+                .is_some_and(|saved| saved.updated_at > pending.updated_at)
+            {
+                continue;
+            }
+            Self::write_atomic(&path, &doc_dir, |file| {
+                serde_json::to_writer(&mut *file, pending)?;
+                file.write_all(b"\n")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn reviews(&self, path: &Path) -> Vec<ReviewComment> {
+        let key = document_key(path);
+        let Some(doc_dir) = self.doc_dir(&key) else {
+            return Vec::new();
+        };
+        let file = doc_dir.join("reviews.json");
+        read_regular_bytes(&file, MAX_DOCUMENT_BYTES)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn comment_hint_dismissed(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|dir| dir.join("comment-hint-dismissed").exists())
+    }
+
+    pub fn dismiss_comment_hint(&self) {
+        if let Some(dir) = &self.root
+            && fs::create_dir_all(dir).is_ok()
+        {
+            let _ = fs::write(dir.join("comment-hint-dismissed"), b"1\n");
+        }
+    }
+
+    pub fn save_reviews(&self, path: &Path, comments: &[ReviewComment]) -> io::Result<()> {
+        let key = document_key(path);
+        let Some(doc_dir) = self.doc_dir(&key) else {
+            return Ok(());
+        };
+        let file = doc_dir.join("reviews.json");
+        if comments.is_empty() {
+            if file.exists() {
+                let _lock = Self::lock_dir(&doc_dir)?;
+                let _ = fs::remove_file(&file);
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&doc_dir)?;
+        let _lock = Self::lock_dir(&doc_dir)?;
+        Self::write_atomic(&file, &doc_dir, |out| {
+            serde_json::to_writer_pretty(&mut *out, comments)?;
+            out.write_all(b"\n")
+        })
+    }
+
+    fn lock_dir(directory: &Path) -> io::Result<fs::File> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(directory.join("positions.lock"))?;
-        // The lock is released when this file descriptor is dropped.
+            .open(directory.join(".lock"))?;
         loop {
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
+                return Ok(lock);
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
             }
         }
-        let mut merged: HashMap<String, Position> =
-            match read_regular_bytes(path, MAX_DOCUMENT_BYTES) {
-                Ok(data) => match serde_json::from_slice(&data) {
-                    Ok(positions) => positions,
-                    Err(_) => {
-                        let mut backup_path = path.as_os_str().to_os_string();
-                        backup_path.push(".corrupt");
-                        let backup_path = Path::new(&backup_path);
-                        match fs::symlink_metadata(backup_path) {
-                            Ok(_) => (),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                                Self::write_atomic(backup_path, directory, |file| {
-                                    file.write_all(&data)
-                                })?;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        HashMap::new()
-                    }
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => HashMap::new(),
-                Err(error) => return Err(error),
-            };
-        for (key, pending) in &self.pending {
-            if merged
-                .get(key)
-                .is_none_or(|saved| saved.updated_at <= pending.updated_at)
-            {
-                merged.insert(key.clone(), pending.clone());
+    }
+
+    fn backup_corrupt_once(path: &Path, directory: &Path, data: &[u8]) -> io::Result<()> {
+        let mut backup_path = path.as_os_str().to_os_string();
+        backup_path.push(".corrupt");
+        let backup_path = Path::new(&backup_path);
+        match fs::symlink_metadata(backup_path) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Self::write_atomic(backup_path, directory, |file| file.write_all(data))
             }
+            Err(error) => Err(error),
         }
-        const MAX_POSITIONS: usize = 2000;
-        if merged.len() > MAX_POSITIONS {
-            let mut entries: Vec<_> = merged.into_iter().collect();
-            entries.select_nth_unstable_by(MAX_POSITIONS, |a, b| {
-                b.1.updated_at
-                    .cmp(&a.1.updated_at)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            merged = entries.into_iter().take(MAX_POSITIONS).collect();
-        }
-        Self::write_atomic(path, directory, |file| {
-            serde_json::to_writer(&mut *file, &merged)?;
-            file.write_all(b"\n")
-        })
     }
 
     fn write_atomic(
@@ -354,7 +451,7 @@ impl Positions {
         directory: &Path,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<()> {
-        let output = directory.join(format!(".positions-{}.tmp", std::process::id()));
+        let output = directory.join(format!(".state-{}.tmp", std::process::id()));
         let result = (|| {
             let mut file = fs::File::create(&output)?;
             write(&mut file)?;
@@ -1275,18 +1372,22 @@ mod tests {
     }
 
     #[test]
-    fn position_merge_keeps_newer_records_and_limits_retention() {
+    fn position_merge_keeps_newer_records_and_migrates_legacy_file() {
         let work = tempfile::tempdir().unwrap();
         let document = work.path().join("document.md");
-        let path = work.path().join("positions.json");
+        let legacy = work.path().join("positions.json");
         let key = document_key(&document);
         fs::write(
-            &path,
+            &legacy,
             serde_json::json!({ &key: { "anchor": { "source": 1, "relative": 0 } } }).to_string(),
         )
         .unwrap();
-        let mut delayed = Positions::new(Some(path.clone()));
+        let mut delayed = Positions::new(Some(legacy.clone()));
+        // Legacy file is fully migrated and deleted.
+        assert!(!legacy.exists());
+        assert_eq!(delayed.get(&document).anchor.source, 1);
         assert_eq!(delayed.get(&document).updated_at, 0);
+
         let older = Position {
             anchor: Anchor {
                 source: 3,
@@ -1297,17 +1398,15 @@ mod tests {
         delayed.record(&document, older);
         let timestamp = delayed.get(&document).updated_at;
         assert!(timestamp > 0);
+
         let mut newer = delayed.get(&document);
         newer.anchor.source = 5;
         newer.updated_at += 1;
-        let mut saved = HashMap::from([(key, newer)]);
-        for index in 0..2000 {
-            saved.insert(format!("older-{index}"), Position::default());
-        }
-        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let doc_file = delayed.doc_dir(&key).unwrap().join("position.json");
+        fs::write(&doc_file, serde_json::to_vec(&newer).unwrap()).unwrap();
         delayed.save().unwrap();
-        let merged = Positions::new(Some(path));
-        assert_eq!(merged.original.len(), 2000);
+
+        let merged = Positions::new(Some(work.path().to_path_buf()));
         assert_eq!(merged.get(&document).anchor.source, 5);
         assert_eq!(merged.get(&document).updated_at, timestamp + 1);
     }
@@ -1315,17 +1414,21 @@ mod tests {
     #[test]
     fn corrupt_positions_are_backed_up_once_before_recovery() {
         let work = tempfile::tempdir().unwrap();
-        let path = work.path().join("positions.json");
-        let backup = work.path().join("positions.json.corrupt");
-        let mut positions = Positions::new(Some(path.clone()));
-        positions.record(&work.path().join("document.md"), Position::default());
+        let document = work.path().join("document.md");
+        let key = document_key(&document);
+        let mut positions = Positions::new(Some(work.path().to_path_buf()));
+        let doc_dir = positions.doc_dir(&key).unwrap();
+        let path = doc_dir.join("position.json");
+        let backup = doc_dir.join("position.json.corrupt");
+        fs::create_dir_all(&doc_dir).unwrap();
+        positions.record(&document, Position::default());
         fs::write(&path, b"{\"broken\":").unwrap();
         positions.save().unwrap();
-        assert_eq!(Positions::read(&path).unwrap().len(), 1);
+        assert!(Positions::read_position(&path).is_some());
         assert_eq!(fs::read(&backup).unwrap(), b"{\"broken\":");
         fs::write(&path, b"\xff").unwrap();
         positions.save().unwrap();
-        assert_eq!(Positions::read(&path).unwrap().len(), 1);
+        assert!(Positions::read_position(&path).is_some());
         assert_eq!(fs::read(&backup).unwrap(), b"{\"broken\":");
     }
 }

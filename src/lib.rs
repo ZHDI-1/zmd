@@ -7,6 +7,7 @@ pub mod icons;
 pub mod layout;
 pub mod math;
 pub mod navigation;
+pub mod review;
 pub mod terminal;
 pub mod text;
 pub mod theme;
