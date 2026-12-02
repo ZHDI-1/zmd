@@ -1308,6 +1308,7 @@ impl Layout<'_> {
                     return Ok(());
                 }
                 self.code_block(
+                    block,
                     ctx,
                     header_kind,
                     label,
@@ -1339,6 +1340,7 @@ impl Layout<'_> {
                     HeaderKind::Code
                 };
                 self.code_block(
+                    block,
                     ctx,
                     header_kind,
                     language,
@@ -2082,9 +2084,90 @@ impl Layout<'_> {
         }
     }
 
+    fn code_frame(
+        &self,
+        block: &Block,
+        ctx: &LineContext,
+        text: &str,
+        stylings: Option<&[Vec<Span>]>,
+        ansi: bool,
+        source_file: bool,
+    ) -> LineContext {
+        let config = self.options.config;
+        let isolated = self.options.zoom.is_some() || self.options.raw.is_some();
+        let top_level = block.container_path.is_empty() && block.prefixes.is_empty();
+        if isolated || !top_level || config.code_width == CodeWidth::Full || config.org_indent {
+            return ctx.clone();
+        }
+        let pane = self.options.width.max(1);
+        let margins = document_margins(pane);
+        let max_avail = pane
+            .saturating_sub(margins * 2)
+            .min(config.max_table_width)
+            .max(1);
+        let prose_limit = ctx.limit();
+        if max_avail <= prose_limit {
+            return ctx.clone();
+        }
+        let numbers = source_file || config.line_numbers;
+        let digits = text.split('\n').count().to_string().len();
+        let margin = if numbers { digits + 2 } else { 0 };
+        let max_line_w = text
+            .split('\n')
+            .enumerate()
+            .map(|(index, source)| {
+                if ansi
+                    && let Some(spans) = stylings.and_then(|lines| lines.get(index))
+                {
+                    expanded_line_width(&text::plain(spans), config.tab_width)
+                } else {
+                    expanded_line_width(source, config.tab_width)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        // 1 cell left inner pad (matching code_lines) + 1 cell right breathing room.
+        let natural_w = max_line_w + margin + 2;
+        if natural_w <= prose_limit {
+            return ctx.clone();
+        }
+        let body = if config.alignment == Alignment::Full {
+            pane.saturating_sub(margins * 2)
+        } else {
+            config.measure.min(pane.saturating_sub(margins * 2))
+        }
+        .max(1);
+        let frame_w = natural_w.max(body).min(max_avail);
+        let mut out = ctx.clone();
+        out.first.clear();
+        out.continuation.clear();
+        out.first_surfaces.clear();
+        out.cont_surfaces.clear();
+        out.container_ends.clear();
+        match config.alignment {
+            Alignment::Center => {
+                out.width = frame_w;
+                out.x = pane.saturating_sub(frame_w) / 2;
+            }
+            Alignment::Left | Alignment::Full => {
+                let sec_pad: usize = ctx.first.iter().map(|g| g.width()).sum();
+                let sec_x = ctx.x + sec_pad;
+                let max_right = pane.saturating_sub(margins);
+                out.x = if sec_x + frame_w <= max_right {
+                    sec_x
+                } else {
+                    margins
+                };
+                out.width = frame_w.min(max_right.saturating_sub(out.x)).max(1);
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn code_block(
         &mut self,
+        block: &Block,
         ctx: &LineContext,
         kind: HeaderKind,
         label: &str,
@@ -2097,9 +2180,7 @@ impl Layout<'_> {
         syntax: &mut HighlightCache,
     ) {
         let raw = self.options.raw.is_some();
-        if !raw {
-            self.code_header(ctx, kind, label, file, text);
-        }
+        let ansi = code::is_ansi_language(label);
         let styled = (!raw).then(|| {
             syntax.get_with_theme(
                 language,
@@ -2109,15 +2190,30 @@ impl Layout<'_> {
                 self.options.config.highlight_line_limit,
             )
         });
+        let frame_ctx = if raw {
+            ctx.clone()
+        } else {
+            self.code_frame(
+                block,
+                ctx,
+                text,
+                styled.as_deref().map(Vec::as_slice),
+                ansi,
+                source_file,
+            )
+        };
+        if !raw {
+            self.code_header(&frame_ctx, kind, label, file, text);
+        }
         self.code_lines(
-            ctx,
+            &frame_ctx,
             text,
             first_line,
             styled.as_deref().map(Vec::as_slice),
             CodeRows {
                 raw,
                 diff: code::is_diff_language(label),
-                ansi: code::is_ansi_language(label),
+                ansi,
                 source_file,
                 highlights,
             },
@@ -2277,6 +2373,19 @@ impl Layout<'_> {
             }
         }
     }
+}
+
+fn expanded_line_width(line: &str, tab_width: usize) -> usize {
+    let tab = tab_width.max(1);
+    let safe = text::safe(line);
+    let mut col = 0;
+    for (i, part) in safe.split('\t').enumerate() {
+        if i > 0 {
+            col += tab - col % tab;
+        }
+        col += text::width(part);
+    }
+    col
 }
 
 #[derive(Default)]

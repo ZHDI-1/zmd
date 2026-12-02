@@ -2950,3 +2950,161 @@ fn document_review_workflow_persists_relocates_exports_and_resolves() {
         .iter()
         .all(|c| c.status == CommentStatus::Resolved));
 }
+
+#[test]
+fn code_block_breaks_out_past_measure_and_preserves_short_and_nested_blocks() {
+    let short_line = "let x = 42;";
+    let wide_line = "let result = compute_long_pipeline_metric(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda);";
+    assert_eq!(wide_line.len(), 117);
+    let ultra_wide = "x".repeat(210);
+    let md = format!(
+        "# Title\n\n## Section\n\nProse line.\n\n```rust\n{short_line}\n```\n\n```rust\n{wide_line}\n```\n\n```text\n{ultra_wide}\n```\n\n> ```rust\n> {wide_line}\n> ```\n"
+    );
+
+    // 1. Center alignment on a 160-col terminal (1 col scrollbar -> pane = 159, measure = 96, max_avail = 155).
+    let app = reader(&md, 160, 40);
+    let pane = 159;
+    let doc_x = layout::document_x(&app.config, pane, false);
+    assert_eq!(doc_x, 31);
+
+    let short_row = app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains(short_line))
+        .unwrap();
+    // Short code block stays flush with prose measure + H2 section indent (+2).
+    assert_eq!(short_row.x, doc_x);
+    assert_eq!(short_row.width, 96);
+    assert_eq!(
+        short_row.prefix.iter().map(|g| g.width()).sum::<usize>(),
+        3, // 2 section indent + 1 inner pad
+        "short code block should retain section indent"
+    );
+
+    let wide_row = app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains("compute_long_pipeline_metric") && l.container_ends.is_empty())
+        .unwrap();
+    let expected_wide_w = wide_line.len() + 2; // 119 cols (1 left pad + 1 right breathing)
+    assert_eq!(wide_row.width, expected_wide_w);
+    assert_eq!(wide_row.x, (pane - expected_wide_w) / 2);
+    assert_eq!(
+        wide_row.prefix.iter().map(|g| g.width()).sum::<usize>(),
+        1, // only 1 inner pad, section indent cleared for centered breakout
+    );
+    // Code header for the wide block shares the exact same breakout x & width.
+    let wide_idx = app
+        .lines
+        .iter()
+        .position(|l| std::ptr::eq(l, wide_row))
+        .unwrap();
+    let wide_header = &app.lines[wide_idx - 1];
+    assert_eq!(wide_header.x, wide_row.x);
+    assert_eq!(wide_header.width, wide_row.width);
+
+    // Ultra-wide block caps at pane - margins * 2 = 155, centered at x = 2.
+    let ultra_row = app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains(&"x".repeat(40)))
+        .unwrap();
+    assert_eq!(ultra_row.x, 2);
+    assert_eq!(ultra_row.width, pane - 4);
+
+    // Nested wide code block inside blockquote MUST NOT break out.
+    let quoted_wide = app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains("compute_long_pipeline_metric") && !l.container_ends.is_empty())
+        .unwrap();
+    assert_eq!(quoted_wide.x, doc_x);
+    assert_eq!(quoted_wide.width, 96);
+
+    // 2. Left alignment expands rightward from section indent while it fits, then pulls to margins.
+    let mut left_cfg = Config::default();
+    left_cfg.alignment = zmd::config::Alignment::Left;
+    let left_app = App::new(
+        md.clone(),
+        None,
+        None,
+        left_cfg,
+        Capabilities::default(),
+        (160, 40),
+        Positions::default(),
+    );
+    let left_wide = left_app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains("compute_long_pipeline_metric") && l.container_ends.is_empty())
+        .unwrap();
+    // Under H2 (`sec_pad = 2`), left edge stays aligned with section prose (`margins + 2 = 4`)
+    // because `4 + 119 = 123 <= pane - 2 (157)`.
+    assert_eq!(left_wide.x, 4);
+    assert_eq!(left_wide.width, expected_wide_w);
+    let left_ultra = left_app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains(&"x".repeat(40)))
+        .unwrap();
+    assert_eq!(left_ultra.x, 2);
+    assert_eq!(left_ultra.width, pane - 4);
+
+    // 3. Headless mode renders the 117-col wide line on a single unwrapped row within --width 160.
+    let plain = headless(md.clone(), 160, &Config::default());
+    assert!(
+        plain.lines().any(|l| l.contains(wide_line)),
+        "wide code line should fit unwrapped in 160-col headless breakout"
+    );
+    assert!(
+        plain.lines().all(|l| text::width(l) <= 160),
+        "headless output must never exceed pane width"
+    );
+
+    // 4. Folded wide code block header stays at prose measure.
+    let mut folded_app = reader(&md, 160, 40);
+    folded_app.cursor.row = wide_idx;
+    key(&mut folded_app, &["z", "a"]);
+    let folded_hdr = folded_app
+        .lines
+        .iter()
+        .find(|l| l.surface == Some(zmd::theme::Surface::Folded))
+        .unwrap();
+    assert_eq!(folded_hdr.x, doc_x);
+    assert_eq!(folded_hdr.width, 96);
+
+    // 5. org_indent keeps guide-aligned measure without breaking out.
+    let mut org_cfg = Config::default();
+    org_cfg.org_indent = true;
+    let org_app = App::new(
+        md,
+        None,
+        None,
+        org_cfg,
+        Capabilities::default(),
+        (160, 40),
+        Positions::default(),
+    );
+    let org_wide = org_app
+        .lines
+        .iter()
+        .find(|l| line_text(l).contains("compute_long_pipeline_metric") && l.container_ends.is_empty())
+        .unwrap();
+    assert_eq!(org_wide.x, doc_x);
+    assert_eq!(org_wide.width, 96);
+
+    // 6. Direct SourceFile view also breaks out past measure for wide code lines.
+    let src_doc = Document::from_source_file(
+        format!("{wide_line}\n"),
+        std::path::Path::new("src/demo.rs"),
+        None,
+    );
+    let src_lines = layout(&src_doc, &FoldState::default(), &Config::default(), 160);
+    let src_code = src_lines
+        .iter()
+        .find(|l| line_text(l).contains("compute_long_pipeline_metric"))
+        .unwrap();
+    // 117 chars + 3 line-number margin ("1  ") + 2 inner pad = 122 cols centered in 160.
+    assert_eq!(src_code.width, wide_line.len() + 3 + 2);
+    assert_eq!(src_code.x, (160 - src_code.width) / 2);
+}
