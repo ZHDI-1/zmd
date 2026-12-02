@@ -143,6 +143,7 @@
 - **内置精选主题**（按 `C` 实时切换）：
   - `gruvbox-light`（默认浅色标杆） / `gruvbox-dark`
   - `catppuccin-latte` / `catppuccin-mocha`
+  - `one-light`（Atom One Light，配 `OneHalfLight` 语法高亮） / `github-light`（GitHub Primer Light，配 `GitHub` 语法高亮）
   - `paper`（高可读纸白） / `sepia`（暖色护眼）
   - `terminal`（纯 ANSI-16 + `Color::Reset` 透明背景，完美融入任意 tmux 配色）
 - **浅色主题铁律**：语义化 Palette 分离（`text_primary`, `text_muted`, `guide_line`, `surface_code`, `surface_zebra`, `accent_h1..h6`, `callout_*`），严格禁止 `Modifier::DIM`，并通过 WCAG 对比度校验确保可读性。

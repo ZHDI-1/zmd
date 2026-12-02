@@ -634,7 +634,7 @@ impl App {
                     self.width_for_document()
                 },
                 osc66: self.capabilities.osc66,
-                light: self.palette.light,
+                syntax: self.palette.syntax,
                 source_blocks: &self.source_blocks,
                 zoom: if let View::Zoom(id) = self.view {
                     Some(id)
@@ -1659,10 +1659,10 @@ impl App {
     }
 
     fn set_theme(&mut self, theme: Theme) {
-        let previous_light = self.palette.light;
+        let previous_syntax = self.palette.syntax;
         self.theme = theme;
         self.palette = Palette::new(theme, self.capabilities.light);
-        if self.palette.light != previous_light {
+        if self.palette.syntax != previous_syntax {
             self.relayout();
         }
         self.status = self.palette.name.into();
@@ -3087,7 +3087,7 @@ pub fn write_headless_document(
             icons: None,
             width,
             osc66: false,
-            light: true,
+            syntax: crate::theme::SyntaxTheme::GruvboxLight,
             source_blocks: &HashSet::new(),
             zoom: None,
             raw: None,

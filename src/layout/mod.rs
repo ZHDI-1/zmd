@@ -19,7 +19,7 @@ use crate::{
     icons::{HeaderKind, IconSet},
     math, terminal,
     text::{self, Glyph, Span, Target},
-    theme::{Role, Surface},
+    theme::{Role, Surface, SyntaxTheme},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -152,7 +152,7 @@ pub struct LayoutOptions<'a> {
     pub icons: Option<&'a IconSet>,
     pub width: usize,
     pub osc66: bool,
-    pub light: bool,
+    pub syntax: SyntaxTheme,
     pub source_blocks: &'a HashSet<BlockId>,
     pub zoom: Option<BlockId>,
     pub raw: Option<BlockId>,
@@ -2101,11 +2101,11 @@ impl Layout<'_> {
             self.code_header(ctx, kind, label, file, text);
         }
         let styled = (!raw).then(|| {
-            syntax.get(
+            syntax.get_with_theme(
                 language,
                 file,
                 text,
-                self.options.light,
+                self.options.syntax,
                 self.options.config.highlight_line_limit,
             )
         });

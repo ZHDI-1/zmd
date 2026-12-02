@@ -537,6 +537,8 @@ fn cache_keys_compare_source_and_options_and_account_for_styled_spans() {
     for different in [
         cache.get("rust", "", "fn second() {}", false, 2048),
         cache.get("rust", "", source, true, 2048),
+        cache.get_with_theme("rust", "", source, theme::SyntaxTheme::OneHalfLight, 2048),
+        cache.get_with_theme("rust", "", source, theme::SyntaxTheme::Github, 2048),
         cache.get("rust", "", source, false, 3),
         cache.get("rust", "one.rs", source, false, 2048),
     ] {

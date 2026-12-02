@@ -28,7 +28,17 @@ sys.dont_write_bytecode = True
 from ui_corpus import generate
 
 REPO = Path(__file__).resolve().parents[1]
-THEMES = ("gruvbox-light", "gruvbox-dark", "catppuccin-latte", "catppuccin-mocha", "paper", "sepia", "terminal")
+THEMES = (
+    "gruvbox-light",
+    "gruvbox-dark",
+    "catppuccin-latte",
+    "catppuccin-mocha",
+    "one-light",
+    "github-light",
+    "paper",
+    "sepia",
+    "terminal",
+)
 WIDTHS = (36, 52, 70, 96, 140)
 FRAME_BEGIN = b"\x1b[?2026h"
 FRAME_END = b"\x1b[?2026l"

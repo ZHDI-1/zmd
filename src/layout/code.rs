@@ -15,7 +15,7 @@ use two_face::theme::{self, EmbeddedThemeName};
 
 use crate::{
     text::{self, Span, Style},
-    theme::Role,
+    theme::{Role, SyntaxTheme},
 };
 
 pub type StyledLines = Vec<Vec<Span>>;
@@ -39,7 +39,7 @@ struct CacheEntry {
     language: Box<str>,
     file: Box<str>,
     hash: u64,
-    light: bool,
+    theme: SyntaxTheme,
     limit: usize,
     source: Box<str>,
     styled: Arc<StyledLines>,
@@ -187,6 +187,22 @@ impl HighlightCache {
         light: bool,
         limit: usize,
     ) -> Arc<StyledLines> {
+        let theme = if light {
+            SyntaxTheme::GruvboxLight
+        } else {
+            SyntaxTheme::GruvboxDark
+        };
+        self.get_with_theme(language, file, code, theme, limit)
+    }
+
+    pub fn get_with_theme(
+        &mut self,
+        language: &str,
+        file: &str,
+        code: &str,
+        theme: SyntaxTheme,
+        limit: usize,
+    ) -> Arc<StyledLines> {
         // The layout owns insertion/deletion surfaces for a bare diff fence.
         let bare_diff = file.is_empty() && language.eq_ignore_ascii_case("diff");
         let header_language = language_token(language).eq_ignore_ascii_case("h");
@@ -211,7 +227,7 @@ impl HighlightCache {
         if let Some(hash) = hash
             && let Some(entry) = self.entries.iter().rev().find(|entry| {
                 entry.hash == hash
-                    && entry.light == light
+                    && entry.theme == theme
                     && entry.limit == limit
                     && entry.language.as_ref() == language
                     && entry.file.as_ref() == file
@@ -223,9 +239,9 @@ impl HighlightCache {
 
         let styled = if ansi {
             if limit == 0 {
-                render_ansi(code, light, 0)
+                render_ansi(code, theme.is_light(), 0)
             } else {
-                parse_ansi_lines(code, light)
+                parse_ansi_lines(code, theme.is_light())
             }
         } else {
             let syntax = syntax_for_language(language)
@@ -239,7 +255,7 @@ impl HighlightCache {
                 });
             match syntax {
                 Some(syntax) if syntax.scope != SYNTAX.find_syntax_plain_text().scope => {
-                    highlight_lines(code, syntax, light, limit)
+                    highlight_lines(code, syntax, theme, limit)
                 }
                 _ => return Arc::new(plain_lines(code)),
             }
@@ -259,7 +275,7 @@ impl HighlightCache {
                     language: language.into(),
                     file: file.into(),
                     hash,
-                    light,
+                    theme,
                     limit,
                     source: code.into(),
                     styled: Arc::clone(&styled),
@@ -285,11 +301,17 @@ fn styled_size(lines: &[Vec<Span>]) -> usize {
             .sum::<usize>()
 }
 
-fn highlight_lines(code: &str, syntax: &SyntaxReference, light: bool, limit: usize) -> StyledLines {
-    let theme = THEMES.get(if light {
-        EmbeddedThemeName::GruvboxLight
-    } else {
-        EmbeddedThemeName::GruvboxDark
+fn highlight_lines(
+    code: &str,
+    syntax: &SyntaxReference,
+    theme: SyntaxTheme,
+    limit: usize,
+) -> StyledLines {
+    let theme = THEMES.get(match theme {
+        SyntaxTheme::GruvboxLight => EmbeddedThemeName::GruvboxLight,
+        SyntaxTheme::GruvboxDark => EmbeddedThemeName::GruvboxDark,
+        SyntaxTheme::OneHalfLight => EmbeddedThemeName::OneHalfLight,
+        SyntaxTheme::Github => EmbeddedThemeName::Github,
     });
     let mut highlighter = None;
     let mut work_left = MAX_HIGHLIGHT_BYTES;

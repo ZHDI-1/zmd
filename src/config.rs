@@ -32,6 +32,8 @@ choices!(
     GruvboxDark,
     CatppuccinLatte,
     CatppuccinMocha,
+    OneLight,
+    GithubLight,
     Paper,
     Sepia,
     Terminal

@@ -24,7 +24,7 @@ fn layout(doc: &Document, folds: &FoldState, config: &Config, width: usize) -> V
             icons: None,
             width,
             osc66: false,
-            light: true,
+            syntax: theme::SyntaxTheme::GruvboxLight,
             source_blocks: &HashSet::new(),
             zoom: None,
             raw: None,
@@ -911,6 +911,60 @@ fn built_in_palettes_guard_normal_and_muted_contrast() {
             }
         }
     }
+}
+
+#[test]
+fn one_light_and_github_light_parse_from_config_and_use_dedicated_syntax_themes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (slug, expected, syntax) in [
+        ("one-light", Theme::OneLight, theme::SyntaxTheme::OneHalfLight),
+        ("github-light", Theme::GithubLight, theme::SyntaxTheme::Github),
+    ] {
+        let path = dir.path().join(format!("{slug}.toml"));
+        std::fs::write(&path, format!("theme = \"{slug}\"\n")).unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!(config.theme, expected);
+        let palette = Palette::new(expected, false);
+        assert_eq!(palette.name, slug);
+        assert!(palette.light);
+        assert_eq!(palette.syntax, syntax);
+    }
+
+    let mut app = reader("```rust\npub fn commit() {}\n```\n", 80, 16);
+    app.override_theme(Theme::GruvboxLight);
+    let gruv_colors: Vec<_> = app
+        .lines
+        .iter()
+        .flat_map(|line| &line.content)
+        .filter_map(|g| match g.style.role {
+            Role::Syntax(rgb) => Some(rgb),
+            _ => None,
+        })
+        .collect();
+    app.override_theme(Theme::OneLight);
+    let one_colors: Vec<_> = app
+        .lines
+        .iter()
+        .flat_map(|line| &line.content)
+        .filter_map(|g| match g.style.role {
+            Role::Syntax(rgb) => Some(rgb),
+            _ => None,
+        })
+        .collect();
+    app.override_theme(Theme::GithubLight);
+    let gh_colors: Vec<_> = app
+        .lines
+        .iter()
+        .flat_map(|line| &line.content)
+        .filter_map(|g| match g.style.role {
+            Role::Syntax(rgb) => Some(rgb),
+            _ => None,
+        })
+        .collect();
+    assert!(!gruv_colors.is_empty());
+    assert_ne!(gruv_colors, one_colors);
+    assert_ne!(gruv_colors, gh_colors);
+    assert_ne!(one_colors, gh_colors);
 }
 
 #[test]

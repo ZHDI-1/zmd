@@ -1,15 +1,32 @@
 use crate::config::Theme;
 use crossterm::style::Color;
 
-pub const THEMES: [Theme; 7] = [
+pub const THEMES: [Theme; 9] = [
     Theme::GruvboxLight,
     Theme::GruvboxDark,
     Theme::CatppuccinLatte,
     Theme::CatppuccinMocha,
+    Theme::OneLight,
+    Theme::GithubLight,
     Theme::Paper,
     Theme::Sepia,
     Theme::Terminal,
 ];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SyntaxTheme {
+    #[default]
+    GruvboxLight,
+    GruvboxDark,
+    OneHalfLight,
+    Github,
+}
+
+impl SyntaxTheme {
+    pub const fn is_light(self) -> bool {
+        !matches!(self, Self::GruvboxDark)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Role {
@@ -92,6 +109,7 @@ pub struct Palette {
     pub bg: Color,
     pub text: Color,
     pub light: bool,
+    pub syntax: SyntaxTheme,
     muted: Color,
     guide: Color,
     code: Color,
@@ -180,10 +198,11 @@ impl Palette {
             Theme::Auto => Theme::GruvboxDark,
             explicit => explicit,
         };
-        let (name, light, base, headings, semantic) = match theme {
+        let (name, light, syntax, base, headings, semantic) = match theme {
             Theme::Auto | Theme::GruvboxDark => (
                 "gruvbox-dark",
                 false,
+                SyntaxTheme::GruvboxDark,
                 [0x282828, 0xebdbb2, 0xa89984, 0x665c54, 0x32302f, 0x2d2b29],
                 [0xfabd2f, 0x83a598, 0xb8bb26, 0xd3869b, 0xfe8019, 0x8ec07c],
                 [
@@ -193,6 +212,7 @@ impl Palette {
             Theme::GruvboxLight => (
                 "gruvbox-light",
                 true,
+                SyntaxTheme::GruvboxLight,
                 [0xfbf1c7, 0x3c3836, 0x665c54, 0xbdae93, 0xf2e5bc, 0xf6ecc6],
                 [0x9d0006, 0x076678, 0x386c4d, 0x8f3f71, 0x9c4f0b, 0x5a6310],
                 [
@@ -202,6 +222,7 @@ impl Palette {
             Theme::CatppuccinLatte => (
                 "catppuccin-latte",
                 true,
+                SyntaxTheme::GruvboxLight,
                 [0xeff1f5, 0x272938, 0x55576c, 0xa9adc1, 0xe6e9ef, 0xeaeef4],
                 [0x6c36a7, 0x175591, 0x255b3a, 0x96285b, 0x85450e, 0x2e575f],
                 [
@@ -211,15 +232,37 @@ impl Palette {
             Theme::CatppuccinMocha => (
                 "catppuccin-mocha",
                 false,
+                SyntaxTheme::GruvboxDark,
                 [0x1e1e2e, 0xcdd6f4, 0xa6adc8, 0x626680, 0x262638, 0x232334],
                 [0xcba6f7, 0x89b4fa, 0xa6e3a1, 0xf5c2e7, 0xfab387, 0x94e2d5],
                 [
                     0xf38ba8, 0x89b4fa, 0xa6e3a1, 0xcba6f7, 0xf9e2af, 0x94e2d5, 0xfab387,
                 ],
             ),
+            Theme::OneLight => (
+                "one-light",
+                true,
+                SyntaxTheme::OneHalfLight,
+                [0xfafafa, 0x383a42, 0x616572, 0xa0a1a7, 0xf0f0f1, 0xf4f5f6],
+                [0xca1243, 0x265fd4, 0xa626a4, 0x0171a1, 0x2c7830, 0x8e5f00],
+                [
+                    0xca1243, 0x265fd4, 0x2c7830, 0xa626a4, 0x8e5f00, 0x0171a1, 0xb83227,
+                ],
+            ),
+            Theme::GithubLight => (
+                "github-light",
+                true,
+                SyntaxTheme::Github,
+                [0xffffff, 0x1f2328, 0x59636e, 0xc2cbd4, 0xf6f8fa, 0xf9fafb],
+                [0x0550ae, 0x0969da, 0x8250df, 0x1a7f37, 0x9a6700, 0x59636e],
+                [
+                    0xcf222e, 0x0969da, 0x1a7f37, 0x8250df, 0x9a6700, 0x59636e, 0xbc4c00,
+                ],
+            ),
             Theme::Paper => (
                 "paper",
                 true,
+                SyntaxTheme::GruvboxLight,
                 [0xfcfcf9, 0x22232a, 0x565661, 0xb7b8be, 0xf1f2f4, 0xf6f7f8],
                 [0x253d79, 0x185a81, 0x265c53, 0x793b70, 0x84320c, 0x43561b],
                 [
@@ -229,6 +272,7 @@ impl Palette {
             Theme::Sepia => (
                 "sepia",
                 true,
+                SyntaxTheme::GruvboxLight,
                 [0xf4e6cd, 0x33251e, 0x635044, 0xad957e, 0xe9dac0, 0xefe2ca],
                 [0x762f2d, 0x254f62, 0x375840, 0x753955, 0x793a0e, 0x4d561b],
                 [
@@ -282,6 +326,11 @@ impl Palette {
                     bg: Color::Reset,
                     text: Color::Reset,
                     light: terminal_light,
+                    syntax: if terminal_light {
+                        SyntaxTheme::GruvboxLight
+                    } else {
+                        SyntaxTheme::GruvboxDark
+                    },
                     muted: if terminal_light {
                         Color::DarkGrey
                     } else {
@@ -301,6 +350,7 @@ impl Palette {
             bg,
             text,
             light,
+            syntax,
             muted,
             guide,
             code,
