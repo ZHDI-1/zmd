@@ -29,8 +29,8 @@ fn assert_syntax_error(input: &str, reason: &str) {
 
 #[test]
 fn existing_math_and_width_limited_entry_points() {
-    assert_inline(r"\mathbb{R}+\mathcal{A}+\alpha_i^2", "ℝ+𝒜+α²ᵢ");
-    assert_inline(r"\frac12 + \sqrt[3]{x}", "¹⁄₂+³√x");
+    assert_inline(r"\mathbb{R}+\mathcal{A}+\alpha_i^2", "ℝ + 𝒜 + α²ᵢ");
+    assert_inline(r"\frac12 + \sqrt[3]{x}", "¹⁄₂ + ³√x");
     for fraction in [r"\frac{1}{2}", r"\tfrac{1}{2}", r"\dfrac{1}{2}"] {
         assert_rows(fraction, &[" 1", "───", " 2"]);
         assert_eq!(display(fraction, 3).unwrap(), rows(fraction));
@@ -65,7 +65,7 @@ fn lexer_discards_comments_and_keeps_escapes() {
     assert_inline(r"\frac12 % paper note", "¹⁄₂");
     assert_inline("\\frac% invalid syntax } \\unknown\n1%ignore\r\n2", "¹⁄₂");
     assert_inline("a% discard \\unknown & }\rb", "ab");
-    assert_inline(r"50\%+\&\$\_\#\{\}", "50%+&$_#{}");
+    assert_inline(r"50\%+\&\$\_\#\{\}", "50% + &$_#{}");
     assert_inline("\\text{ab% swallowed }\ncd\\%}", "abcd%");
     assert_rows(
         "\\begin{matrix}1 % \\end{matrix}\n &2\\\\ % note\n3&4\\end{matrix}",
@@ -80,28 +80,28 @@ fn alignment_environments_share_column_boundaries() {
         let grid = rows(&input);
         assert_eq!(
             grid,
-            ["   x  =123    u  =1", "long  =2    uvw  =9"],
+            ["   x = 123    u = 1", "long = 2    uvw = 9"],
             "{env}"
         );
         for line in &grid {
             assert_eq!(
                 line.match_indices('=').map(|(i, _)| i).collect::<Vec<_>>(),
-                [6, 17]
+                [5, 16]
             );
         }
     }
-    assert_rows(r"\begin{split}x&=1\\&=2\end{split}", &["x  =1", "   =2"]);
+    assert_rows(r"\begin{split}x&=1\\&=2\end{split}", &["x = 1", "  = 2"]);
     for env in ["gathered", "gather", "gather*"] {
         let input = format!(r"\begin{{{env}}}x=1\\xyz=2\end{{{env}}}");
-        assert_rows(&input, &[" x=1", "xyz=2"]);
+        assert_rows(&input, &[" x = 1", "xyz = 2"]);
     }
     for env in ["equation", "equation*"] {
         let input = format!(r"\begin{{{env}}}[x]=1\end{{{env}}}");
-        assert_rows(&input, &["[x]=1"]);
+        assert_rows(&input, &["[x] = 1"]);
     }
     for env in ["multline", "multline*"] {
         let input = format!(r"\begin{{{env}}}x=1\\xyz=2\\y=3\end{{{env}}}");
-        assert_rows(&input, &["x=1", "xyz=2", "  y=3"]);
+        assert_rows(&input, &["x = 1", "xyz = 2", "  y = 3"]);
     }
 }
 
@@ -109,8 +109,8 @@ fn alignment_environments_share_column_boundaries() {
 fn positioning_and_spacing_arguments_do_not_render() {
     for pos in ["t", "b", "c"] {
         let input = format!(r"\begin{{aligned}}[{pos}]x&=1\\[4pt]y&=2\\*[2ex]z&=3\end{{aligned}}");
-        assert_rows(&input, &["x  =1", "y  =2", "z  =3"]);
-        assert_inline(&input, "[x, =1; y, =2; z, =3]");
+        assert_rows(&input, &["x = 1", "y = 2", "z = 3"]);
+        assert_inline(&input, "[x, = 1; y, = 2; z, = 3]");
     }
     assert_rows(r"\begin{array}[t]{c}x\\[4pt]\end{array}", &["x"]);
     assert_rows(r"\begin{matrix}x\\\\y\end{matrix}", &["x", "", "y"]);
@@ -126,10 +126,10 @@ fn arrays_apply_alignment_rules_and_horizontal_separators() {
         r"\begin{array}{r\|l}1&999\\125&2\end{array}",
         &["  1 │ 999", "125 │ 2"],
     );
-    assert_rows(r"\begin{array}{|r||l|}a&b\end{array}", &["│a ││ b│"]);
+    assert_rows(r"\begin{array}{|r||l|}a&b\end{array}", &["│ a ││ b │"]);
     assert_rows(
         r"\begin{array}{r|l}\hline a&b\\\hline c&d\\\cline{2-2}\end{array}",
-        &["──┼──", "a │ b", "──┼──", "c │ d", "  │ ─"],
+        &["──┬──", "a │ b", "──┼──", "c │ d", "  └──"],
     );
     assert_rows(r"\begin{matrix}a\\\hline b\end{matrix}", &["a", "─", "b"]);
     assert_inline(r"\begin{matrix}a\\\hline b\end{matrix}", "[a; b]");
@@ -186,7 +186,7 @@ fn binomials_and_relation_labels_are_real_stacks() {
         assert_inline(input, "binom(n, k)");
         assert_rows(input, &["⎛n⎞", "⎝k⎠"]);
     }
-    assert_inline(r"2{n+1\choose k-1}", "2binom(n+1, k−1)");
+    assert_inline(r"2{n+1\choose k-1}", "2binom(n + 1, k − 1)");
     assert_rows(r"\binom{abc}{k}", &["⎛abc⎞", "⎝ k ⎠"]);
     assert_rows(r"\overset{\text{iid}}{\sim}", &["iid", " ∼"]);
     assert_inline(r"\overset{\text{iid}}{\sim}", "∼ⁱⁱᵈ");
@@ -200,11 +200,11 @@ fn binomials_and_relation_labels_are_real_stacks() {
 #[test]
 fn line_and_brace_accents_keep_their_children_in_two_dimensions() {
     assert_rows(r"\overline{\frac{a}{b}}", &["───", " a", "───", " b"]);
-    assert_rows(r"\underline{x+y}", &["x+y", "───"]);
+    assert_rows(r"\underline{x+y}", &["x + y", "─────"]);
     assert_inline(r"\underline{x}", "x\u{0332}");
-    assert_inline(r"\overline{x+y}", "x\u{0305}+\u{0305}y\u{0305}");
-    assert_rows(r"\overbrace{a+b+c}^{top}", &[" top", "╭─┴─╮", "a+b+c"]);
-    assert_rows(r"\underbrace{a+b+c}_{bot}", &["a+b+c", "╰─┬─╯", " bot"]);
+    assert_inline(r"\overline{x+y}", "x\u{0305} +\u{0305} y\u{0305}");
+    assert_rows(r"\overbrace{a+b+c}^{top}", &["   top", "╭───┴───╮", "a + b + c"]);
+    assert_rows(r"\underbrace{a+b+c}_{bot}", &["a + b + c", "╰───┬───╯", "   bot"]);
     assert_rows(r"\overbrace{x}^{\text{label}}", &["label", "  ⏞", "  x"]);
     assert_rows(
         r"\underbrace{\frac{a}{b}}_{k}",
@@ -227,10 +227,8 @@ fn line_and_brace_accents_keep_their_children_in_two_dimensions() {
         assert_inline(&input, &expected);
         assert_rows(&input, &[&expected]);
     }
-    assert_rows(
-        r"\hat{\frac{a}{b}}",
-        &[" a\u{0302}", "─\u{0302}─\u{0302}─\u{0302}", " b\u{0302}"],
-    );
+    assert_rows(r"\hat{\frac{a}{b}}", &[" ^", " a", "───", " b"]);
+    assert_inline(r"\hat{\frac{a}{b}}", "hat((a)⁄(b))");
 }
 
 #[test]
@@ -242,7 +240,7 @@ fn text_mode_keeps_spaces_escapes_and_nested_content() {
     );
     assert_inline(
         r"\text{a  b \textit{hi} $x^2$ \texttt{A0}}",
-        "a  b ℎ𝑖 x² 𝙰𝟶",
+        "a  b ℎ𝑖 x² A0",
     );
     assert_inline(r"\textbf{a {b} \textrm{c} $x^2$}", "𝐚 𝐛 c x²");
     for name in ["text", "textrm", "mbox", "hbox"] {
@@ -260,7 +258,7 @@ fn math_styles_map_alphabets_and_keep_parsed_geometry() {
             "𝐀𝐙𝐚𝐳𝟎𝟗𝚪𝛀𝛂𝛚𝛁",
         );
     }
-    assert_inline(r"\mathbf{x}+x", "𝐱+x");
+    assert_inline(r"\mathbf{x}+x", "𝐱 + x");
     assert_inline(r"\mathbf{\nabla}", "𝛁");
     assert_inline(
         r"\mathbf{\varkappa\varepsilon\varphi\vartheta\varpi\varrho\varsigma}",
@@ -268,7 +266,7 @@ fn math_styles_map_alphabets_and_keep_parsed_geometry() {
     );
     assert_inline(r"\mathbf{ΑϴΩαως∂ϵϕ}", "𝚨𝚹𝛀𝛂𝛚𝛓𝛛𝛜𝛟");
     assert_inline(r"\mathsf{AZaz09}", "𝖠𝖹𝖺𝗓𝟢𝟫");
-    assert_inline(r"\mathtt{AZaz09}", "𝙰𝚉𝚊𝚣𝟶𝟿");
+    assert_inline(r"\mathtt{AZaz09}", "AZaz09");
     assert_inline(r"\mathrm{a b\alpha}", "abα");
     assert_inline(r"\mathit{hx}", "ℎ𝑥");
     for name in ["mathbb", "mathbbm"] {
@@ -278,11 +276,11 @@ fn math_styles_map_alphabets_and_keep_parsed_geometry() {
             "𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡",
         );
     }
-    assert_inline(r"\mathcal{L}+\mathscr{L}+\mathfrak{g}", "ℒ+ℒ\u{fe01}+𝔤");
+    assert_inline(r"\mathcal{L}+\mathscr{L}+\mathfrak{g}", "ℒ + ℒ\u{fe01} + 𝔤");
     assert_rows(r"\mathscr{\frac{L}{g}}", &[" ℒ\u{fe01}", "───", " ℊ"]);
     assert_rows(r"\mathbb{\frac{R}{N}}", &[" ℝ", "───", " ℕ"]);
-    assert_rows(r"\mathbf{\frac{a^2}{b}}", &["  𝟐", " 𝐚", "────", " 𝐛"]);
-    assert_rows(r"\mathbf{a+\mathrm{b}+\mathit{c}}", &["𝐚+b+𝑐"]);
+    assert_rows(r"\mathbf{\frac{a^2}{b}}", &[" 𝐚²", "────", " 𝐛"]);
+    assert_rows(r"\mathbf{a+\mathrm{b}+\mathit{c}}", &["𝐚 + b + 𝑐"]);
 }
 
 #[test]
@@ -385,7 +383,7 @@ fn named_operators_and_functions_space_their_arguments() {
     assert_inline(r"\sin\frac12", "sin ¹⁄₂");
     assert_inline(
         r"a\mod n, b\bmod 2, c\pmod{n+1}",
-        "a mod n,b mod 2,c (mod n+1)",
+        "a mod n, b mod 2, c (mod n + 1)",
     );
     assert_inline(r"\bmod n", "mod n");
     assert_inline(r"\pmod{n}", "(mod n)");
@@ -447,13 +445,13 @@ fn primes_signs_and_unconvertible_root_indices() {
     assert_inline("x''_i", "x′′ᵢ");
     assert_inline("f'''(x)", "f′′′(x)");
     assert_inline("x^2'_i", "x′²ᵢ");
-    assert_rows("x'^2", &[" ′2", "x"]);
-    assert_rows("x''_i", &[" ′′", "x", " i"]);
+    assert_rows("x'^2", &["x′²"]);
+    assert_rows("x''_i", &["x′′ᵢ"]);
     assert_inline("x^{-1}_{−2}", "x⁻¹₋₂");
     assert_inline(r"\sqrt[kq]{x}", "[kq]√x");
-    assert_inline(r"\sqrt[3]{x+y}", "³√(x+y)");
+    assert_inline(r"\sqrt[3]{x+y}", "³√(x + y)");
     assert_inline(r"\sqrt[-2]x", "⁻²√x");
-    assert_rows(r"\sqrt[kq]{x}", &["   ╭─", "kq√ x"]);
+    assert_rows(r"\sqrt[kq]{x}", &["[kq]√x"]);
     assert_rows(r"\sqrt[\frac{a}{b}]{x}", &[" a  ╭─", "───√ x", " b"]);
 }
 
@@ -462,7 +460,7 @@ fn equation_metadata_is_stripped_and_returned_in_source_order() {
     assert_eq!(
         display_rich(r"x=1\tag{1}\label{eq:x}"),
         Ok(DisplayMath {
-            lines: vec!["x=1".into()],
+            lines: vec!["x = 1".into()],
             tag: Some("1".into()),
             labels: vec!["eq:x".into()]
         })
@@ -472,7 +470,7 @@ fn equation_metadata_is_stripped_and_returned_in_source_order() {
             r"\begin{align}x&=1\notag\label{eq:x}\\y&=2\tag*{A/B $x^2$}\label{eq:y}\\z&=3\nonumber\end{align}"
         ),
         Ok(DisplayMath {
-            lines: vec!["x  =1".into(), "y  =2".into(), "z  =3".into()],
+            lines: vec!["x = 1".into(), "y = 2".into(), "z = 3".into()],
             tag: Some("A/B x²".into()),
             labels: vec!["eq:x".into(), "eq:y".into()]
         })
@@ -480,7 +478,7 @@ fn equation_metadata_is_stripped_and_returned_in_source_order() {
     assert_eq!(
         display_rich(r"\tag{first}\label{eq:before}x\label{eq:after}^2\tag{second}").unwrap(),
         DisplayMath {
-            lines: vec![" 2".into(), "x".into()],
+            lines: vec!["x²".into()],
             tag: Some("first".into()),
             labels: vec!["eq:before".into(), "eq:after".into()]
         }
@@ -608,7 +606,7 @@ fn phantom_color_spacing_and_style_modifiers() {
     assert_rows(r"a\hphantom{\frac{a}{b}}b", &["a   b"]);
     assert_rows(
         r"\color{red}a+\textcolor{blue}{\frac{1}{2}}",
-        &["   1", "a+───", "   2"],
+        &["     1", "a + ───", "     2"],
     );
     assert_inline(r"\textcolor[RGB]{0,0,0}{\mathbf{x}}", "𝐱");
     assert_inline(
@@ -747,4 +745,88 @@ fn parses_with_bounded_source_and_nesting() {
     assert_syntax_error(&nested_text, "math nesting too deep");
     let nested = format!("{}x", r"\mathbf".repeat(60));
     assert_syntax_error(&nested, "math nesting too deep");
+}
+
+#[test]
+fn pure_text_2d_layout_rules_cover_scripts_radicals_accents_arrays_and_spacing() {
+    // 1. Single-side scripts & primes stay inline; dual Unicode scripts inline; complex dual stays 2D.
+    assert_rows(r"S_{\text{MB}}(\mathcal{Q}(\theta))", &["S_MB(𝒬(θ))"]);
+    assert_rows(r"\text{PPL}_{\text{zh\_wiki}}(\theta)", &["PPL_zh_wiki(θ)"]);
+    assert_rows(r"T_{\text{training step}}", &["T_{training step}"]);
+    assert_rows(r"f''_i(x)", &["f′′ᵢ(x)"]);
+    assert_rows(r"\left\lVert X\mathbf{w}-\mathbf{y}\right\rVert_2^2", &["‖X𝐰 − 𝐲‖₂²"]);
+    assert_rows(r"R_m^{(j)}", &["Rₘ⁽ʲ⁾"]);
+    assert_rows(
+        r"Y_{b,h,i}^{(\ell+1)}",
+        &[" (ℓ+1)", "Y", " b,h,i"],
+    );
+    assert_rows(
+        r"\left.\frac{-e^{-\lambda t}}{\lambda}\right|_a^b",
+        &[" −e^{−λt} │b", "──────────│", "    λ     │a"],
+    );
+
+    // 2. Plane-1 transpose \mathsf{T} normalizes to superscript ᵀ.
+    assert_rows(
+        r"\frac{QK^{\mathsf{T}}}{\sqrt{d_k}}",
+        &[" QKᵀ", "─────", " √dₖ"],
+    );
+    assert_inline(r"q_i^{\mathsf{T}}k_j", "qᵀᵢkⱼ");
+
+    // 3. Compact 1-row radicals vs multi-row 2D radicals.
+    assert_rows(r"\sqrt{x^2+1}", &["√(x² + 1)"]);
+    assert_rows(r"\sqrt[3]{x+y}", &["³√(x + y)"]);
+    assert_rows(r"\sqrt{2}", &["√2"]);
+    assert_rows(
+        r"\sqrt{\frac{k}{m}}",
+        &[" ╭───", " │ k", " │───", "√  m"],
+    );
+
+    // 4. Binary vs unary minus, thousand-separator commas, named operators after operands.
+    assert_rows(
+        r"\begin{aligned}-\sin x-\cos(-x)&=-\sin x-\cos x\\\exp(-x)-(-\exp x)&=\exp(-x)+\exp x\end{aligned}",
+        &[
+            "  −sin x − cos(−x) = −sin x − cos x",
+            "exp(−x) − (−exp x) = exp(−x) + exp x",
+        ],
+    );
+    assert_rows(r"A\cos(\omega_0 t+\phi)", &["A cos(ω₀t + ϕ)"]);
+    assert_rows(r"\frac{\text{Bytes}(\texttt{model.gguf})}{1{,}000{,}000}\le 380.00", &[
+        " Bytes(model.gguf)",
+        "─────────────────── ≤ 380.00",
+        "     1,000,000",
+    ]);
+
+    // 5. Breathing blank row between tall multiline equation rows (and compact 1-row lines).
+    assert_rows(
+        r"\begin{aligned}a&=\frac{1}{2}\\b&=3\\c&=4\end{aligned}",
+        &["     1", "a = ───", "     2", "", "b = 3", "c = 4"],
+    );
+    assert_rows(
+        r"\begin{cases}\frac{x^2}{2},&x\le 1\\x,&x>1\end{cases}",
+        &["⎧ x²", "⎪────,  x ≤ 1", "⎨ 2", "⎪", "⎩x,     x > 1"],
+    );
+
+    // 6. Combining accents stay combining on single-cell bases and stack cleanly on wide/tall bases.
+    assert_rows(r"\hat{x}", &["x\u{0302}"]);
+    assert_rows(r"\widehat{AB}", &["^", "AB"]);
+    assert_rows(r"\widetilde{x+y}", &["  ~", "x + y"]);
+    assert_rows(r"\vec{AB}", &["─→", "AB"]);
+
+    // 7. Ruled array outer padding, box-drawing corners/junctions, and connected \cline.
+    assert_rows(
+        r"\begin{array}{|l|c|r|}\hline A&B&C\\\hline 1&2&3\\\cline{2-3}4&5&6\\\hline\end{array}",
+        &[
+            "┌───┬───┬───┐",
+            "│ A │ B │ C │",
+            "├───┼───┼───┤",
+            "│ 1 │ 2 │ 3 │",
+            "│   ├───┼───┤",
+            "│ 4 │ 5 │ 6 │",
+            "└───┴───┴───┘",
+        ],
+    );
+
+    // 8. \texttt / \mathtt emit plain ASCII monospace characters instead of Plane-1 tofu.
+    assert_rows(r"\texttt{llama.cpp 0.15.2}", &["llama.cpp 0.15.2"]);
+    assert_inline(r"\texttt{solver\_config.toml}", "solver_config.toml");
 }

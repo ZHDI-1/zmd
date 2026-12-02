@@ -565,7 +565,7 @@ fn diagram_families_directions_and_source_fallback() {
 fn math_baseline_inline_and_fallback() {
     assert_eq!(
         math::inline(r"\mathbb{R}+\mathcal{A}+\alpha_i^2").unwrap(),
-        "ℝ+𝒜+α²ᵢ"
+        "ℝ + 𝒜 + α²ᵢ"
     );
     let rows = math::display(r"\boxed{\frac{1+\sqrt{x}}{2}} = \frac{a}{b}", 80).unwrap();
     assert!(rows.iter().any(|line| line.contains('√')));

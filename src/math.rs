@@ -348,6 +348,10 @@ impl<'a> Parser<'a> {
     }
 
     fn sequence(&mut self, stop: Stop, depth: usize) -> MathResult<Expr> {
+        self.sequence_inner(stop, depth, false)
+    }
+
+    fn sequence_inner(&mut self, stop: Stop, depth: usize, compact: bool) -> MathResult<Expr> {
         let mut items = Vec::new();
         let mut numerator = None;
         loop {
@@ -362,7 +366,7 @@ impl<'a> Parser<'a> {
                 if items.is_empty() {
                     return Err("missing numerator for \\choose".into());
                 }
-                numerator = Some(sequence(std::mem::take(&mut items)));
+                numerator = Some(sequence(std::mem::take(&mut items), compact));
                 continue;
             }
             let base = self.atom(depth)?;
@@ -376,20 +380,24 @@ impl<'a> Parser<'a> {
             }
             Ok(Expr::Fraction(
                 Box::new(numerator),
-                Box::new(sequence(items)),
+                Box::new(sequence(items, compact)),
                 false,
             ))
         } else {
-            Ok(sequence(items))
+            Ok(sequence(items, compact))
         }
     }
 
     fn atom(&mut self, depth: usize) -> MathResult<Expr> {
+        self.atom_inner(depth, false)
+    }
+
+    fn atom_inner(&mut self, depth: usize, compact: bool) -> MathResult<Expr> {
         Self::check_depth(depth)?;
         self.skip_space();
         match self.next() {
             Token::Char('{') => {
-                let result = self.sequence(Stop::Group, depth + 1)?;
+                let result = self.sequence_inner(Stop::Group, depth + 1, compact)?;
                 self.expect(Token::Char('}'), "unclosed group")?;
                 Ok(result)
             }
@@ -412,6 +420,7 @@ impl<'a> Parser<'a> {
         let mut lower = None;
         let mut primes = String::new();
         let operator = base.operator();
+        let compact = !matches!(base, Expr::Accented(Accent::Brace(_), _));
         let mut limits = operator.is_some_and(Operator::display_limits);
         loop {
             self.skip_space();
@@ -422,7 +431,7 @@ impl<'a> Parser<'a> {
                     if slot.is_some() {
                         return Err("duplicate script".into());
                     }
-                    *slot = Some(self.argument(depth + 1)?);
+                    *slot = Some(Box::new(self.atom_inner(depth + 1, compact)?));
                 }
                 Token::Char('\'') => {
                     self.next();
@@ -1126,11 +1135,10 @@ fn negate(value: &str) -> String {
 
 fn alphabet(value: &str, font: Font) -> String {
     let (upper, lower, digits, exceptions) = match font {
-        Font::Roman => return value.into(),
+        Font::Roman | Font::Mono => return value.into(),
         Font::Bold => (0x1d400, 0x1d41a, 0x1d7ce, ""),
         Font::Italic => (0x1d434, 0x1d44e, 0, "hℎı𝚤ȷ𝚥"),
         Font::Sans => (0x1d5a0, 0x1d5ba, 0x1d7e2, ""),
-        Font::Mono => (0x1d670, 0x1d68a, 0x1d7f6, ""),
         Font::DoubleStruck => (0x1d538, 0x1d552, 0x1d7d8, "CℂHℍNℕPℙQℚRℝZℤ"),
         Font::Fraktur => (0x1d504, 0x1d51e, 0, "CℭHℌIℑRℜZℨ"),
         Font::Script | Font::Roundhand => (0x1d49c, 0x1d4b6, 0, "BℬEℰFℱHℋIℐLℒMℳRℛeℯgℊoℴ"),
@@ -1235,8 +1243,10 @@ impl Expr {
 enum Boundary {
     Operand,
     Infix,
+    Relation,
     Open,
     Close,
+    Comma,
     Space,
 }
 
@@ -1246,50 +1256,102 @@ impl Boundary {
             None => Self::Space,
             Some(ch) if ch.is_whitespace() => Self::Space,
             Some(
-                '+' | '−' | '=' | '×' | '÷' | '·' | '±' | '<' | '>' | '≤' | '≥' | '∈' | '∼' | '≈'
-                | '≠' | '∧' | '∨' | '→' | '←',
+                '=' | '<' | '>' | '≤' | '≥' | '∈' | '∉' | '∋' | '∼' | '≃' | '≈' | '≠' | '≡' | '≢'
+                | '≅' | '∝' | '≍' | '≐' | '≜' | '≔' | '≕' | '⊂' | '⊃' | '⊆' | '⊇' | '→' | '←' | '↔'
+                | '⇒' | '⇐' | '⇔' | '↦' | '⟹' | '⟸' | '⟺' | '⟶' | '⟵' | '⟷' | '≺' | '≻' | '⪯'
+                | '⪰' | '≪' | '≫' | '≲' | '≳' | '⊢' | '⊨' | '⊬' | '⊭' | '⊣',
+            ) => Self::Relation,
+            Some(
+                '+' | '−' | '×' | '÷' | '·' | '±' | '∓' | '∧' | '∨' | '∩' | '∪' | '∖' | '⊕' | '⊗'
+                | '⊙' | '⊘' | '⊖',
             ) => Self::Infix,
             Some('(' | '[' | '{' | '⟨' | '⌊' | '⌈') => Self::Open,
-            Some(')' | ']' | '}' | '⟩' | '⌋' | '⌉' | ',' | ';' | ':' | '.') => Self::Close,
+            Some(',') => Self::Comma,
+            Some(')' | ']' | '}' | '⟩' | '⌋' | '⌉' | ';' | ':' | '.') => Self::Close,
             _ => Self::Operand,
         }
     }
+
+    fn is_infix(self) -> bool {
+        matches!(self, Self::Infix | Self::Relation)
+    }
 }
 
-fn sequence(items: Vec<Expr>) -> Expr {
-    // Keep ordinary formulas compact and space infix operators in expressions
-    // that already use words, such as sin x + log n.
-    let has_named_operator = items
-        .iter()
-        .any(|item| item.operator().is_some_and(Operator::named));
+fn edge_digit(expr: &Expr, first: bool) -> bool {
+    match expr {
+        Expr::Text(text) => {
+            let ch = if first {
+                text.chars().next()
+            } else {
+                text.chars().next_back()
+            };
+            ch.is_some_and(|c| c.is_ascii_digit())
+        }
+        Expr::List(items) => {
+            let item = if first { items.first() } else { items.last() };
+            item.is_some_and(|item| edge_digit(item, first))
+        }
+        Expr::Styled(_, body) => edge_digit(body, first),
+        _ => false,
+    }
+}
+
+fn sequence(items: Vec<Expr>, compact: bool) -> Expr {
     let mut merged = Vec::new();
-    let mut previous = None;
-    let mut binary = false;
+    let mut previous: Option<(Boundary, bool, bool)> = None;
+    let mut trailing_space = false;
     // Merge adjacent glyph runs only after script binding so width sees whole graphemes.
     let mut iter = items.into_iter().peekable();
     while let Some(item) = iter.next() {
         let start = item.boundary(true);
-        let after_operand = matches!(previous, Some((Boundary::Operand | Boundary::Close, _)));
+        let after_operand = matches!(
+            previous,
+            Some((Boundary::Operand | Boundary::Close, _, _))
+        );
         let operator = item.operator();
-        let next_binary = has_named_operator
-            && start == Boundary::Infix
+        let next_start = iter.peek().map(|next| next.boundary(true));
+        let binary_infix = !compact
+            && start.is_infix()
             && after_operand
-            && iter.peek().is_some_and(|next| {
-                matches!(next.boundary(true), Boundary::Operand | Boundary::Open)
+            && next_start.is_some_and(|next| {
+                matches!(next, Boundary::Operand | Boundary::Open | Boundary::Infix)
             });
-        if next_binary
-            || (binary && start != Boundary::Space)
+        // In aligned/multline right cells (`&= 1` or `&= -\sin x`) or after explicit spacing
+        // (`\ \le 300.00`), keep symmetric space after a relation.
+        let leading_relation = !compact
+            && start == Boundary::Relation
+            && matches!(previous, None | Some((Boundary::Space, _, _)))
+            && next_start.is_some_and(|next| {
+                matches!(next, Boundary::Operand | Boundary::Open | Boundary::Infix)
+            });
+        let comma_space = !compact
+            && start == Boundary::Comma
+            && next_start.is_some_and(|next| {
+                !matches!(next, Boundary::Space | Boundary::Close | Boundary::Comma)
+            })
+            && !(previous.is_some_and(|(_, _, prev_digit)| prev_digit)
+                && iter.peek().is_some_and(|next| edge_digit(next, true)));
+        let named_after_operand = after_operand
+            && operator.is_some_and(Operator::named)
+            && !matches!(previous, Some((Boundary::Space, _, _)));
+        if binary_infix
+            || (trailing_space && start != Boundary::Space)
+            || named_after_operand
             || (after_operand
                 && matches!(
                     operator,
                     Some(Operator::Modulo | Operator::ParenthesizedModulo)
                 ))
-            || (start == Boundary::Operand && matches!(previous, Some((_, true))))
+            || (start == Boundary::Operand && matches!(previous, Some((_, true, _))))
         {
             push_item(&mut merged, Expr::text(" "));
         }
-        previous = Some((item.boundary(false), operator.is_some_and(Operator::named)));
-        binary = next_binary;
+        previous = Some((
+            item.boundary(false),
+            operator.is_some_and(Operator::named),
+            edge_digit(&item, false),
+        ));
+        trailing_space = binary_infix || leading_relation || comma_space;
         push_item(&mut merged, item);
     }
     if merged.len() == 1 {
@@ -1306,13 +1368,99 @@ fn push_item(items: &mut Vec<Expr>, item: Expr) {
     }
 }
 
+fn normalize_script_char(ch: char) -> char {
+    if ch == '−' {
+        return '-';
+    }
+    let code = ch as u32;
+    for (start, len, base) in [
+        (0x1d400, 26, 'A'),
+        (0x1d41a, 26, 'a'),
+        (0x1d434, 26, 'A'),
+        (0x1d44e, 26, 'a'),
+        (0x1d5a0, 26, 'A'),
+        (0x1d5ba, 26, 'a'),
+        (0x1d670, 26, 'A'),
+        (0x1d68a, 26, 'a'),
+        (0x1d7ce, 10, '0'),
+        (0x1d7e2, 10, '0'),
+        (0x1d7f6, 10, '0'),
+    ] {
+        if code >= start && code < start + len {
+            return char::from_u32(base as u32 + (code - start)).unwrap_or(ch);
+        }
+    }
+    if ch == 'ℎ' {
+        return 'h';
+    }
+    ch
+}
+
 fn script_glyph(value: &str, above: bool) -> Option<String> {
-    let normalized = value.replace('−', "-");
+    let normalized: String = value.chars().map(normalize_script_char).collect();
     if above {
         superscript(&normalized)
     } else {
         subscript(&normalized)
     }
+}
+
+fn is_script_glyph_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00b2}'
+            | '\u{00b3}'
+            | '\u{00b9}'
+            | '\u{02b0}'..='\u{02ff}'
+            | '\u{1d2c}'..='\u{1dbf}'
+            | '\u{2070}'..='\u{209f}'
+    )
+}
+
+fn inline_script_suffix(value: &str, above: bool) -> String {
+    if let Some(glyphs) = script_glyph(value, above) {
+        return glyphs;
+    }
+    let op = if above { '^' } else { '_' };
+    let mut chars = value.chars();
+    let single_symbol = chars
+        .next()
+        .is_some_and(|ch| chars.next().is_none() && !ch.is_whitespace() && !is_script_glyph_char(ch));
+    let simple = !value.is_empty()
+        && (single_symbol
+            || value.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || ch == '_'
+                    || (ch.is_alphabetic() && !is_script_glyph_char(ch))
+            }));
+    if simple {
+        format!("{op}{value}")
+    } else {
+        format!("{op}{{{value}}}")
+    }
+}
+
+fn is_simple_radicand(text: &str) -> bool {
+    if text.is_empty() || text.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    let mut graphemes = text.graphemes(true);
+    let Some(first) = graphemes.next() else {
+        return true;
+    };
+    if first
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '+' | '−' | '-' | '·' | '×' | '/' | '='))
+    {
+        return false;
+    }
+    graphemes.all(|g| {
+        let mut chars = g.chars();
+        let Some(ch) = chars.next() else {
+            return false;
+        };
+        chars.next().is_none() && is_script_glyph_char(ch)
+    })
 }
 
 fn inline_script(text: &mut String, value: &str, above: bool) {
@@ -1422,7 +1570,22 @@ fn linear(expr: &Expr, font: Font) -> String {
         Expr::Accented(accent, body) => {
             let text = linear(body, font);
             match accent {
-                Accent::Combining(mark) => with_mark(&text, *mark),
+                Accent::Combining(mark) => {
+                    if width(&text) <= 1 {
+                        with_mark(&text, *mark)
+                    } else {
+                        let name = match mark {
+                            '\u{0302}' => "hat",
+                            '\u{0303}' => "tilde",
+                            '\u{20d7}' => "vec",
+                            '\u{0305}' => "bar",
+                            '\u{0307}' => "dot",
+                            '\u{0308}' => "ddot",
+                            _ => return with_mark(&text, *mark),
+                        };
+                        format!("{name}({text})")
+                    }
+                }
                 Accent::Line(above) => {
                     with_mark(&text, if *above { '\u{0305}' } else { '\u{0332}' })
                 }
@@ -1671,10 +1834,29 @@ fn fraction(numerator: Grid, denominator: Grid, bar: bool) -> MathResult<Grid> {
 fn accented(base: Grid, accent: Accent) -> MathResult<Grid> {
     let (above, brace) = match accent {
         Accent::Combining(mark) => {
-            return Ok(Grid {
-                rows: base.rows.iter().map(|row| with_mark(row, mark)).collect(),
-                ..base
-            });
+            if base.rows.len() == 1 && base.width <= 1 {
+                return Ok(Grid {
+                    rows: base.rows.iter().map(|row| with_mark(row, mark)).collect(),
+                    ..base
+                });
+            }
+            let cols = base.width.max(1);
+            let top = match mark {
+                '\u{0302}' => "^".into(),
+                '\u{0303}' => "~".into(),
+                '\u{20d7}' => format!("{}→", "─".repeat(cols - 1)),
+                '\u{0305}' => "─".repeat(cols),
+                '\u{0307}' => "·".into(),
+                '\u{0308}' => "··".into(),
+                _ => {
+                    return Ok(Grid {
+                        rows: base.rows.iter().map(|row| with_mark(row, mark)).collect(),
+                        ..base
+                    });
+                }
+            };
+            let line = Grid::text(top)?;
+            return base.stack(Some(line), None);
         }
         Accent::Line(above) => (above, false),
         Accent::Brace(above) => (above, true),
@@ -1712,6 +1894,7 @@ struct TableColumns {
     widths: Vec<usize>,
     starts: Vec<usize>,
     rules: Vec<usize>,
+    boundary_rules: Vec<std::ops::Range<usize>>,
     width: usize,
 }
 
@@ -1731,14 +1914,26 @@ impl TableColumns {
         }
         let mut starts = Vec::new();
         let mut rules = Vec::new();
+        let mut boundary_rules = Vec::with_capacity(widths.len() + 1);
         let mut x = 0;
+        let has_cols = !widths.is_empty();
         for col in 0..=widths.len() {
             let interior = col > 0 && col < widths.len();
-            x += usize::from(interior);
             let count = environment.column_rules().get(col).copied().unwrap_or(0);
-            check_size(x + count, 1)?;
+            let aligned_pair =
+                matches!(environment, Environment::Aligned) && interior && col % 2 == 1 && count == 0;
+            let before = usize::from(interior || (has_cols && col == widths.len() && count > 0));
+            let after = if aligned_pair {
+                0
+            } else {
+                usize::from(interior || (has_cols && col == 0 && count > 0))
+            };
+            x += before;
+            check_size(x + count + after, 1)?;
+            let rule_start = x;
             rules.extend(x..x + count);
-            x += count + usize::from(interior);
+            boundary_rules.push(rule_start..rule_start + count);
+            x += count + after;
             if let Some(cols) = widths.get(col) {
                 starts.push(x);
                 x += cols;
@@ -1748,6 +1943,7 @@ impl TableColumns {
             widths,
             starts,
             rules,
+            boundary_rules,
             width: x,
         })
     }
@@ -1762,24 +1958,61 @@ impl TableColumns {
         spaces(line, to - x);
     }
 
-    fn rule(&self, range: Option<(usize, usize)>) -> MathResult<String> {
+    fn rule(
+        &self,
+        range: Option<(usize, usize)>,
+        has_above: bool,
+        has_below: bool,
+    ) -> MathResult<String> {
         let (from, to) = if let Some((first, last)) = range {
             match (self.starts.get(first - 1), self.starts.get(last - 1)) {
-                (Some(&from), Some(&start)) => (from, start + self.widths[last - 1]),
+                (Some(&start_first), Some(&start_last)) => {
+                    let left_rule = &self.boundary_rules[first - 1];
+                    let right_rule = &self.boundary_rules[last];
+                    let from = if !left_rule.is_empty() {
+                        left_rule.end - 1
+                    } else {
+                        start_first
+                    };
+                    let to = if !right_rule.is_empty() {
+                        right_rule.start + 1
+                    } else {
+                        start_last + self.widths[last - 1]
+                    };
+                    (from, to)
+                }
                 _ => return Err("\\cline extends beyond the table".into()),
             }
         } else {
             (0, self.width)
         };
         Ok((0..self.width)
-            .map(
-                |x| match ((from..to).contains(&x), self.rules.contains(&x)) {
-                    (true, true) => '┼',
-                    (true, false) => '─',
-                    (false, true) => '│',
+            .map(|x| {
+                let in_h = (from..to).contains(&x);
+                let has_v = self.rules.contains(&x);
+                match (in_h, has_v) {
                     (false, false) => ' ',
-                },
-            )
+                    (false, true) => '│',
+                    (true, false) => '─',
+                    (true, true) => {
+                        let left = x > from;
+                        let right = x + 1 < to;
+                        match (has_above, has_below, left, right) {
+                            (true, true, true, true) => '┼',
+                            (true, true, false, true) => '├',
+                            (true, true, true, false) => '┤',
+                            (false, true, true, true) => '┬',
+                            (true, false, true, true) => '┴',
+                            (false, true, false, true) => '┌',
+                            (false, true, true, false) => '┐',
+                            (true, false, false, true) => '└',
+                            (true, false, true, false) => '┘',
+                            (false, false, _, _) => '─',
+                            _ => '│',
+                        }
+                    }
+                }
+            })
             .collect())
     }
 }
@@ -1805,14 +2038,29 @@ fn table_geometry(
         .collect::<MathResult<Vec<_>>>()?;
     let columns = TableColumns::new(environment, &rows)?;
     let delimiters = environment.delimiters();
-    let height = rows
+    let breathe = matches!(
+        environment,
+        Environment::Aligned
+            | Environment::Gathered
+            | Environment::Multline
+            | Environment::Cases { .. }
+    );
+    let row_heights: Vec<usize> = rows
         .iter()
         .map(|row| match row {
             TableRow::Cells(grids) => extents(grids).1,
             TableRow::Rule(_) => 1,
         })
-        .sum::<usize>()
-        .max(1);
+        .collect();
+    let spacer_before = |row: usize| -> bool {
+        breathe
+            && row > 0
+            && matches!(rows[row - 1], TableRow::Cells(_))
+            && matches!(rows[row], TableRow::Cells(_))
+            && (row_heights[row - 1] > 1 || row_heights[row] > 1)
+    };
+    let spacers = (0..rows.len()).filter(|&row| spacer_before(row)).count();
+    let height = (row_heights.iter().sum::<usize>() + spacers).max(1);
     check_size(
         columns.width + delimiters.iter().map(|delim| delim.width()).sum::<usize>(),
         height,
@@ -1820,6 +2068,9 @@ fn table_geometry(
 
     let mut output = Vec::with_capacity(height);
     for (row, value) in rows.iter().enumerate() {
+        if spacer_before(row) {
+            output.push(String::new());
+        }
         match value {
             TableRow::Cells(cells) => {
                 let (baseline, height) = extents(cells);
@@ -1846,7 +2097,11 @@ fn table_geometry(
                     output.push(line);
                 }
             }
-            TableRow::Rule(range) => output.push(columns.rule(*range)?),
+            TableRow::Rule(range) => {
+                let has_above = row > 0;
+                let has_below = row + 1 < rows.len();
+                output.push(columns.rule(*range, has_above, has_below)?);
+            }
         }
     }
     if output.is_empty() {
@@ -1875,7 +2130,7 @@ fn script_geometry(expr: &Expr, scripts: &Scripts, font: Font) -> MathResult<Gri
         .as_ref()
         .map(|expr| geometry(expr, font))
         .transpose()?;
-    let base = if let Expr::Accented(accent @ Accent::Brace(above), body) = expr {
+    let mut base = if let Expr::Accented(accent @ Accent::Brace(above), body) = expr {
         let base = accented(geometry(body, font)?, *accent)?;
         if *above {
             base.stack(upper.take(), None)?
@@ -1887,20 +2142,54 @@ fn script_geometry(expr: &Expr, scripts: &Scripts, font: Font) -> MathResult<Gri
     };
     if !scripts.primes.is_empty() {
         let primes = Grid::text(scripts.primes.clone())?;
-        upper = Some(match upper {
-            Some(upper) => Grid::horizontal(&[primes, upper])?,
-            None => primes,
-        });
+        if base.rows.len() == 1 {
+            base = Grid::horizontal(&[base, primes])?;
+        } else {
+            upper = Some(match upper {
+                Some(upper) => Grid::horizontal(&[primes, upper])?,
+                None => primes,
+            });
+        }
     }
     if upper.is_none() && lower.is_none() {
         return Ok(base);
     }
     if scripts.limits {
-        base.stack(upper, lower)
-    } else {
-        let side = Grid::text(String::new())?.stack_aligned(upper, lower, Align::Left)?;
-        Grid::horizontal(&[base, side])
+        return base.stack(upper, lower);
     }
+    if base.rows.len() == 1 && expr.operator().is_none() {
+        match (&upper, &lower) {
+            (Some(u), None) if u.rows.len() == 1 => {
+                let text = u.rows[0].trim_end();
+                if text.is_empty() {
+                    return Ok(base);
+                }
+                let suffix = Grid::text(inline_script_suffix(text, true))?;
+                return Grid::horizontal(&[base, suffix]);
+            }
+            (None, Some(l)) if l.rows.len() == 1 => {
+                let text = l.rows[0].trim_end();
+                if text.is_empty() {
+                    return Ok(base);
+                }
+                let suffix = Grid::text(inline_script_suffix(text, false))?;
+                return Grid::horizontal(&[base, suffix]);
+            }
+            (Some(u), Some(l)) if u.rows.len() == 1 && l.rows.len() == 1 => {
+                let u_text = u.rows[0].trim_end();
+                let l_text = l.rows[0].trim_end();
+                if let (Some(low_g), Some(up_g)) =
+                    (script_glyph(l_text, false), script_glyph(u_text, true))
+                {
+                    let suffix = Grid::text(format!("{low_g}{up_g}"))?;
+                    return Grid::horizontal(&[base, suffix]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let side = Grid::text(String::new())?.stack_aligned(upper, lower, Align::Left)?;
+    Grid::horizontal(&[base, side])
 }
 
 fn geometry(expr: &Expr, font: Font) -> MathResult<Grid> {
@@ -1918,9 +2207,30 @@ fn geometry(expr: &Expr, font: Font) -> MathResult<Grid> {
         Expr::Styled(font, body) => geometry(body, *font),
         Expr::Fraction(a, b, bar) => fraction(geometry(a, font)?, geometry(b, font)?, *bar),
         Expr::Root(index, body) => {
-            let mut radical = geometry(body, font)?.radical()?;
-            if let Some(index) = index {
-                let mut index = geometry(index, font)?;
+            let body_grid = geometry(body, font)?;
+            let index_grid = index
+                .as_ref()
+                .map(|index| geometry(index, font))
+                .transpose()?;
+            if body_grid.rows.len() == 1
+                && index_grid.as_ref().is_none_or(|idx| idx.rows.len() == 1)
+            {
+                let prefix = if let Some(idx) = index_grid {
+                    let text = idx.rows[0].trim_end();
+                    script_glyph(text, true).unwrap_or_else(|| format!("[{text}]"))
+                } else {
+                    String::new()
+                };
+                let body_text = body_grid.rows[0].trim_end();
+                let rendered = if is_simple_radicand(body_text) {
+                    format!("{prefix}√{body_text}")
+                } else {
+                    format!("{prefix}√({body_text})")
+                };
+                return Grid::text(rendered);
+            }
+            let mut radical = body_grid.radical()?;
+            if let Some(mut index) = index_grid {
                 if index.rows.len() == 1
                     && let Some(glyphs) = script_glyph(index.rows[0].trim_end(), true)
                 {
