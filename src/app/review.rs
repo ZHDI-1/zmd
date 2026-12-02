@@ -200,19 +200,33 @@ impl App {
         )
     }
 
-    pub(super) fn comment_editor_dims(&self) -> (usize, usize) {
-        if let Some((_, rail_w)) = self.review_rail_rect() {
+    pub(super) fn comment_editor_dims_for(
+        &self,
+        anchor: &CommentAnchor,
+        comment_open: bool,
+    ) -> (usize, usize) {
+        if let Some((_, rail_w)) = self.review_rail_rect_with_comment(comment_open) {
             let inner_w = rail_w.saturating_sub(4).max(12);
             let max_h = self.body_height().saturating_sub(5).clamp(2, 10);
             (inner_w, max_h)
         } else {
-            let row = match &self.overlay {
-                Some(Overlay::Comment(modal)) => {
-                    self.anchor_visual_row(&modal.anchor).unwrap_or(self.cursor.row)
-                }
-                _ => self.cursor.row,
-            };
+            let row = self.anchor_visual_row(anchor).unwrap_or(self.cursor.row);
             let frame = self.narrow_inline_frame(row);
+            let inner_w = frame.width.saturating_sub(4).max(12);
+            let max_h = self.body_height().saturating_sub(6).clamp(2, 8);
+            (inner_w, max_h)
+        }
+    }
+
+    pub(super) fn comment_editor_dims(&self) -> (usize, usize) {
+        if let Some(Overlay::Comment(modal)) = &self.overlay {
+            self.comment_editor_dims_for(&modal.anchor, true)
+        } else if let Some((_, rail_w)) = self.review_rail_rect() {
+            let inner_w = rail_w.saturating_sub(4).max(12);
+            let max_h = self.body_height().saturating_sub(5).clamp(2, 10);
+            (inner_w, max_h)
+        } else {
+            let frame = self.narrow_inline_frame(self.cursor.row);
             let inner_w = frame.width.saturating_sub(4).max(12);
             let max_h = self.body_height().saturating_sub(6).clamp(2, 8);
             (inner_w, max_h)
@@ -221,7 +235,7 @@ impl App {
 
     /// Compact auto-growing visible body rows for the editing card (starts at 2 rows, grows with text).
     pub(super) fn comment_editor_visible_rows(&self, modal: &CommentModal, inner_w: usize) -> usize {
-        let (_, max_h) = self.comment_editor_dims();
+        let (_, max_h) = self.comment_editor_dims_for(&modal.anchor, true);
         let (wrapped, _, _) = modal.editor.visual_lines(inner_w);
         wrapped.len().max(2).min(max_h)
     }
@@ -366,8 +380,10 @@ impl App {
     }
 
     pub(super) fn comment_modal_key(&mut self, mut modal: CommentModal, key: &str) -> Action {
-        let before_reserve = self.review_rail_reserve();
-        let (inner_w, max_h) = self.comment_editor_dims();
+        // `handle_key` has already taken `self.overlay` before dispatching here, so query
+        // the pre-key reserve and editor dimensions with `comment_open = true`.
+        let before_reserve = self.review_rail_reserve_with_comment(true);
+        let (inner_w, max_h) = self.comment_editor_dims_for(&modal.anchor, true);
         match modal.editor.handle_key(key, inner_w, max_h) {
             EditorOutcome::Continue => {
                 if modal.editor.limit_hit {

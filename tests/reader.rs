@@ -3108,3 +3108,61 @@ fn code_block_breaks_out_past_measure_and_preserves_short_and_nested_blocks() {
     assert_eq!(src_code.width, wide_line.len() + 3 + 2);
     assert_eq!(src_code.x, (160 - src_code.width) / 2);
 }
+
+#[test]
+fn comment_modal_close_restores_centered_layout() {
+    let md = "# Review Title\n\nBody paragraph text for testing comment rail reflow restoration.\n";
+    let mut app = reader(md, 130, 30);
+    let prose_geom = |app: &App| {
+        let line = app
+            .lines
+            .iter()
+            .find(|l| line_text(l).contains("Body paragraph"))
+            .unwrap();
+        (line.x, line.width)
+    };
+    let initial = prose_geom(&app);
+    assert!(
+        initial.0 > 4,
+        "expected centered document margin at width 130, got {initial:?}"
+    );
+
+    // Move onto body paragraph and open comment editor (`c`) — shifts prose left for wide rail.
+    let body_row = app
+        .lines
+        .iter()
+        .position(|l| line_text(l).contains("Body paragraph"))
+        .unwrap();
+    app.cursor.row = body_row;
+    key(&mut app, &["c"]);
+    let shifted = prose_geom(&app);
+    assert!(
+        shifted.0 < initial.0,
+        "opening comment rail at width 130 should shift prose left: initial={initial:?}, shifted={shifted:?}"
+    );
+
+    // 1. Immediately pressing Esc with empty input must restore original centered layout.
+    key(&mut app, &["Esc"]);
+    assert_eq!(
+        prose_geom(&app),
+        initial,
+        "cancelling empty comment with Esc must restore prose layout"
+    );
+
+    // 2. Typing text and confirming discard (Esc twice) must also restore layout.
+    key(&mut app, &["c", "a", "b", "Esc", "Esc"]);
+    assert_eq!(
+        prose_geom(&app),
+        initial,
+        "discarding dirty comment must restore prose layout"
+    );
+
+    // 3. Saving a comment while `reviews_expanded == false` must also restore layout.
+    key(&mut app, &["c", "h", "i", "Ctrl-s"]);
+    assert_eq!(app.reviews.len(), 1);
+    assert_eq!(
+        prose_geom(&app),
+        initial,
+        "saving comment with collapsed rail must restore prose layout"
+    );
+}

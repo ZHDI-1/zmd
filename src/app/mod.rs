@@ -503,16 +503,19 @@ impl App {
         )
     }
 
-    fn review_rail_active(&self) -> bool {
+    fn review_rail_active_with_comment(&self, comment_open: bool) -> bool {
         self.view == View::Document
-            && (matches!(self.overlay, Some(Overlay::Comment(_)))
-                || (self.reviews_expanded && self.has_active_reviews()))
+            && (comment_open || (self.reviews_expanded && self.has_active_reviews()))
     }
 
     /// How many columns must be reserved from `width_for_document()` for the right review rail.
     /// Returns 0 if the centered prose ALREADY has enough natural right margin (zero reflow!).
     pub(super) fn review_rail_reserve(&self) -> usize {
-        if !self.review_rail_active() {
+        self.review_rail_reserve_with_comment(matches!(self.overlay, Some(Overlay::Comment(_))))
+    }
+
+    pub(super) fn review_rail_reserve_with_comment(&self, comment_open: bool) -> usize {
+        if !self.review_rail_active_with_comment(comment_open) {
             return 0;
         }
         let side = self.sidebar_width();
@@ -550,18 +553,22 @@ impl App {
     /// Exact `(x, width)` of the right-margin review rail, anchored close to the prose right edge
     /// with a 4-column breathing gap. Returns `None` in narrow panes.
     pub(super) fn review_rail_rect(&self) -> Option<(usize, usize)> {
-        if !self.review_rail_active() {
+        self.review_rail_rect_with_comment(matches!(self.overlay, Some(Overlay::Comment(_))))
+    }
+
+    pub(super) fn review_rail_rect_with_comment(&self, comment_open: bool) -> Option<(usize, usize)> {
+        if !self.review_rail_active_with_comment(comment_open) {
             return None;
         }
         let side = self.sidebar_width();
         let sb = usize::from(self.width >= 8);
-        let total_avail = self.width.saturating_sub(side + sb);
         const GAP: usize = 4;
         const RIGHT_MARGIN: usize = 2;
         const RAIL_MIN: usize = 32;
         const RAIL_MAX: usize = 40;
 
-        let doc_pane = self.width_for_document();
+        let reserve = self.review_rail_reserve_with_comment(comment_open);
+        let doc_pane = self.width.saturating_sub(side + reserve + sb);
         let doc_x = layout::document_x(&self.config, doc_pane, false);
         let margins = layout::document_margins(doc_pane);
         let body = if self.config.alignment == Alignment::Full {
@@ -579,7 +586,6 @@ impl App {
             let rail_w = (max_right - rail_x).clamp(RAIL_MIN, RAIL_MAX);
             return Some((rail_x, rail_w));
         }
-        let _ = total_avail;
         None
     }
 
