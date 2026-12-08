@@ -705,3 +705,260 @@ fn mermaid_nerd_defaults_quadrant_margin_and_overrides() {
         "override arrow_right should appear in rendered diagram:\n{custom_text}"
     );
 }
+
+#[test]
+fn compound_subgraph_layout_cycles_boundaries_shelves_and_horizontal_bands() {
+    let unicode = DiagramGlyphs::unicode();
+
+    // 1. Cyclic multi-subgraph compound architecture renders as unified 2D canvas (zero `Links` fallback, strict badge bijection).
+    let cyclic_compound = "\
+flowchart TD
+  subgraph AppGroup[App Coordinator]
+    App[App State]
+  end
+  subgraph L1[Layer 1: Document IR]
+    Doc[Document]
+    Blocks[Blocks]
+  end
+  subgraph L2[Layer 2: Layout]
+    Lines[Lines]
+    HLCache[HighlightCache]
+  end
+  subgraph L3[Layer 3: Interaction]
+    Cursor[Cursor]
+    Review[ReviewComment]
+  end
+  subgraph L4[Layer 4: Terminal Frame]
+    Frame[Frame Rows]
+  end
+  App --> Doc
+  App --> Lines
+  App --> HLCache
+  App --> L3
+  Doc -->|build| Lines
+  Lines -.->|block id| Blocks
+  Cursor -.->|row index| Lines
+  Review -.->|anchor| Lines
+  Lines -->|project| Frame
+  L3 -->|overlay| Frame
+";
+    let rows = diagram::render_detailed_with(cyclic_compound, 140, &unicode)
+        .expect("cyclic compound graph renders");
+    let lines = flatten_rows(&rows);
+    for line in &lines {
+        assert!(text::width(line) <= 140, "line overflowed 140 cols: {line:?}");
+    }
+    let out = lines.join("\n");
+    assert!(!out.contains("\nLinks\n"), "should stay unified 2D without Links fallback:\n{out}");
+    assert!(!out.contains("Flow outline"), "should stay 2D at width 140:\n{out}");
+    for expected in ["App Coordinator", "Layer 1: Document IR", "Layer 2: Layout", "Layer 3: Interaction", "Layer 4: Terminal Frame"] {
+        assert!(out.contains(expected), "missing subgraph title {expected:?}:\n{out}");
+    }
+    // Check strict legend bijection: every `[N]` in the Edges footer must exist on the canvas above it!
+    if let Some((canvas_part, edges_part)) = out.split_once("\nEdges\n") {
+        let mut expected_idx = 1_usize;
+        for line in edges_part.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[')
+                && let Some(end) = trimmed.find(']')
+            {
+                let badge = &trimmed[..=end];
+                assert_eq!(badge, format!("[{expected_idx}]"), "non-contiguous badge in:\n{out}");
+                assert!(
+                    canvas_part.contains(badge),
+                    "phantom legend badge {badge} missing on canvas:\n{out}"
+                );
+                expected_idx += 1;
+            }
+        }
+    }
+
+    // 2. Wide 8-sibling fan-out packs into balanced 2D shelves cleanly without dropping to outline.
+    let eight_wide = "\
+flowchart TD
+  Router[Shard Router]
+  Router --> P0[Part 00]
+  Router --> P1[Part 01]
+  Router --> P2[Part 02]
+  Router --> P3[Part 03]
+  Router --> P4[Part 04]
+  Router --> P5[Part 05]
+  Router --> P6[Part 06]
+  Router --> P7[Part 07]
+  P0 --> Merge[Fan-in Merge]
+  P1 --> Merge
+  P2 --> Merge
+  P3 --> Merge
+  P4 --> Merge
+  P5 --> Merge
+  P6 --> Merge
+  P7 --> Merge
+";
+    let wide_rows = diagram::render_detailed_with(eight_wide, 100, &unicode)
+        .expect("8-wide shelf split renders");
+    let wide_out = flatten_rows(&wide_rows).join("\n");
+    assert!(!wide_out.contains("Flow outline"), "8-wide graph should pack into 2D shelves:\n{wide_out}");
+    for part in ["Part 00", "Part 03", "Part 07", "Fan-in Merge"] {
+        assert!(wide_out.contains(part), "missing {part} in:\n{wide_out}");
+    }
+
+    // 3. State diagram concurrent regions (`--`) render dashed frames + boundary transitions in 2D.
+    let concurrent_state = "\
+stateDiagram-v2
+  [*] --> Active
+  state Active {
+    [*] --> Heartbeat
+    Heartbeat --> Heartbeat : tick
+    --
+    [*] --> Sync
+    Sync --> Ready : caught up
+  }
+  Active --> Shutdown : drain
+  Shutdown --> [*]
+";
+    let state_rows = diagram::render_detailed_with(concurrent_state, 100, &unicode)
+        .expect("concurrent state diagram renders");
+    let state_out = flatten_rows(&state_rows).join("\n");
+    assert!(!state_out.contains("Flow outline"), "state diagram should render 2D:\n{state_out}");
+    assert!(state_out.contains("Active") && state_out.contains("Heartbeat") && state_out.contains("Ready"),
+        "expected concurrent state nodes in:\n{state_out}");
+}
+
+#[test]
+fn graph_layout_adversarial_correctness_regressions() {
+    let unicode = DiagramGlyphs::unicode();
+    let render = |src: &str, w: usize| -> String {
+        let rows = diagram::render_detailed_with(src, w, &unicode)
+            .unwrap_or_else(|e| panic!("failed to render at width {w}: {e}\nsource:\n{src}"));
+        let lines = flatten_rows(&rows);
+        for line in &lines {
+            assert!(
+                text::width(line) <= w,
+                "overflow at width {w}: got {} cols for {line:?}\nsource:\n{src}",
+                text::width(line)
+            );
+        }
+        lines.join("\n")
+    };
+
+    // P0-1: Collapsed LR subgraph must NEVER hang and must NEVER leak hidden child nodes.
+    let p0_1a = render("flowchart LR\nsubgraph G\nA --> B\nend\nG@{ view: collapsed }", 80);
+    assert!(p0_1a.contains("╔") && p0_1a.contains("G") && !p0_1a.contains("│ A │"), "p0-1a:\n{p0_1a}");
+    let p0_1b = render("flowchart LR\nsubgraph G\nA[HIDDEN]\nend\nG@{ view: collapsed }", 80);
+    assert!(p0_1b.contains("G") && !p0_1b.contains("HIDDEN"), "p0-1b leaked hidden node:\n{p0_1b}");
+
+    // P0-2: Unrelated exit stem and entry stem in the same gap must NEVER fuse vertically (`├───┤`).
+    let p0_2 = render("flowchart TD\nA ~~~ B ~~~ C ~~~ D ~~~ E\nA --> C\nA --> E\nB --> D", 80);
+    assert!(
+        !p0_2.contains("├───┤") && !p0_2.contains("├───┼"),
+        "false vertical stem fusion between B and C:\n{p0_2}"
+    );
+    assert!(p0_2.contains("└───┼─┐") && p0_2.contains("┌───┤"), "expected separated exit above entry:\n{p0_2}");
+
+    // P0-3: Direct boundary-to-boundary edges (`G --- H`, `G <--> H`) and boundary self-loops (`G -->|again| G`).
+    let p0_3a = render("flowchart TD\nsubgraph G\nend\nsubgraph H\nend\nG --- H", 80);
+    let g_bot = p0_3a.lines().position(|l| l.contains('╰')).unwrap();
+    let h_top = p0_3a.lines().position(|l| l.contains("H")).unwrap();
+    assert!(
+        p0_3a.lines().skip(g_bot + 1).take(h_top - g_bot - 1).any(|l| l.contains('│')),
+        "G --- H missing connecting stem:\n{p0_3a}"
+    );
+    let p0_3b = render("flowchart TD\nsubgraph G\nend\nsubgraph H\nend\nG <--> H", 80);
+    assert!(p0_3b.contains('▲') && p0_3b.contains('▼'), "G <--> H lost arrowhead:\n{p0_3b}");
+    let p0_3c = render("flowchart TD\nsubgraph G\nA\nend\nG -->|again| G", 80);
+    assert!(p0_3c.contains("again") && p0_3c.contains("◄─┘"), "G -->|again| G missing boundary loop:\n{p0_3c}");
+
+    // P0-4: Failed badge placement at width 20 must NEVER silently drop authored labels or leave numbering gaps.
+    let p0_4 = render("flowchart TD\nA -->|abcdefghijk| B --> C\nC -->|red| A\nC -->|tan| A", 20);
+    for lbl in ["abcdefghijk", "red", "tan"] {
+        assert!(p0_4.contains(lbl), "lost label {lbl:?} at width 20:\n{p0_4}");
+    }
+
+    // P0-5: Self-loops render directly beside loop wire and NEVER create phantom footer entries.
+    let p0_5 = render("flowchart TD\nA -->|12345678901| B\nA -->|selflooplong| A\nA -->|abcdefghijk| B", 26);
+    assert!(p0_5.contains("[1]") && p0_5.contains("[2]") && !p0_5.contains("[3]"), "expected contiguous [1],[2] only:\n{p0_5}");
+    assert!(!p0_5.contains("A → A"), "phantom self-loop entry in footer:\n{p0_5}");
+
+    // P0-6: Multiple ER multi-cell markers on the same box side must NOT overwrite each other (`}}│`).
+    let p0_6 = render("erDiagram\nA }o--o{ B : a\nA }|--|| C : b", 80);
+    assert!(p0_6.contains("}○") && p0_6.contains("}│") && !p0_6.contains("}}"), "ER markers corrupted:\n{p0_6}");
+
+    // P0-7: Parallel edges preserve all labels and distinct routes in both LR subgraphs and narrow vertical boxes.
+    let p0_7a = render("flowchart TD\nsubgraph G\ndirection LR\nA -->|first| B\nA -->|second| B\nend", 80);
+    assert!(p0_7a.contains("first") && p0_7a.contains("second"), "parallel LR subgraph lost label:\n{p0_7a}");
+    assert!(p0_7a.matches('▼').count() == 2, "expected 2 parallel arrows in:\n{p0_7a}");
+    let p0_7b = render("flowchart TD\nA -->|p1| B\nA -->|p2| B\nA -->|p3| B\nA -->|p4| B", 80);
+    assert_eq!(p0_7b.matches('▼').count(), 4, "expected 4 distinct vertical parallel arrows:\n{p0_7b}");
+    for lbl in ["p1", "p2", "p3", "p4"] {
+        assert!(p0_7b.contains(lbl), "missing parallel label {lbl:?}:\n{p0_7b}");
+    }
+
+    // P1-1: Long inline label must NOT erase an unrelated sibling vertical wire.
+    let p1_1 = render("flowchart TD\nA -->|ABCDEFGHIJKLMNOP| B\nC --> D", 80);
+    assert!(p1_1.contains("ABCDEFGHIJKLMNOP"), "missing promoted label:\n{p1_1}");
+    let stem_rows: Vec<&str> = p1_1
+        .lines()
+        .skip_while(|l| !l.contains("└───┘"))
+        .skip(1)
+        .take_while(|l| !l.contains('▼'))
+        .collect();
+    assert!(
+        stem_rows.iter().all(|l| l.contains('│')),
+        "unrelated vertical wire was erased by inline label:\n{p1_1}"
+    );
+
+    // P1-2: Bidirectional self-loop and same-rank jump start arrowheads must point INTO their boxes.
+    let p1_2a = render("flowchart TD\nA <--> A", 80);
+    assert_eq!(p1_2a.matches('◄').count(), 2, "bidir self-loop needs two inward ◄ heads:\n{p1_2a}");
+    assert!(!p1_2a.contains('►'), "bidir self-loop must not point outward:\n{p1_2a}");
+    let p1_2b = render("flowchart TD\nsubgraph G\ndirection LR\nA --> B --> C\nA <--> C\nend", 80);
+    assert_eq!(p1_2b.matches('▲').count(), 2, "bidir same-rank jump needs two upward ▲ heads:\n{p1_2b}");
+    assert!(!p1_2b.contains('▼'), "bidir same-rank jump must not point downward:\n{p1_2b}");
+
+    // P1-3: Multiline labels on self-loops and LR edges must render ALL lines without clipping or overwriting frames.
+    let p1_3a = render("flowchart TD\nA -->|\"1<br/>2<br/>3<br/>4<br/>5<br/>6\"| A", 80);
+    for n in ["1", "2", "3", "4", "5", "6"] {
+        assert!(p1_3a.contains(n), "6-line self-loop clipped line {n}:\n{p1_3a}");
+    }
+    let p1_3b = render("flowchart TD\nsubgraph G\ndirection LR\nA -->|\"1<br/>2<br/>3<br/>4<br/>5<br/>6\"| B\nend", 80);
+    let top_line = p1_3b.lines().find(|l| l.contains('╭')).unwrap();
+    assert!(top_line.contains("╭─ G ─") && !top_line.contains('1'), "LR label overwrote top border:\n{p1_3b}");
+    assert!(p1_3b.contains("────►"), "LR label overwrote horizontal wire:\n{p1_3b}");
+    for n in ["1", "2", "3", "4", "5", "6"] {
+        assert!(p1_3b.contains(n), "6-line LR label missing line {n}:\n{p1_3b}");
+    }
+
+    // P1-4: Collapsed subgraph must appear ONLY once (no duplicate empty frame).
+    let p1_4 = render("flowchart TD\nsubgraph G[Private]\nA\nend\nG@{ view: collapsed }\nsubgraph H\nend", 80);
+    assert_eq!(p1_4.matches("Private").count(), 1, "collapsed group duplicated:\n{p1_4}");
+
+    // P1-5: Subgraph explicit vertical direction overrides outer direction (`BT` inside `TD`, `TB` inside `BT`).
+    let p1_5a = render("flowchart TD\nsubgraph G\ndirection BT\nA --> B\nend", 80);
+    assert!(
+        p1_5a.find("│ B │").unwrap() < p1_5a.find("│ A │").unwrap() && p1_5a.contains('▲'),
+        "inner direction BT ignored inside TD:\n{p1_5a}"
+    );
+    let p1_5b = render("flowchart BT\nsubgraph G\ndirection TB\nA --> B\nend", 80);
+    assert!(
+        p1_5b.find("│ A │").unwrap() < p1_5b.find("│ B │").unwrap() && p1_5b.contains('▼'),
+        "inner direction TB ignored inside BT:\n{p1_5b}"
+    );
+
+    // P2-1: Rank-0 back-edge inside a subgraph must NOT clip the group title when width permits.
+    let p2_1 = render("flowchart TD\nsubgraph G[Deployment]\nA --> B --> C --> A\nend", 80);
+    assert!(p2_1.contains("Deployment") && !p2_1.contains("Deplo…"), "rank-0 back-edge clipped title:\n{p2_1}");
+
+    // P2-2: Cross-subgraph entry node and pure dashed cycle both honor entry-node SCC ordering.
+    let p2_2a = render("flowchart TD\nX\nsubgraph G\nA --> B --> C --> A\nend\nX --> C", 80);
+    assert!(
+        p2_2a.find("│ X │").unwrap() < p2_2a.find("│ C │").unwrap()
+            && p2_2a.find("│ C │").unwrap() < p2_2a.find("│ A │").unwrap(),
+        "cross-subgraph SCC entry C should sit above A:\n{p2_2a}"
+    );
+    let p2_2b = render("flowchart TD\nX\nA\nB\nC\nX -.-> C\nA -.-> B\nB -.-> C\nC -.-> A", 80);
+    assert!(
+        p2_2b.find("│ X │").unwrap() < p2_2b.find("│ C │").unwrap()
+            && p2_2b.find("│ C │").unwrap() < p2_2b.find("│ A │").unwrap(),
+        "pure dashed cycle should put X above C above A:\n{p2_2b}"
+    );
+}

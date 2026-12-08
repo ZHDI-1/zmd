@@ -26,6 +26,7 @@ pub(super) struct Cell {
     pub(super) text: String,
     pub(super) role: Role,
     pub(super) edges: u8,
+    pub(super) solid_edges: u8,
     pub(super) dashed_edges: u8,
     pub(super) thick_edges: u8,
     pub(super) continuation: bool,
@@ -63,12 +64,66 @@ impl Canvas {
         }
     }
 
+    pub(super) fn get(&self, (x, y): Point) -> Option<&Cell> {
+        if x < self.cols && y < self.rows {
+            self.cells.get(y * self.cols + x)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn clear_rect(&mut self, (x, y): Point, width: usize, height: usize) {
+        let x_end = (x + width).min(self.cols);
+        let y_end = (y + height).min(self.rows);
+        for yy in y..y_end {
+            // Repair any wide grapheme straddling the left or right boundary of the cleared rect.
+            if x > 0
+                && self.cells[yy * self.cols + x].continuation
+            {
+                let lead = &mut self.cells[yy * self.cols + x - 1];
+                lead.text.clear();
+                lead.continuation = false;
+            }
+            if x_end < self.cols
+                && self.cells[yy * self.cols + x_end].continuation
+            {
+                let cont = &mut self.cells[yy * self.cols + x_end];
+                cont.text.clear();
+                cont.continuation = false;
+            }
+            for xx in x..x_end {
+                let cell = &mut self.cells[yy * self.cols + xx];
+                cell.text.clear();
+                cell.edges = 0;
+                cell.solid_edges = 0;
+                cell.dashed_edges = 0;
+                cell.thick_edges = 0;
+                cell.continuation = false;
+            }
+        }
+    }
+
     pub(super) fn label(&mut self, (mut x, y): Point, label: &str, role: Role) {
+        if y >= self.rows {
+            return;
+        }
         let label = text::safe(label).replace(['\n', '\r'], " ");
         for grapheme in label.graphemes(true) {
             let width = text::grapheme_width(grapheme);
             if width == 0 || x + width > self.cols {
                 continue;
+            }
+            // Repair wide grapheme if we overwrite its trailing continuation cell.
+            if x > 0 && self.cells[y * self.cols + x].continuation {
+                let lead = &mut self.cells[y * self.cols + x - 1];
+                lead.text = " ".into();
+                lead.continuation = false;
+            }
+            // Repair wide grapheme if our write overwrites its lead cell leaving an orphan continuation.
+            if x + width < self.cols && self.cells[y * self.cols + x + width].continuation {
+                let cont = &mut self.cells[y * self.cols + x + width];
+                cont.text = " ".into();
+                cont.continuation = false;
             }
             if let Some(cell) = self.cell((x, y)) {
                 cell.text = grapheme.into();
@@ -94,14 +149,24 @@ impl Canvas {
     }
 
     pub(super) fn wire_stroke(&mut self, points: &[Point], stroke: Stroke) {
-        if stroke == Stroke::Invisible {
+        if stroke == Stroke::Invisible || self.cols == 0 || self.rows == 0 {
             return;
         }
         let dashed = stroke == Stroke::Dashed;
         let thick = stroke == Stroke::Thick;
+        let solid = !dashed;
+        let max_steps = self.cols.saturating_add(self.rows).saturating_mul(2);
         for pair in points.windows(2) {
             let [mut start, end] = [pair[0], pair[1]];
-            while start != end {
+            if start.0 >= self.cols && end.0 >= self.cols {
+                continue;
+            }
+            if start.1 >= self.rows && end.1 >= self.rows {
+                continue;
+            }
+            let mut steps = 0_usize;
+            while start != end && steps < max_steps {
+                steps += 1;
                 let (next, from, to) = if start.0 < end.0 {
                     ((start.0 + 1, start.1), 2, 8)
                 } else if start.0 > end.0 {
@@ -113,6 +178,9 @@ impl Canvas {
                 };
                 if let Some(cell) = self.cell(start) {
                     cell.edges |= from;
+                    if solid {
+                        cell.solid_edges |= from;
+                    }
                     if dashed {
                         cell.dashed_edges |= from;
                     }
@@ -122,6 +190,9 @@ impl Canvas {
                 }
                 if let Some(cell) = self.cell(next) {
                     cell.edges |= to;
+                    if solid {
+                        cell.solid_edges |= to;
+                    }
                     if dashed {
                         cell.dashed_edges |= to;
                     }
@@ -145,51 +216,99 @@ impl Canvas {
         }
     }
 
-    pub(super) fn subgraph_frame(
+    pub(super) fn subgraph_frame_styled(
         &mut self,
         left: usize,
         right: usize,
         top: usize,
         bot: usize,
         title: &str,
+        dashed: bool,
         glyphs: &DiagramGlyphs,
     ) {
         if right <= left + 2 || bot <= top + 1 {
             return;
         }
         let bx = &glyphs.box_draw;
+        let h_glyph: &str = if dashed { &bx.dash_h } else { &bx.h };
+        let v_glyph: &str = if dashed { &bx.dash_v } else { &bx.v };
         self.frame_cell((left, top), &bx.round_tl, Role::Guide);
-        self.frame_cell((left + 1, top), &bx.h, Role::Guide);
-        let max_title = right.saturating_sub(left + 4);
-        let title_str = if !title.is_empty() && max_title >= 3 {
-            let clipped = if text::width(title) > max_title {
-                format!(
-                    "{}{}",
-                    text::clip(title, max_title.saturating_sub(1)),
-                    glyphs.punct.ellipsis
-                )
-            } else {
-                title.to_owned()
-            };
-            format!(" {clipped} ")
-        } else {
-            String::new()
+        self.frame_cell((left + 1, top), h_glyph, Role::Guide);
+
+        let clean_title = title.replace('\n', " / ");
+        let inner_start = left + 2;
+        let inner_end = right;
+        let has_vert_wire = |canvas: &Self, x: usize| -> bool {
+            canvas
+                .get((x, top))
+                .is_some_and(|c| (c.edges & (1 | 4)) != 0 || !c.text.is_empty())
         };
-        let title_w = text::width(&title_str);
-        if !title_str.is_empty() {
-            self.label((left + 2, top), &title_str, Role::Node);
+
+        // Pick a wire-free span on the top border for the title so crossing vertical wires
+        // are NEVER erased by title text or padding spaces. Prefer the left-most span (`left + 2`)
+        // to match the canonical `╭─ Title ───╮` aesthetic whenever clear.
+        let mut title_span: Option<(usize, String)> = None;
+        if !clean_title.is_empty() && inner_end > inner_start + 2 {
+            // Collect all maximal wire-free contiguous segments in [inner_start, inner_end).
+            let mut segs: Vec<(usize, usize)> = Vec::new();
+            let mut cur = inner_start;
+            while cur < inner_end {
+                while cur < inner_end && has_vert_wire(self, cur) {
+                    cur += 1;
+                }
+                let s = cur;
+                while cur < inner_end && !has_vert_wire(self, cur) {
+                    cur += 1;
+                }
+                if cur > s {
+                    segs.push((s, cur));
+                }
+            }
+            let full_w = text::width(&clean_title) + 2;
+            // Prefer the first segment that fits the full title; else pick the widest segment.
+            let chosen = segs
+                .iter()
+                .copied()
+                .find(|&(s, e)| e - s >= full_w)
+                .or_else(|| segs.into_iter().max_by_key(|&(s, e)| e - s));
+            if let Some((seg_s, seg_e)) = chosen
+                && seg_e - seg_s >= 3
+            {
+                let max_title = (seg_e - seg_s).saturating_sub(2);
+                let clipped = if text::width(&clean_title) > max_title {
+                    format!(
+                        "{}{}",
+                        text::clip(&clean_title, max_title.saturating_sub(1)),
+                        glyphs.punct.ellipsis
+                    )
+                } else {
+                    clean_title
+                };
+                title_span = Some((seg_s, format!(" {clipped} ")));
+            }
         }
-        for x in (left + 2 + title_w)..right {
-            self.frame_cell((x, top), &bx.h, Role::Guide);
+
+        let (tx, tw) = if let Some((tx, ref tstr)) = title_span {
+            let tw = text::width(tstr);
+            self.label((tx, top), tstr, Role::Node);
+            (tx, tw)
+        } else {
+            (inner_start, 0)
+        };
+        for x in inner_start..inner_end {
+            if tw > 0 && x >= tx && x < tx + tw {
+                continue;
+            }
+            self.frame_cell((x, top), h_glyph, Role::Guide);
         }
         self.frame_cell((right, top), &bx.round_tr, Role::Guide);
         for y in (top + 1)..bot {
-            self.frame_cell((left, y), &bx.v, Role::Guide);
-            self.frame_cell((right, y), &bx.v, Role::Guide);
+            self.frame_cell((left, y), v_glyph, Role::Guide);
+            self.frame_cell((right, y), v_glyph, Role::Guide);
         }
         self.frame_cell((left, bot), &bx.round_bl, Role::Guide);
         for x in (left + 1)..right {
-            self.frame_cell((x, bot), &bx.h, Role::Guide);
+            self.frame_cell((x, bot), h_glyph, Role::Guide);
         }
         self.frame_cell((right, bot), &bx.round_br, Role::Guide);
     }
@@ -205,6 +324,7 @@ impl Canvas {
         if width < 2 {
             return;
         }
+        self.clear_rect((x, y), width, labels.len() + 2);
         let bx = &glyphs.box_draw;
         let (tl, tr, bl, br, hch, vl, vr, sep_l, sep_r) = bx.shape_borders(shape);
         let bar = hch.repeat(width - 2);
@@ -263,7 +383,10 @@ impl Canvas {
                     let (text, role) = if cell.text.is_empty() {
                         let wire: &str = if cell.edges > 0 && cell.thick_edges == cell.edges {
                             bx.thick_wires[cell.edges as usize].as_ref()
-                        } else if cell.edges > 0 && cell.dashed_edges == cell.edges {
+                        } else if cell.edges > 0
+                            && cell.dashed_edges == cell.edges
+                            && cell.solid_edges == 0
+                        {
                             match cell.edges {
                                 1 | 4 | 5 => bx.dash_v.as_ref(),
                                 2 | 8 | 10 => dashed_h,
