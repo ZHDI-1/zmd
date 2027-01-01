@@ -5,6 +5,9 @@ pub mod glyphs;
 mod graph;
 mod sequence;
 mod trees;
+mod trace;
+
+pub use trace::{Diagram, Trace, TraceEdge, TraceNode};
 
 use std::collections::HashMap;
 
@@ -25,6 +28,8 @@ pub(super) struct Preprocessed {
     pub(super) config: HashMap<String, String>,
     /// Lines after frontmatter/directives/whole-line comments, preserving leading indentation!
     pub(super) raw_lines: Vec<String>,
+    /// One-based, relative to the original diagram source (including its header).
+    source_lines: Vec<usize>,
 }
 
 pub(super) fn preprocess(source: &str) -> Result<Preprocessed, String> {
@@ -55,7 +60,7 @@ pub(super) fn preprocess(source: &str) -> Result<Preprocessed, String> {
 
     // 3. Filter whole-line `%%` comments and `accTitle`/`accDescr` while preserving indentation.
     let mut in_acc_descr = false;
-    for line in stripped.split('\n') {
+    for (row, line) in stripped.split('\n').enumerate() {
         let trimmed = line.trim();
         if in_acc_descr {
             if trimmed.contains('}') {
@@ -85,6 +90,7 @@ pub(super) fn preprocess(source: &str) -> Result<Preprocessed, String> {
             continue;
         }
         out.raw_lines.push(expand_tabs(line));
+        out.source_lines.push(idx + row + 1);
     }
     if in_acc_descr {
         return Err("unterminated accDescr block".into());
@@ -175,6 +181,8 @@ fn strip_directives(input: &str, config: &mut HashMap<String, String>) -> Result
         let after = &rest[pos + 3..];
         if let Some(end) = after.find("}%%") {
             extract_directive_hints(&after[..end], config);
+            // Preserve physical lines even when a single directive spans several.
+            result.extend(after[..end].chars().filter(|&ch| ch == '\n'));
             rest = &after[end + 3..];
         } else {
             return Err("unterminated init directive".into());
@@ -231,16 +239,7 @@ pub(super) fn wrap_lines(raw: &[String], max_w: Option<usize>) -> Vec<String> {
             {
                 vec![line.clone()]
             } else {
-                let glyphs = text::glyphs(&[Span::new(line)], false);
-                text::wrap(&glyphs, max_w)
-                    .into_iter()
-                    .map(|part| {
-                        glyphs[part]
-                            .iter()
-                            .map(|g| g.text.as_str())
-                            .collect::<String>()
-                    })
-                    .collect()
+                text::wrap_plain(line, max_w, text::WrapMode::Words, None)
             }
         })
         .collect()
@@ -262,13 +261,9 @@ pub(super) fn wrap_row(text: &str, role: Role, limit: usize) -> Vec<Vec<Span>> {
             } else if text::width(part) <= max_w {
                 vec![vec![Span::styled(part, role)]]
             } else {
-                let glyphs = text::glyphs(&[Span::new(part)], false);
-                text::wrap(&glyphs, max_w)
+                text::wrap_plain(part, max_w, text::WrapMode::Words, None)
                     .into_iter()
-                    .map(|range| {
-                        let s: String = glyphs[range].iter().map(|g| g.text.as_str()).collect();
-                        vec![Span::styled(s, role)]
-                    })
+                    .map(|s| vec![Span::styled(s, role)])
                     .collect()
             }
         })
@@ -506,6 +501,14 @@ pub fn render_detailed_with(
     limit: usize,
     glyphs: &DiagramGlyphs,
 ) -> Result<Vec<Vec<Span>>, String> {
+    render_traced_with(source, limit, glyphs).map(|diagram| diagram.rows)
+}
+
+pub fn render_traced_with(
+    source: &str,
+    limit: usize,
+    glyphs: &DiagramGlyphs,
+) -> Result<Diagram, String> {
     if source.len() > 48_000 {
         return Err("diagram source exceeds 48 KiB limit".into());
     }
@@ -528,24 +531,31 @@ pub fn render_detailed_with(
 
     // 1. Sequence & ZenUML
     if name == "sequenceDiagram" || name_lower == "zenuml" {
-        let rows = sequence::render_family(name, &rest_raw, &pre.config, limit, glyphs)?;
-        return Ok(prepend_title(rows, fm_title, limit));
+        let rows = sequence::render_family(
+            name,
+            &rest_raw,
+            &pre.source_lines[1..],
+            &pre.config,
+            limit,
+            glyphs,
+        )?;
+        return Ok(Diagram::plain(prepend_title(rows, fm_title, limit)));
     }
 
     // 2. Charts (pie, gantt, timeline, journey, quadrantChart, xychart, sankey, radar)
     if let Some(res) = charts::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
-        return res.map(|rows| prepend_title(rows, fm_title, limit));
+        return res.map(|rows| Diagram::plain(prepend_title(rows, fm_title, limit)));
     }
 
     // 3. Trees / Boards / Protocols / Misc (mindmap, treeView, gitGraph, kanban, packet, treemap,
     //    ishikawa, venn, cynefin, railroad*, info)
     if let Some(res) = trees::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
-        return res.map(|rows| prepend_title(rows, fm_title, limit));
+        return res.map(|rows| Diagram::plain(prepend_title(rows, fm_title, limit)));
     }
 
     // 4. Architecture / C4 / Block / Requirement / EventModeling / Wardley
     if let Some(res) = arch::render(name, header, &rest_raw, &pre.config, limit, glyphs) {
-        return res.map(|rows| prepend_title(rows, fm_title, limit));
+        return res.map(|rows| Diagram::plain(prepend_title(rows, fm_title, limit)));
     }
 
     // 5. Graph / UML families (flowchart, graph, flowchart-elk, swimlane-beta, state, class, ER)
@@ -568,6 +578,11 @@ pub fn render_detailed_with(
     let stmts = statements_all(&rest_trimmed);
     let graph = Graph::parse(&stmts, family, direction)
         .ok_or_else(|| format!("unsupported {name} syntax"))?;
-    let rows = graph.draw(limit, glyphs)?;
-    Ok(prepend_title(rows, fm_title, limit))
+    let mut diagram = graph.draw(limit, glyphs)?;
+    let rows = diagram.rows.len();
+    diagram.rows = prepend_title(diagram.rows, fm_title, limit);
+    if let Some(trace) = &mut diagram.trace {
+        std::sync::Arc::make_mut(trace).shift_rows((diagram.rows.len() - rows) as isize);
+    }
+    Ok(diagram)
 }

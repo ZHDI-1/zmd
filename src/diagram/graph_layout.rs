@@ -10,7 +10,7 @@ use super::{
     super::{
         canvas::{Canvas, Point, SEP_SOLID, Shape, Stroke},
         glyphs::{ArrowDir, DiagramGlyphs},
-        wrap_lines, wrap_row, wrap_str,
+        Diagram, Trace, TraceEdge, TraceNode, wrap_lines, wrap_row, wrap_str,
     },
 };
 
@@ -1257,30 +1257,101 @@ fn alloc_bus_track(
     tr
 }
 
+/// Paint and preserve the same projected route for both orientations. ER
+/// cardinalities may occupy two cells even when a wire is vertical.
+fn paint_route(
+    canvas: &mut Canvas,
+    trace: &mut Trace,
+    edge: &Edge,
+    (ei, from, to): (usize, usize, usize),
+    (mut path, start_dir, end_dir): (Vec<Point>, ArrowDir, ArrowDir),
+    glyphs: &DiagramGlyphs,
+) {
+    edge.wire(canvas, &path);
+    if let Some(start) = edge.start {
+        let mark = start.canvas_glyph(start_dir, true, glyphs);
+        let (x, y) = path[0];
+        canvas.label((x, y), &mark, Role::Edge);
+        let width = text::width(&mark);
+        if width > 1 {
+            path.insert(0, (x + width - 1, y));
+        }
+        record_symbol(trace, start, &mark);
+    }
+    if let Some(end) = edge.end && let Some(&(x, y)) = path.last() {
+        let mark = end.canvas_glyph(end_dir, false, glyphs);
+        let extra = text::width(&mark).saturating_sub(1);
+        let left = if end_dir == ArrowDir::Right { x.saturating_sub(extra) } else { x };
+        canvas.label((left, y), &mark, Role::Edge);
+        if extra > 0 {
+            path.push((if left == x { x + extra } else { left }, y));
+        }
+        record_symbol(trace, end, &mark);
+    }
+    trace.edges[ei] = TraceEdge {
+        from, to, path,
+        label: text::safe(&edge.display_label(glyphs)),
+        ..TraceEdge::default()
+    };
+}
+
+fn paint_label(canvas: &mut Canvas, edge: &mut TraceEdge, x: usize, y: usize, text: &str) {
+    canvas.label((x, y), text, Role::Edge);
+    edge.labels.push((x, y, text::width(text)));
+}
+
+fn record_symbol(trace: &mut Trace, head: EdgeHead, mark: &str) {
+    let meaning = match head {
+        EdgeHead::OpenDiamond => "aggregation",
+        EdgeHead::FilledDiamond => "composition",
+        EdgeHead::HollowTriangle => "generalization / realization",
+        EdgeHead::Lollipop => "interface",
+        EdgeHead::ErOnlyOne => "1",
+        EdgeHead::ErZeroOrOne => "0..1",
+        EdgeHead::ErOneOrMore => "1..*",
+        EdgeHead::ErZeroOrMore => "0..*",
+        EdgeHead::ErUnknown => "unknown",
+        EdgeHead::Cross | EdgeHead::Arrow => return,
+    };
+    let entry = format!("{mark} {meaning}");
+    if !trace.symbols.contains(&entry) {
+        trace.symbols.push(entry);
+    }
+}
+
+fn finish_canvas(canvas: Canvas, glyphs: &DiagramGlyphs, trace: &mut Trace) -> Vec<Vec<Span>> {
+    let (rows, removed) = canvas.finish_with_offset(glyphs, &glyphs.box_draw.dash_h);
+    trace.edges.retain(|edge| !edge.path.is_empty());
+    trace.shift_rows(-(removed as isize));
+    rows
+}
+
 /// Try placing `[N]` directly onto a wire's horizontal elbow or right next to its vertical gutter trunk.
-/// Returns true iff the badge was physically written onto a clean span of the canvas.
+/// Return the actual painted position, including beside-the-wire fallback badges.
 fn try_place_skip_badge(
     canvas: &mut Canvas,
     badge: &str,
     points: &[Point],
     side_is_right: bool,
     lane_x: usize,
-) -> bool {
+    inline_only: bool,
+) -> Option<Point> {
     let bw = text::width(badge);
     if bw == 0 || points.len() < 4 {
-        return false;
+        return None;
     }
 
     // Helper: try placing `badge` on a horizontal segment (x0..=x1, y) avoiding corners and vertical crossings.
-    let try_horiz = |canvas: &mut Canvas, a: Point, b: Point| -> bool {
+    let try_horiz = |canvas: &mut Canvas, a: Point, b: Point| -> Option<Point> {
         if a.1 != b.1 || a.0.abs_diff(b.0) < bw + 2 {
-            return false;
+            return None;
         }
         let y = a.1;
-        let lo = a.0.min(b.0) + 1;
-        let hi = a.0.max(b.0); // exclusive of corner at max
+        let margin = 1 + usize::from(inline_only);
+        let lo = a.0.min(b.0) + margin;
+        let hi = a.0.max(b.0).saturating_sub(margin - 1);
         if hi < lo + bw {
-            return false;
+            return None;
         }
         let mid = (lo + hi).saturating_sub(bw) / 2;
         // Search outward from midpoint for a clean horizontal-only wire span of length `bw`.
@@ -1297,19 +1368,22 @@ fn try_place_skip_badge(
             });
             if clean {
                 canvas.label((sx, y), badge, Role::Edge);
-                return true;
+                return Some((sx, y));
             }
         }
-        false
+        None
     };
 
     // Tier 1: exit horizontal elbow `points[1] -> points[2]`.
-    if try_horiz(canvas, points[1], points[2]) {
-        return true;
+    if let Some(pt) = try_horiz(canvas, points[1], points[2]) {
+        return Some(pt);
     }
     // Tier 2: entry horizontal elbow `points[3] -> points[4]` (when 6-point route).
-    if points.len() >= 5 && try_horiz(canvas, points[3], points[4]) {
-        return true;
+    if points.len() >= 5 && let Some(pt) = try_horiz(canvas, points[3], points[4]) {
+        return Some(pt);
+    }
+    if inline_only {
+        return None;
     }
 
     // Tier 3: right beside the vertical gutter run `points[2] -> points[3]` in empty cells!
@@ -1332,7 +1406,7 @@ fn try_place_skip_badge(
                 });
                 if clean {
                     canvas.label((bx, y), badge, Role::Edge);
-                    return true;
+                    return Some((bx, y));
                 }
             }
         }
@@ -1353,12 +1427,12 @@ fn try_place_skip_badge(
                 });
                 if clean {
                     canvas.label((sx, y), badge, Role::Edge);
-                    return true;
+                    return Some((sx, y));
                 }
             }
         }
     }
-    false
+    None
 }
 
 impl Graph {
@@ -1366,7 +1440,7 @@ impl Graph {
         &self,
         limit: usize,
         glyphs: &DiagramGlyphs,
-    ) -> Result<Vec<Vec<Span>>, String> {
+    ) -> Result<Diagram, String> {
         // Unified 2D compound planner first! It natively handles:
         // - flat & arbitrarily nested subgraphs (rounded + dashed concurrent regions)
         // - cyclic dependencies between subgraphs (Tarjan SCC + model-order feedback)
@@ -1375,22 +1449,67 @@ impl Graph {
         // - horizontal `direction LR`/`RL` subgraphs inside `TD`/`BT`
         // - wide-rank balanced shelf splitting (`8 -> 4 + 4`)
         // - dual-side spaced interval-reused gutters + committed on-wire `[N]` badges!
-        let rows = match self.draw_layout(limit, glyphs) {
+        let mut diagram = match self.draw_layout(limit, glyphs) {
             Ok(rows) => rows,
             Err(_) => {
                 // Only fall back to scoped GroupLayout if unified 2D fails completely and we have subgraphs.
                 if !self.subgraphs.is_empty() {
                     let groups = GroupLayout::new(self);
-                    groups.draw_scope(None, self.direction, limit, glyphs)?
+                    Diagram::plain(groups.draw_scope(None, self.direction, limit, glyphs)?)
                 } else if limit >= 12 {
-                    self.draw_outline(limit, glyphs)
+                    Diagram::plain(self.draw_outline(limit, glyphs))
                 } else {
                     return Err("diagram too narrow".into());
                 }
             }
         };
 
-        Ok(bounded_rows(rows, limit, &glyphs.punct.fallback_char))
+        let before = diagram.rows.len();
+        diagram.rows = bounded_rows(diagram.rows, limit, &glyphs.punct.fallback_char);
+        // Defensive rewrapping can invalidate hit coordinates on malformed input.
+        if diagram.rows.len() != before {
+            diagram.trace = None;
+        }
+        Ok(diagram)
+    }
+
+    // Keep original edge indices while painting. Each layout pass records geometry
+    // only after it has chosen a concrete route. Invisible edges have no path.
+    fn start_trace(
+        &self,
+        proj: &CanvasProjection,
+        glyphs: &DiagramGlyphs,
+        rect: impl Fn(usize) -> Option<(usize, usize, usize, usize)>,
+    ) -> Trace {
+        let nodes = (0..self.nodes.len()).map(|i| {
+            let group = proj.boundary_of[i].is_some();
+            if !group && !proj.visible_box[i] {
+                return TraceNode::default();
+            }
+            let Some((x, right, y, bottom)) = rect(i) else {
+                return TraceNode::default();
+            };
+            TraceNode {
+                x, y,
+                width: right.saturating_sub(x) + 1,
+                height: bottom.saturating_sub(y) + 1,
+                name: text::safe(&self.endpoint_title(proj, i, glyphs)),
+                group,
+            }
+        }).collect();
+        let mut trace = Trace {
+            nodes,
+            edges: vec![TraceEdge::default(); self.edges.len()],
+            ..Trace::default()
+        };
+        let bx = &glyphs.box_draw;
+        if self.subgraphs.iter().any(|sg| sg.collapsed && sg.boundary.is_some_and(|i| proj.visible_box[i])) {
+            trace.symbols.push(format!("{}{}{} collapsed", bx.dbl_tl, bx.dbl_h, bx.dbl_tr));
+        }
+        if self.subgraphs.iter().enumerate().any(|(i, sg)| sg.region && proj.expanded_sg[i]) {
+            trace.symbols.push(format!("{}{} parallel region", bx.dash_h, bx.dash_h));
+        }
+        trace
     }
 
     fn layers_for(&self, direction: Direction) -> Vec<Vec<usize>> {
@@ -1464,7 +1583,7 @@ impl Graph {
         &self,
         limit: usize,
         glyphs: &DiagramGlyphs,
-    ) -> Result<Vec<Vec<Span>>, String> {
+    ) -> Result<Diagram, String> {
         let mut last_err = String::new();
         let proj = CanvasProjection::build(self);
         let has_expanded_subgraphs = proj.expanded_sg.iter().any(|&e| e);
@@ -1537,7 +1656,7 @@ impl Graph {
             }
         }
         if !has_expanded_subgraphs && limit >= 12 {
-            return Ok(self.draw_outline(limit, glyphs));
+            return Ok(Diagram::plain(self.draw_outline(limit, glyphs)));
         }
         Err(last_err)
     }
@@ -1556,7 +1675,7 @@ impl Graph {
         gutter_stride: usize,
         allow_shelves: bool,
         glyphs: &DiagramGlyphs,
-    ) -> Result<Vec<Vec<Span>>, String> {
+    ) -> Result<Diagram, String> {
         let (mut layers, mut bands, mut horiz_ranks) = base.clone();
         if layers.is_empty() {
             return Err("empty layout".into());
@@ -1912,7 +2031,7 @@ impl Graph {
         // their loop wire and NEVER enter `pending_legend`!).
         let mut edge_display: Vec<Vec<String>> = vec![Vec::new(); proj.edges.len()];
         let mut pending_legend: Vec<(usize, String, String, String, String)> = Vec::new();
-        let mut edge_skip_badge: Vec<Option<(usize, String)>> = vec![None; proj.edges.len()];
+        let mut edge_skip_badge: Vec<Option<String>> = vec![None; proj.edges.len()];
 
         for (pi, &(ei, from, to)) in proj.edges.iter().enumerate() {
             if matches!(edge_class[pi], EdgeClass::Skip | EdgeClass::SelfLoop) {
@@ -1933,7 +2052,7 @@ impl Graph {
                 let to_t = self.endpoint_title(proj, to, glyphs);
                 pending_legend.push((pi, badge.clone(), from_t, to_t, edge_label.replace('\n', " ")));
                 if is_gutter {
-                    edge_skip_badge[pi] = Some((idx, badge));
+                    edge_skip_badge[pi] = Some(badge);
                 } else {
                     edge_display[pi] = vec![badge];
                 }
@@ -3300,10 +3419,13 @@ impl Graph {
             }
         };
 
+        let mut trace = self.start_trace(proj, glyphs, |i| {
+            endpoint_rank_span(i).map(|_| endpoint_rect(i))
+        });
         // 1. Paint all wires & record routed paths for badge placement.
         let mut loop_seen = vec![0_usize; self.nodes.len()];
         let mut routed_gutter_paths: Vec<(usize, Vec<Point>, bool, usize)> = Vec::new();
-        let mut same_rank_labels: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        let mut same_rank_labels: Vec<(usize, usize, usize, Vec<String>)> = Vec::new();
 
         for (pi, &(ei, from, to)) in proj.edges.iter().enumerate() {
             let edge = &self.edges[ei];
@@ -3351,7 +3473,7 @@ impl Graph {
                             .unwrap_or(0);
                         let lx = mid_x.saturating_sub(lw / 2).max(from_pt.0.min(to_pt.0) + 1);
                         let ly = from_pt.1.min(to_pt.1).saturating_sub(edge_display[pi].len());
-                        same_rank_labels.push((lx, ly, edge_display[pi].clone()));
+                        same_rank_labels.push((ei, lx, ly, edge_display[pi].clone()));
                     }
                     let pts = if from_pt.1 == to_pt.1 {
                         vec![from_pt, to_pt]
@@ -3438,23 +3560,10 @@ impl Graph {
                 EdgeClass::Skip => continue,
             };
 
-            edge.wire(&mut canvas, &points);
-            if let Some(start) = edge.start {
-                let mark = start.canvas_glyph(start_dir, true, glyphs);
-                canvas.label(points[0], &mark, Role::Edge);
-            }
-            if let Some(end) = edge.end
-                && let Some(&last) = points.last()
-            {
-                let mark = end.canvas_glyph(end_dir, false, glyphs);
-                let mark_w = text::width(&mark);
-                let pt = if end_dir == ArrowDir::Right && mark_w > 1 {
-                    (last.0.saturating_sub(mark_w - 1), last.1)
-                } else {
-                    last
-                };
-                canvas.label(pt, &mark, Role::Edge);
-            }
+            paint_route(
+                &mut canvas, &mut trace, edge, (ei, from, to),
+                (points, start_dir, end_dir), glyphs,
+            );
         }
 
         // 2. Draw node boxes on top of wires (Canvas::rectangle clears interiors!).
@@ -3521,7 +3630,7 @@ impl Graph {
                 if let Some(ls) = self_loop_labels.get(&ei) {
                     for text_line in ls {
                         if ly < rows {
-                            canvas.label((lx, ly), text_line, Role::Edge);
+                            paint_label(&mut canvas, &mut trace.edges[ei], lx, ly, text_line);
                         }
                         ly += 1;
                     }
@@ -3530,10 +3639,10 @@ impl Graph {
         }
 
         // 5. Draw same-rank inline edge labels.
-        for (lx, ly, lines) in same_rank_labels {
+        for (ei, lx, ly, lines) in same_rank_labels {
             for (li, text_line) in lines.iter().enumerate() {
                 if ly + li < rows {
-                    canvas.label((lx, ly + li), text_line, Role::Edge);
+                    paint_label(&mut canvas, &mut trace.edges[ei], lx, ly + li, text_line);
                 }
             }
         }
@@ -3541,46 +3650,68 @@ impl Graph {
         // 6. Draw inter-layer inline edge labels cleanly below the bus zone.
         for g in 0..num_gaps {
             let label_top = gap_start_y[g] + gap_top_pad[g] + gap_bus_rows[g];
-            for &(_, lx, ref lines) in &gap_label_rects[g] {
+            for &(pi, lx, ref lines) in &gap_label_rects[g] {
+                let ei = proj.edges[pi].0;
                 for (li, text_line) in lines.iter().enumerate() {
                     let y = label_top + li;
                     if y < rows {
                         let lw = text::width(text_line);
                         let max_w = lines.iter().map(|l| text::width(l)).max().unwrap_or(lw);
                         let centered_x = lx + max_w.saturating_sub(lw) / 2;
-                        canvas.label((centered_x, y), text_line, Role::Edge);
+                        paint_label(&mut canvas, &mut trace.edges[ei], centered_x, y, text_line);
                     }
                 }
             }
         }
 
-        // 7. Commit skip/back-edge `[N]` badges directly onto their wires!
-        // Enforce strict bijection: NEVER silently drop an authored edge label or leave numbering gaps!
-        let mut committed_legend_idx: HashSet<usize> = HashSet::new();
-        // Adjacent legend badges were already drawn in step 5 / step 6.
-        for (idx, &(pi, _, _, _, _)) in pending_legend.iter().enumerate() {
-            if edge_skip_badge[pi].is_none() && !edge_display[pi].is_empty() {
-                committed_legend_idx.insert(idx);
-            }
-        }
+        // Reserve all fallback badges first. A short caption must never steal
+        // the only available location for a neighbouring edge's badge.
         for (pi, pts, side_is_right, lane_x) in routed_gutter_paths {
-            if let Some((idx, ref badge)) = edge_skip_badge[pi]
-                && try_place_skip_badge(&mut canvas, badge, &pts, side_is_right, lane_x)
-            {
-                committed_legend_idx.insert(idx);
+            let Some(ref badge) = edge_skip_badge[pi] else { continue };
+            let Some((x, y)) = try_place_skip_badge(
+                &mut canvas, badge, &pts, side_is_right, lane_x, false,
+            ) else {
+                return Err("could not place all edge legend badges cleanly".into());
+            };
+            trace.edges[proj.edges[pi].0].labels.push((x, y, text::width(badge)));
+        }
+
+        let mut final_legend = Vec::new();
+        for (pi, old_badge, from_t, to_t, label) in pending_legend {
+            let edge = &mut trace.edges[proj.edges[pi].0];
+            let Some(&(x, y, width)) = edge.labels.first() else {
+                return Err("unpainted edge legend badge".into());
+            };
+            // Release only the ASCII badge, leaving the underlying wire mask
+            // intact. Renumbering can only shrink the subsequent markers.
+            for col in x..x + width {
+                if let Some(cell) = canvas.cell((col, y)) {
+                    cell.text.clear();
+                }
             }
-        }
-        if committed_legend_idx.len() != pending_legend.len() {
-            return Err("could not place all edge legend badges cleanly".into());
+            edge.labels.clear();
+            if edge_skip_badge[pi].is_some()
+                && text::width(&label) <= 10
+                && !edge.label.contains('\n')
+                && !label.starts_with('[')
+                && let Some((lx, ly)) = try_place_skip_badge(
+                    &mut canvas, &label, &edge.path, false, 0, true,
+                )
+            {
+                edge.labels.push((lx, ly, text::width(&label)));
+                continue;
+            }
+            let number = final_legend.len() + 1;
+            let badge = format!("[{number}]");
+            debug_assert!(badge.len() <= old_badge.len());
+            edge.number = Some(number);
+            paint_label(&mut canvas, edge, x, y, &badge);
+            final_legend.push((badge, from_t, to_t, label));
         }
 
-        let mut out = canvas.finish(glyphs);
-        let final_legend: Vec<_> = pending_legend
-            .into_iter()
-            .map(|(_, badge, from_t, to_t, label)| (badge, from_t, to_t, label))
-            .collect();
-
+        let mut out = finish_canvas(canvas, glyphs, &mut trace);
         if !final_legend.is_empty() {
+            trace.legend = Some(out.len());
             out.push(Vec::new());
             out.push(vec![Span::styled("Edges", Role::Muted)]);
             let arrow = &glyphs.arrows.thin_right;
@@ -3601,7 +3732,7 @@ impl Graph {
                 }
             }
         }
-        Ok(out)
+        Ok(Diagram { rows: out, trace: Some(trace.into()) })
     }
 
     fn endpoint_title(&self, proj: &CanvasProjection, node: usize, glyphs: &DiagramGlyphs) -> String {
@@ -3618,7 +3749,7 @@ impl Graph {
         direction: Direction,
         limit: usize,
         glyphs: &DiagramGlyphs,
-    ) -> Result<Vec<Vec<Span>>, String> {
+    ) -> Result<Diagram, String> {
         let members: Vec<usize> = (0..self.nodes.len())
             .filter(|&n| proj.visible_box[n])
             .collect();
@@ -3792,8 +3923,12 @@ impl Graph {
             }
             run += run_sizes[rank] + run_gap;
         }
+        let mut trace = self.start_trace(proj, glyphs, |i| {
+            let (x, y) = positions[i];
+            Some((x, x + sizes[i].0 - 1, y, y + sizes[i].1 - 1))
+        });
         let mut pair_seen: HashMap<(usize, usize), usize> = HashMap::new();
-        let mut pending_labels: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        let mut pending_labels: Vec<(usize, usize, usize, Vec<String>)> = Vec::new();
         for &(ei, from, to) in &proj.edges {
             let edge = &self.edges[ei];
             if edge.stroke == Stroke::Invisible
@@ -3896,7 +4031,10 @@ impl Graph {
                     if down { ArrowDir::Up } else { ArrowDir::Down },
                 )
             };
-            edge.wire(&mut canvas, &points);
+            paint_route(
+                &mut canvas, &mut trace, edge, (ei, from, to),
+                (points, start_dir, end_dir), glyphs,
+            );
             if !label_lines.is_empty() {
                 if label_origin.0 + max_lw > cols || label_origin.1 + label_lines.len() > rows {
                     return Err(format!(
@@ -3904,24 +4042,9 @@ impl Graph {
                         label_origin.0 + max_lw
                     ));
                 }
-                pending_labels.push((label_origin.0, label_origin.1, label_lines));
+                pending_labels.push((ei, label_origin.0, label_origin.1, label_lines));
             }
-            if let Some(start) = edge.start {
-                let mark = start.canvas_glyph(start_dir, true, glyphs);
-                canvas.label(points[0], &mark, Role::Edge);
-            }
-            if let Some(end) = edge.end {
-                let last = *points.last().ok_or_else(|| "empty edge route".to_owned())?;
-                let mark = end.canvas_glyph(end_dir, false, glyphs);
-                let mark_w = text::width(&mark);
-                // Anchor multi-cell right-hand terminals (e.g. ER `○{`) left of the target box border!
-                let pt = if end_dir == ArrowDir::Right && mark_w > 1 {
-                    (last.0.saturating_sub(mark_w - 1), last.1)
-                } else {
-                    last
-                };
-                canvas.label(pt, &mark, Role::Edge);
-            }
+
         }
         for (i, &point) in positions.iter().enumerate() {
             if !proj.visible_box[i] {
@@ -3929,12 +4052,13 @@ impl Graph {
             }
             canvas.rectangle(point, sizes[i].0, &labels[i], self.nodes[i].shape, glyphs);
         }
-        for (lx, ly, lines) in pending_labels {
+        for (ei, lx, ly, lines) in pending_labels {
             for (li, text_line) in lines.iter().enumerate() {
-                canvas.label((lx, ly + li), text_line, Role::Edge);
+                paint_label(&mut canvas, &mut trace.edges[ei], lx, ly + li, text_line);
             }
         }
-        Ok(canvas.finish(glyphs))
+        let rows = finish_canvas(canvas, glyphs, &mut trace);
+        Ok(Diagram { rows, trace: Some(trace.into()) })
     }
 
     fn draw_outline(&self, limit: usize, glyphs: &DiagramGlyphs) -> Vec<Vec<Span>> {
@@ -4113,7 +4237,7 @@ impl<'a> GroupLayout<'a> {
         let mut rows = if local.nodes.is_empty() {
             Vec::new()
         } else {
-            local.draw_layout(limit, glyphs)?
+            local.draw_layout(limit, glyphs)?.rows
         };
         for (group, sg) in graph.subgraphs.iter().enumerate() {
             if sg.parent != scope || sg.collapsed {

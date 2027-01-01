@@ -226,6 +226,7 @@ impl Arrow {
 pub(super) fn render_family(
     name: &str,
     raw_lines: &[&str],
+    source_lines: &[usize],
     config: &HashMap<String, String>,
     limit: usize,
     glyphs: &DiagramGlyphs,
@@ -235,9 +236,16 @@ pub(super) fn render_family(
     if name.eq_ignore_ascii_case("zenuml") {
         sequence.parse_zen(&source)
     } else {
-        sequence.parse_mermaid(&source, enabled(config, "showSequenceNumbers"))
+        sequence.parse_mermaid(
+            &source,
+            enabled(config, "showSequenceNumbers"),
+            enabled(config, "zmdLooseSemicolons"),
+        )
     }
-    .map_err(|line| format!("unsupported {name} syntax at line {}", line + 2))?;
+    .map_err(|line| {
+        let original = source_lines.get(line).copied().unwrap_or(line + 2);
+        format!("unsupported {name} syntax at line {original}")
+    })?;
     if sequence.lanes.is_empty() {
         return Err(format!("unsupported {name} syntax: no participants"));
     }
@@ -550,7 +558,7 @@ fn mermaid_statements(source: &str) -> Vec<(usize, &str)> {
             continue;
         }
         if ch == '\n' && braces == 0 {
-            result.push((start_line, source[start..at].trim()));
+            result.push((start_line, source[start..at].trim_end()));
             start = at + 1;
             start_line = line + 1;
             quotes = Quotes::default();
@@ -559,14 +567,14 @@ fn mermaid_statements(source: &str) -> Vec<(usize, &str)> {
                 '{' if braces > 0 || source[..at].ends_with('@') => braces += 1,
                 '}' if braces > 0 => braces -= 1,
                 '%' if braces == 0 && source[at..].starts_with("%%") => {
-                    result.push((start_line, source[start..at].trim()));
+                    result.push((start_line, source[start..at].trim_end()));
                     comment = true;
                 }
                 '#' if braces == 0 && source[start..at].trim().is_empty() => {
                     comment = true;
                 }
                 ';' if braces == 0 && !is_entity_end(source, at) => {
-                    result.push((start_line, source[start..at].trim()));
+                    result.push((start_line, source[start..at].trim_end()));
                     start = at + 1;
                     start_line = line;
                 }
@@ -576,9 +584,9 @@ fn mermaid_statements(source: &str) -> Vec<(usize, &str)> {
         line += usize::from(ch == '\n');
     }
     if !comment {
-        result.push((start_line, source[start..].trim()));
+        result.push((start_line, source[start..].trim_end()));
     }
-    result.retain(|(_, statement)| !statement.is_empty());
+    result.retain(|(_, statement)| !statement.trim_start().is_empty());
     result
 }
 
@@ -748,12 +756,24 @@ struct MermaidState {
 }
 
 impl Sequence {
-    fn parse_mermaid(&mut self, source: &str, numbered: bool) -> Result<(), usize> {
+    fn parse_mermaid(
+        &mut self,
+        source: &str,
+        numbered: bool,
+        loose_semicolons: bool,
+    ) -> Result<(), usize> {
         let mut state = MermaidState::default();
         let mut numbers = Numbering::new(numbered);
         let mut end_line = 0;
+        let mut after_label = false;
         for (line, statement) in mermaid_statements(source) {
-            self.mermaid_statement(statement, &mut state, &mut numbers)
+            after_label = self
+                .mermaid_statement(
+                    statement,
+                    &mut state,
+                    &mut numbers,
+                    loose_semicolons && after_label && line == end_line,
+                )
                 .ok_or(line)?;
             end_line = line;
         }
@@ -765,12 +785,15 @@ impl Sequence {
         .ok_or(end_line)
     }
 
+    /// Returns whether an unrecognized segment after a semicolon may extend this label.
     fn mermaid_statement(
         &mut self,
-        s: &str,
+        raw: &str,
         state: &mut MermaidState,
         numbers: &mut Numbering,
-    ) -> Option<()> {
+        after_label: bool,
+    ) -> Option<bool> {
+        let s = raw.trim_start();
         let (head, tail) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
         let kind = head.to_ascii_lowercase();
         let tail = tail.trim_start();
@@ -835,6 +858,7 @@ impl Sequence {
                 }
             }
             self.message(message);
+            return Some(true);
         } else if matches!(kind.as_str(), "activate" | "deactivate") {
             let lane = self.lane(participant_id(tail)?);
             let start = kind == "activate";
@@ -850,6 +874,7 @@ impl Sequence {
             self.activation(lane, start, false);
         } else if kind == "note" {
             self.mermaid_note(tail)?;
+            return Some(true);
         } else if kind == "autonumber" {
             numbers.configure(tail)?;
         } else if let Some(fragment) = sequence_fragment(&kind) {
@@ -876,10 +901,25 @@ impl Sequence {
             self.lane(participant_id(&tail[..colon])?);
         } else if !matches!(kind.trim_end_matches(':'), "wrap" | "nowrap") {
             // The metadata spelling can appear without an explicit participant keyword.
-            find_outside(s, "@{")?;
-            self.declare(s, "participant", None)?;
+            if find_outside(s, "@{").is_some() {
+                self.declare(s, "participant", None)?;
+            } else if after_label {
+                // Only unknown syntax reaches this point. Valid statements and
+                // invalid state transitions (e.g. unmatched end) keep their meaning.
+                let label = match self.events.last_mut()? {
+                    Event::Message(message) => &mut message.label,
+                    Event::Note { label, .. } => label,
+                    _ => return None,
+                };
+                label.push(';');
+                label.push_str(&raw[..raw.len() - s.len()]);
+                label.push_str(&label_text(s));
+                return Some(true);
+            } else {
+                return None;
+            }
         }
-        Some(())
+        Some(false)
     }
 
     fn mermaid_note(&mut self, tail: &str) -> Option<()> {
@@ -1547,7 +1587,9 @@ impl Sequence {
                         min_right = min_right.max(6);
                         desired[count] = desired[count].max(label);
                     } else {
-                        let gap = if left + 1 < count { left + 1 } else { left };
+                        // self_turn prefers the right. For the last lane this is
+                        // the outer padding, not the preceding inter-lane gap.
+                        let gap = left + 1;
                         desired[gap] = desired[gap].max(label + 2);
                     }
                 }
@@ -1630,17 +1672,21 @@ impl Sequence {
                 continue;
             }
 
-            let mut room = (limit - cols).min(needed);
-            for (gap, want) in gaps.iter_mut().zip(extra) {
-                if needed == 0 {
-                    break;
-                }
-                let share = (room * want).div_ceil(needed);
-                *gap += share;
-                room -= share;
-                needed -= want;
-                cols += share;
-            }
+            let tracks: Vec<_> = gaps
+                .into_iter()
+                .zip(extra)
+                .map(|(min, want)| text::widths::Track {
+                    min,
+                    preferred: min + want,
+                    max: min + want,
+                    weight: want,
+                })
+                .collect();
+            let fixed = 2 * inset + widths.iter().sum::<usize>();
+            let Some(gaps) = text::widths::allocate(&tracks, limit - fixed) else {
+                continue;
+            };
+            cols = fixed + gaps.iter().sum::<usize>();
 
             let mut x = inset + gaps[0];
             let lanes = self
@@ -1652,7 +1698,16 @@ impl Sequence {
                     let layout = LaneLayout {
                         x,
                         width,
-                        labels: wrapped(&lane.label, width - padding, &glyphs.punct.fallback_char),
+                        labels: if label_width(&lane.label) > width - padding {
+                            text::wrap_plain(
+                                &lane.label,
+                                width - padding,
+                                text::WrapMode::Balanced,
+                                None,
+                            )
+                        } else {
+                            wrapped(&lane.label, width - padding, &glyphs.punct.fallback_char)
+                        },
                     };
                     x += width + gap;
                     layout

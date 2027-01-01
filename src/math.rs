@@ -1133,6 +1133,48 @@ fn negate(value: &str) -> String {
     .into()
 }
 
+const GREEK: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡϴΣΤΥΦΧΨΩ∇αβγδεζηθικλμνξοπρςστυφχψω∂ϵϑϰϕϱϖ";
+
+// Only collapse the Mathematical Alphanumeric Symbols block. Whole-string NFKC
+// would also flatten superscripts, fractions and distinct Greek letter variants.
+pub(crate) fn apply_glyphs(value: String, mode: crate::config::MathGlyphs) -> String {
+    if mode == crate::config::MathGlyphs::Unicode
+        || !value
+            .chars()
+            .any(|c| matches!(c, '\u{1d400}'..='\u{1d7ff}'))
+    {
+        return value;
+    }
+    let mut output = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let code = ch as u32;
+        let base = match code {
+            // Thirteen adjacent alphabets, each containing A-Z then a-z.
+            0x1d400..=0x1d6a3 => {
+                let index = (code - 0x1d400) % 52;
+                let start = if index < 26 { b'A' } else { b'a' };
+                char::from(start + (index % 26) as u8)
+            }
+            0x1d6a4 => 'ı',
+            0x1d6a5 => 'ȷ',
+            0x1d6a8..=0x1d7c9 => GREEK
+                .chars()
+                .nth(((code - 0x1d6a8) % 58) as usize)
+                .unwrap_or(ch),
+            0x1d7ca => 'Ϝ',
+            0x1d7cb => 'ϝ',
+            0x1d7ce..=0x1d7ff => char::from(b'0' + ((code - 0x1d7ce) % 10) as u8),
+            _ => ch,
+        };
+        output.push(base);
+        if base != ch && matches!(chars.peek(), Some('\u{fe00}' | '\u{fe01}')) {
+            chars.next();
+        }
+    }
+    output
+}
+
 fn alphabet(value: &str, font: Font) -> String {
     let (upper, lower, digits, exceptions) = match font {
         Font::Roman | Font::Mono => return value.into(),
@@ -1160,7 +1202,6 @@ fn alphabet(value: &str, font: Font) -> String {
                     Font::Italic => 0x1d6e2,
                     _ => return ch,
                 };
-                const GREEK: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡϴΣΤΥΦΧΨΩ∇αβγδεζηθικλμνξοπρςστυφχψω∂ϵϑϰϕϱϖ";
                 let Some(offset) = GREEK.chars().position(|base| base == ch) else {
                     return ch;
                 };

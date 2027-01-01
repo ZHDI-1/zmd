@@ -367,6 +367,14 @@ impl Canvas {
         glyphs: &DiagramGlyphs,
         dashed_h: &str,
     ) -> Vec<Vec<Span>> {
+        self.finish_with_offset(glyphs, dashed_h).0
+    }
+
+    pub(super) fn finish_with_offset(
+        self,
+        glyphs: &DiagramGlyphs,
+        dashed_h: &str,
+    ) -> (Vec<Vec<Span>>, usize) {
         let bx = &glyphs.box_draw;
         let mut rows: Vec<Vec<Span>> = self
             .cells
@@ -408,13 +416,12 @@ impl Canvas {
                 spans
             })
             .collect();
-        while rows.first().is_some_and(Vec::is_empty) {
-            rows.remove(0);
-        }
+        let removed = rows.iter().take_while(|r| r.is_empty()).count();
+        rows.drain(..removed);
         while rows.last().is_some_and(Vec::is_empty) {
             rows.pop();
         }
-        rows
+        (rows, removed)
     }
 }
 
