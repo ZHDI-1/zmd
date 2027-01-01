@@ -1,0 +1,427 @@
+.\" -*- coding: utf-8 -*-
+.TH ZMD 1 "2027-01-02" "zmd" "User Commands"
+.SH NAME
+zmd \- read, navigate, and review Markdown documents in the terminal
+.SH SYNOPSIS
+.B zmd
+.RI [ OPTIONS ] " " [ +LINE " | " +/REGEX ]
+.RI [ FILE " | " DIR " | " \- ]...
+.br
+.B zmd \-\-man
+.br
+.B zmd \-\-install\-man
+.RI [ DIR ]
+.br
+.B zmd \-\-changelog
+.br
+.B zmd \-\-check\-update
+.SH DESCRIPTION
+.B zmd
+renders Markdown as pure text in the terminal with CJK typography, heading folding,
+syntax highlighting, tables and Auto-Cards, 2D LaTeX math, and Mermaid diagrams.
+Interactive mode moves a real hardware cursor with Vim-style keybindings.
+Press F1 for grouped help, j/k to scroll, Esc to close, and q to quit.
+Native terminal mouse selection stays enabled by default for SSH, tmux, and local terminals.
+.PP
+The first path chooses the initial document.
+Directories prefer a README file or the first Markdown file found.
+Additional paths populate the session file picker.
+Files with md, markdown, mdown, mkd, or mdx extensions are parsed as Markdown;
+other files open in source view.
+Regular files are limited to 64 MiB.
+Pass \- to read standard input (optional when piped).
+.PP
+Interactive launches accept +42 to jump to source line 42 or +/pattern to run a regex search.
+When multiple plus arguments are given, the last wins.
+Heading fragments and source line ranges are also accepted; existing literal filenames win.
+Use \-\- to end option parsing before filenames starting with + or \-.
+.SH EXAMPLES
+.nf
+zmd README.md docs/FEATURES.md
+zmd docs/
+zmd +42 README.md
+zmd '+/cache|layout' docs/ARCHITECTURE.md
+zmd 'README.md#usage'
+zmd 'src/main.rs#L20-L45'
+zmd \-\-theme paper \-\-icons unicode README.md
+zmd \-\-table\-style cards \-\-card\-width 52 report.md
+git show HEAD:README.md | zmd \-\-base "$PWD" \-
+zmd \-\-width 72 README.md > read.txt
+zmd \-\-config ./reader.toml README.md
+zmd \-\-man | man \-l \-
+zmd \-\-install\-man
+zmd \-\-check\-update
+.fi
+.PP
+In long documents, press t and press Right twice to view only H2 headings, then filter and press Enter.
+Press zZ on a table, code block, or diagram to center the entire block.
+Press / to find a word, v then e to select to word end, c to comment, Ctrl-s to save, and gY to copy all open comments.
+.SH OPTIONS
+.SS Input and Output
+.TP
+.B \-\-base DIR
+Resolve relative links against DIR when reading standard input.
+.TP
+.B \-\-headless, \-\-plain
+Print plain text of the first input to stdout and exit without ANSI, mouse, or graphics sequences.
+Automatically enabled when stdout is not a terminal or /dev/tty is unavailable.
+.TP
+.B \-\-width N
+Output width from 1 to 4096 terminal cells. Implies \-\-headless.
+Defaults to COLUMNS, detected terminal width, or 80 columns.
+.TP
+.B \-\-config PATH
+Load only the specified TOML configuration file. Exits with an error if missing or invalid.
+.TP
+.B \-\-no\-watch
+Disable live file watching and automatic reload.
+.TP
+.B \-\-no\-update\-check
+Disable background update checks and post-update What's New popups for this session.
+.TP
+.B \-\-code\-links MODE
+Choose reader (open source links inside zmd) or editor. Default: reader.
+.TP
+.B \-\-editor COMMAND
+Override the editor command. Quote commands with arguments (e.g. "nvim \-f"); split without shell evaluation.
+.TP
+.B \-\-mouse, \-\-no\-mouse
+Opt in to mouse scrolling and click navigation, or restore native terminal selection. Mutually exclusive.
+.SS Appearance and Layout
+.TP
+.B \-\-theme NAME
+Override the session theme, including per-document saved themes. See theme below.
+.TP
+.B \-\-icons SET
+Select nerd, unicode, or ascii icons. Choose unicode if Nerd Fonts are unavailable.
+.TP
+.B \-\-heading\-markers SET
+Select square, rounded, diamond, or circle heading markers.
+.TP
+.B \-\-rule\-style STYLE
+Select tapered, diamond, or dot horizontal rules.
+.TP
+.B \-\-list\-spacing MODE
+Select structural, source, or wrapped list spacing.
+.TP
+.B \-\-no\-section\-indent
+Disable stepped indentation under headings.
+.TP
+.B \-\-no\-section\-rule
+Disable 1/8-height micro-rules above H2/H3 sections.
+.TP
+.B \-\-osc66 MODE
+Control terminal text sizing: auto probes support, on forces it, off uses plain grid headings.
+.TP
+.B \-\-math\-glyphs MODE
+Select unicode (styled mathematical letters) or portable (ASCII-friendly letters in formulas).
+.TP
+.B \-\-kitty\-math
+Allow Enter on display math blocks for a local Kitty image preview (optional Python MathText).
+.SS Tables
+.TP
+.B \-\-table\-style MODE
+Select auto (content-aware grid or cards), grid, or cards.
+.TP
+.B \-\-table\-border STYLE
+Select booktabs, minimal, or box grid table borders.
+.TP
+.B \-\-card\-width N
+Maximum card view width from 20 to 4096 columns. Ignored when alignment is full.
+.TP
+.B \-\-card\-align MODE
+Align cards center, left, or full.
+.TP
+.B \-\-card\-style STYLE
+Separate cards with rule lines or alternating background bands.
+.SS Help, Manual, and Updates
+.TP
+.B \-h, \-\-help
+Show short or full command-line help.
+.TP
+.B \-V, \-\-version
+Print version information.
+.TP
+.B \-\-man
+Print the embedded UTF-8 roff manual matching the active Unix locale (LC_ALL, LC_MESSAGES, LANGUAGE, LANG) to stdout without requiring a config file.
+.TP
+.B \-\-install\-man [DIR]
+Install both the English manual (DIR/man1/zmd.1) and Chinese manual (DIR/zh_CN/man1/zmd.1).
+Defaults to $XDG_DATA_HOME/man or ~/.local/share/man when DIR is omitted.
+.TP
+.B \-\-changelog
+Print the embedded localized changelog to stdout and exit.
+.TP
+.B \-\-check\-update
+Check crates.io for a newer release, detect the current install method, print the upgrade command and new release notes, and exit.
+.SH KEYBOARD
+Keys are case-sensitive. Sequences are typed in order; Ctrl and Alt denote modifiers.
+Popups, visual selection, and the comment editor have dedicated bindings.
+.SS Movement and Viewport
+.TP
+.B h j k l, Arrow keys
+Move horizontally by visible character or vertically by visual line. Wide blocks auto-pan; use zh/zl for manual horizontal panning.
+.TP
+.B 0 ^ $ g_ and w W b B E ge gE
+Move to line start, first non-blank, line end, last non-blank, or by word/WORD.
+Use { and } for neighboring blocks, % for matching brackets, f/F/t/T with ; and , for inline character finds.
+.TP
+.B gg G H M L
+Jump to document start, end, or top/middle/bottom viewport row. Home and End also jump to start/end.
+.TP
+.B Ctrl-d Ctrl-u Ctrl-f Ctrl-b
+Move half a page or a full page down/up. Space, PageDown, PageUp also page; Ctrl-e/Ctrl-y scroll one line.
+.TP
+.B zt zz zb zZ
+Position cursor line at top, middle, or bottom. zZ centers an entire code, table, or diagram block (top-aligning blocks taller than the viewport).
+.SS Outline, Folding, and Files
+.TP
+.B t T r
+Open outline (Left/Right filters exact heading levels H1\-H6 while keeping the query), toggle cards on tables or sidebar elsewhere, or open the file picker.
+.TP
+.B ]] [[ ]h [h
+Jump to next/previous sibling heading, or next/previous heading at any level.
+.TP
+.B ma 'a Ctrl-o Ctrl-i
+Set/recall lowercase marks, and navigate jump history backward/forward (Alt-i also moves forward).
+.TP
+.B Tab za zc zo zC zO
+Toggle, close, or open folds (C/O operate recursively).
+.TP
+.B zM zR zm zr 1\-6
+Fold all, unfold all, fold more/less, or expand to a specific heading depth.
+.SS Search and Links
+.TP
+.B / ? n N * #
+Forward/backward incremental search, next/previous match, search word under cursor (# toggles line numbers inside code snippets).
+Prefix re: or \\v for regex and raw: to search raw Markdown source.
+.TP
+.B f Enter K ]l [l
+Link hints, activate target, preview target or diagram edge label, and cycle visible links.
+.TP
+.B gf gx gl gy gb gs
+Follow link, open externally, list links, copy target, view backlinks, or toggle spoilers.
+.SS Selection, Copy, and View
+.TP
+.B v V o y
+Character or line visual selection, swap anchor, and yank (supports counts, motions, and text objects such as iw/aw/iW/ip/quotes/brackets; yt/yc export tables as TSV/CSV).
+.TP
+.B gc Y
+Hint-copy code/math/diagram source, or yank the current Markdown section.
+.TP
+.B Enter R W s e
+Zoom table/diagram/math, view raw code, toggle code wrap, toggle diagram/math source, or open the file at the current line in your editor.
+.TP
+.B A C zf zi zI z- zp zL
+Cycle alignment, theme, focus mode, Org indent guides, section indent, section rules, CJK spacing, and list spacing.
+.TP
+.B zS zB zv zK
+Cycle table row separators, borders, card mode, and card style.
+.TP
+.B gU
+Open the Update and Changelog popup. Press m to install/update bilingual man pages, y to copy the upgrade command, r to refresh, and d to dismiss a remote release notice.
+.SH REVIEW
+Press c in normal mode or visual selection to comment on the current line or range.
+File comments are stored locally without modifying Markdown.
+Press gR to expand/collapse comments (right Editorial Rail on wide panes, inline cards on narrow panes), ]c/[c to jump between comments, gr to open the review list, and gY to export open comments as Markdown.
+The built-in comment editor supports both emacs and vim modes, Ctrl-s or Alt-Enter to save, Ctrl-g for an external editor, and Shift-Tab or Alt-1..5 to choose comment kind.
+.SH DIAGRAMS AND MATH
+Write diagrams inside mermaid fences (flowchart, sequence, class, state, ER, mindmap, gitGraph, and charts).
+Move the cursor over a routed wire, badge, or node to highlight paths and inspect edge labels (K for full text, gD to toggle static legend).
+For literal semicolons inside sequence-diagram labels, prefer &#59; or opt in per diagram with zmdLooseSemicolons: true in YAML frontmatter.
+.PP
+Inline math uses single dollar signs and display math uses double dollar signs.
+With kitty_math enabled in a direct local Kitty terminal with Python 3, Matplotlib, and Pillow available, pressing Enter on display math shows an image preview beneath the pure-text layout.
+.SH CONFIGURATION
+Linux reads $XDG_CONFIG_HOME/zmd/config.toml (default ~/.config/zmd/config.toml);
+macOS reads ~/Library/Application Support/zmd/config.toml.
+The file is optional UTF-8 TOML with snake_case keys and kebab-case enum strings.
+Place [keys] at the end so subsequent keys are not parsed as keybindings.
+.PP
+.nf
+measure = 84
+alignment = "center"
+icons = "unicode"
+theme = "gruvbox-dark"
+table_style = "auto"
+card_width = 72
+code_wrap = true
+editor = "nvim"
+comment_editor_mode = "vim"
+[keys]
+"J" = "Ctrl-d"
+"U" = "Ctrl-u"
+"Q t" = "t"
+.fi
+.PP
+Defaults for every option are listed below.
+.SS Prose and Headings
+.TP
+.B measure = 96
+Target prose measure in columns (1\-4096). Wide code, tables, and diagrams may use extra margin.
+.TP
+.B alignment = \(dqcenter\(dq
+Page alignment: center, left, or full.
+.TP
+.B org_indent = false
+Show Org-style hierarchical indentation guides.
+.TP
+.B section_indent = true
+Step-indent prose under headings.
+.TP
+.B section_rule = true
+Draw 1/8-height micro-rules above H2/H3 sections.
+.TP
+.B indent_width = 2
+Columns per indentation level (1\-16).
+.TP
+.B list_spacing = \(dqstructural\(dq
+List spacing policy: structural, source, or wrapped.
+.TP
+.B rule_style = \(dqtapered\(dq
+Horizontal rule style: tapered, diamond, or dot.
+.TP
+.B heading_markers = \(dqsquare\(dq
+Heading marker preset: square, rounded, diamond, or circle.
+.TP
+.B pangu = true
+Insert visual CJK/Latin spacing without altering copied text.
+.TP
+.B scrolloff = 5
+Preferred vertical cursor context lines.
+.TP
+.B frontmatter = \(dqopen\(dq
+Initial frontmatter state: open, closed, or hidden.
+.SS Terminal, Fonts, and Themes
+.TP
+.B icons = \(dqnerd\(dq
+Icon set: nerd, unicode, or ascii.
+.TP
+.B theme = \(dqauto\(dq
+Theme: auto, gruvbox-light, gruvbox-dark, catppuccin-latte, catppuccin-mocha, one-light, github-light, paper, sepia, or terminal.
+.TP
+.B mouse_capture = false
+Forward mouse events to zmd instead of leaving native terminal selection active.
+.TP
+.B osc66 = \(dqauto\(dq
+Terminal text sizing: auto, on, or off.
+.TP
+.B osc66_levels = 6
+Deepest heading level eligible for OSC 66 sizing (0\-6).
+.TP
+.B osc8 = true
+Emit OSC 8 hyperlinks where safe (local file links omitted over SSH).
+.TP
+.B probe_timeout_ms = 300
+Startup terminal capability probe timeout in milliseconds (20\-3000).
+.TP
+.B math_glyphs = \(dqunicode\(dq
+Formula alphabet style: unicode or portable.
+.TP
+.B kitty_math = false
+Enable optional local Kitty image previews for zoomed display math.
+.SS Code and Tables
+.TP
+.B code_width = \(dqmeasure\(dq
+Code block width policy: measure or full.
+.TP
+.B code_wrap = false
+Wrap long code lines instead of allowing horizontal panning.
+.TP
+.B line_numbers = false
+Show line numbers in code blocks.
+.TP
+.B highlight_line_limit = 2048
+Per-line byte limit for syntax highlighting (0 disables regular highlighting).
+.TP
+.B tab_width = 4
+Tab stop width in columns (1\-16).
+.TP
+.B table_style = \(dqauto\(dq
+Table layout mode: auto, grid, or cards.
+.TP
+.B table_border = \(dqbooktabs\(dq
+Grid table border style: booktabs, minimal, or box.
+.TP
+.B table_row_sep = \(dqadaptive\(dq
+Grid table row separators: adaptive, always, or header-only.
+.TP
+.B max_table_width = 240
+Maximum table width in columns (1\-4096).
+.TP
+.B zebra = true
+Alternate table row background shading.
+.TP
+.B card_width = 88
+Maximum Auto-Card width in columns (20\-4096).
+.TP
+.B card_align = \(dqcenter\(dq
+Card alignment: center, left, or full.
+.TP
+.B card_style = \(dqrule\(dq
+Card separator style: rule or bands.
+.SS Opt-in Markdown Dialects
+.TP
+.B subscript = false
+Enable single-tilde subscript (e.g. H~2~O).
+.TP
+.B superscript = false
+Enable caret superscript (e.g. x^2^).
+.TP
+.B underline = false
+Interpret double underscores as underline.
+.TP
+.B smart_punctuation = false
+Enable smart quotes, dashes, and ellipsis substitutions.
+.TP
+.B wikilinks_title_before_pipe = false
+Parse [[title|target]] instead of [[target|title]].
+.TP
+.B greentext = false
+Enable greentext quote distinction.
+.SS Editing, Review, Updates, and Integration
+.TP
+.B code_links = \(dqreader\(dq
+Open source links in reader or editor.
+.TP
+.B editor
+Unset by default. Command string such as "nvim"; falls back to VISUAL, EDITOR, vi.
+.TP
+.B live_reload = true
+Watch open files on disk and reload while preserving position.
+.TP
+.B comment_editor_mode = \(dqemacs\(dq
+Built-in comment editor mode: emacs or vim.
+.TP
+.B check_updates = \(dqauto\(dq
+Check crates.io asynchronously in the background (auto, 24h cache) or disable (off).
+.TP
+.B keys = {}
+Custom non-recursive keybinding table.
+.TP
+.B tmux_hook = []
+Command array executed when opening source links inside tmux; supports {file}, {line}, {end_line}, and {pane}.
+.nf
+tmux_hook = [
+  "open-in-pane", "{pane}", "{file}",
+  "{line}", "{end_line}"
+]
+.fi
+.SH FILES
+.TP
+.I $XDG_STATE_HOME/zmd/docs/xx/hash/
+Per-document sharded state (position.json and reviews.json). Defaults to ~/.local/state when XDG_STATE_HOME is unset.
+.TP
+.I $XDG_STATE_HOME/zmd/update.json
+Persisted last-seen version, dismissed release, last check timestamp, and cached remote release summary.
+.SH ENVIRONMENT
+LC_ALL, LC_MESSAGES, LANGUAGE, and LANG select English or Chinese for embedded manuals and update UI.
+ZMD_NO_UPDATE_CHECK, NO_UPDATE_NOTIFIER, or CI disable automatic update checks and post-update popups.
+COLUMNS controls headless width. Non-empty NO_COLOR disables color.
+TERM, COLORTERM, COLORFGBG, TMUX, STY, and SSH variables influence terminal protocols.
+.SH EXIT STATUS
+0 on success, 1 on read/config/runtime error, 2 on command-line usage error.
+.SH SEE ALSO
+.BR man (1),
+.BR tmux (1),
+.BR vim (1)

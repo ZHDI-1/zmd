@@ -1,0 +1,499 @@
+.\" -*- coding: utf-8 -*-
+.TH ZMD 1 "2027-01-02" "zmd" "用户命令"
+.ds AD l
+.nr HY 0
+.SH NAME
+zmd \- 在终端阅读、\:导航和审阅 Markdown 文档
+.SH SYNOPSIS
+.B zmd
+.RI [ 选项 ] " " [ +行号 " | " +/正则表达式 ]
+.RI [ 文件 " | " 目录 " | " \- ]...
+.br
+.B zmd \-\-man
+.br
+.B zmd \-\-install\-man
+.RI [ DIR ]
+.br
+.B zmd \-\-changelog
+.br
+.B zmd \-\-check\-update
+.SH DESCRIPTION
+zmd 用终端字符排版 Markdown，\:支持中英文混排、\:标题折叠、\:语法高亮、\:表格、\:公式和 Mermaid 图。
+交互模式下用 Vim 风格按键移动硬件光标。\:按 F1 查看分组帮助，\:用 j/k 滚动，\:Esc 返回，\:q 退出。
+默认保留终端原生鼠标选区，\:适用于 SSH、\:tmux 和本地终端。
+.PP
+.na
+首个路径决定打开的文档。\:目录优先打开 README，\:否则选择找到的第一篇 Markdown。
+其余路径加入本次会话的文件选择器。\:扩展名 md、\:markdown、\:mdown、\:mkd、\:mdx 按 Markdown 读取，
+其他文件按源码查看。\:常规文件上限 64 MiB。\:用单个减号读取标准输入，\:管道输入可省略减号。
+.PP
+.na
+交互启动可用 +42 定位到第 42 行，\:用 +/pattern 执行正则搜索。
+多个加号参数取最后一个。\:也可使用标题片段、\:源码行或行范围。\:已存在的同名字面路径优先。
+用双减号结束选项解析，\:以便打开以加号或减号开头的文件。
+.SH EXAMPLES
+.nf
+zmd README.md docs/FEATURES.md
+zmd docs/
+zmd +42 README.md
+zmd '+/cache|layout' docs/ARCHITECTURE.md
+zmd 'README.md#usage'
+zmd 'src/main.rs#L20-L45'
+zmd \-\-theme paper \-\-icons unicode README.md
+zmd \-\-table\-style cards \-\-card\-width 52 report.md
+git show HEAD:README.md | zmd \-\-base "$PWD" \-
+zmd \-\-width 72 README.md > read.txt
+zmd \-\-config ./reader.toml README.md
+zmd \-\-man | man \-l \-
+zmd \-\-install\-man
+zmd \-\-check\-update
+.fi
+.PP
+.na
+阅读长文时按 t，\:按两次右箭头只看 H2，\:输入关键词后按 Enter。
+在表格或图上按 zZ 居中整个块。\:用 / 查找一个词，\:按 v、\:e 选中词尾，\:再按 c 写评论。
+按 Ctrl-s 保存，\:最后按 gY 复制全部开放评论。
+.SH OPTIONS
+.SS 输入与输出
+.TP
+.B \-\-base DIR
+从标准输入阅读时，\:用 DIR 解析相对链接。
+.TP
+.B \-\-headless, \-\-plain
+向标准输出打印首个输入的纯文本并退出，\:不发送 ANSI、\:鼠标或图形协议。
+标准输出被重定向或无法打开 /dev/tty 时自动使用此模式。\:交互起始位置不裁剪输出。
+.TP
+.B \-\-width N
+输出宽度为 1 到 4096 个终端单元，\:隐含无头模式。
+未指定时依次尝试 COLUMNS、\:终端宽度和 80 列。
+.TP
+.B \-\-config PATH
+只加载指定的 TOML 文件。\:指定路径不存在、\:字段未知或值类型错误时退出并报告原因。
+.TP
+.B \-\-no\-watch
+关闭文件监视和自动重载。
+.TP
+.B \-\-no\-update\-check
+本次会话禁用后台更新检查与版本升级首屏弹窗。
+.TP
+.B \-\-code\-links MODE
+reader 在阅读器内查看源码链接，\:editor 调用编辑器。\:默认 reader。
+.TP
+.B \-\-editor COMMAND
+指定编辑器命令。\:包含参数时整体加引号，\:例如 "nvim \-f"。\:按参数拆分，\:不通过 shell 求值。
+.TP
+.B \-\-mouse, \-\-no\-mouse
+启用鼠标滚动、\:单击定位和侧栏跳转，\:或恢复原生选择。\:两者互斥。
+.SS 外观与排版
+.TP
+.B \-\-theme NAME
+覆盖本次会话的主题，\:包括文档保存的主题。\:名称见下文 theme。
+.TP
+.B \-\-icons SET
+选择 nerd、\:unicode 或 ascii。\:缺少 Nerd Font 时可选 unicode。
+ascii 只替换图标，\:不转写正文。
+.TP
+.B \-\-heading\-markers SET
+选择 square、\:rounded、\:diamond 或 circle 标题前缀。
+.TP
+.B \-\-rule\-style STYLE
+选择 tapered、\:diamond 或 dot 分隔线。
+.TP
+.B \-\-list\-spacing MODE
+选择 structural、\:source 或 wrapped 列表间距。
+.TP
+.B \-\-no\-section\-indent
+关闭标题下的阶梯缩进。
+.TP
+.B \-\-no\-section\-rule
+关闭章节上方的细分隔线。
+.TP
+.B \-\-osc66 MODE
+auto 探测终端文字缩放支持，\:on 强制开启，\:off 使用普通网格标题。
+.TP
+.B \-\-math\-glyphs MODE
+unicode 保留数学字母，\:portable 将公式内特殊数学字母转成基本字母。
+后者可避免部分字体缺字，\:也会丢失字形区别。
+.TP
+.B \-\-kitty\-math
+允许在块级公式上按 Enter 放大。\:直连本地 Kitty 时可附加图片，\:条件见下文。
+.SS 表格
+.TP
+.B \-\-table\-style MODE
+auto 按内容与宽度选择网格或卡片，\:grid 优先网格，\:cards 使用卡片。
+.TP
+.B \-\-table\-border STYLE
+网格边框为 booktabs、\:minimal 或 box。
+.TP
+.B \-\-card\-width N
+卡片最大宽度，\:20 到 4096 列。\:full 对齐使用可用宽度。
+.TP
+.B \-\-card\-align MODE
+卡片居中 center、\:靠左 left 或铺满 full。
+.TP
+.B \-\-card\-style STYLE
+卡片使用分隔线 rule 或背景色带 bands。
+.SS 帮助
+.TP
+.B \-h, \-\-help
+显示命令摘要或完整选项帮助。
+.TP
+.B \-V, \-\-version
+打印版本。
+.TP
+.B \-\-man
+单独使用，\:按当前 Unix locale（LC_ALL、\:LC_MESSAGES、\:LANGUAGE、\:LANG）\:将对应中英文手册的 UTF-8 roff 源码写到标准输出，\:不需要配置文件。
+.TP
+.B \-\-install\-man [DIR]
+单独使用，\:同时安装英文手册（DIR/man1/zmd.1）\:与中文手册（DIR/zh_CN/man1/zmd.1）。
+省略 DIR 时默认使用 $XDG_DATA_HOME/man 或 ~/.local/share/man。
+.TP
+.B \-\-changelog
+单独使用，\:按当前 Unix locale 打印内置版本更新日志并退出。
+.TP
+.B \-\-check\-update
+单独使用，\:立即查询 crates.io 最新版本、\:当前安装方式、\:升级命令与新版更新日志并退出。
+.SH KEYBOARD
+大小写有区别。\:连续字母依次输入，\:Ctrl 和 Alt 表示组合键。\:弹窗、\:选区和编辑器有独立键位。
+.SS 移动与视口
+.TP
+.B h j k l, 方向键
+左右移动一个可见字符，\:上下移动一个视觉行。\:宽字符按终端单元定位，\:宽块自动平移。
+用 zh、\:zl 手动向左、\:右平移。
+.TP
+.B 0 ^ $ g_ 以及 w W b B E ge gE
+到行首、\:首个非空白、\:行尾、\:末个非空白，\:或按单词及空白分隔的长词移动。
+花括号跳到相邻段落，\:百分号匹配括号。\:F 后接字符向前文查找，\:分号重复，\:逗号反向重复。
+.TP
+.B gg G H M L
+到文首、\:文末或当前屏幕的顶行、\:中行、\:底行。\:Home、\:End 也可到文首、\:文末。
+.TP
+.B Ctrl-d Ctrl-u Ctrl-f Ctrl-b
+向下、\:向上半页或整页。\:Space、\:PageDown、\:PageUp 翻页，\:Ctrl-e、\:Ctrl-y 滚动一行。
+.TP
+.B zt zz zb zZ
+将光标行置顶、\:居中、\:置底。\:zZ 居中整个代码、\:表格或图块，\:超高时优先显示块头，
+原光标超出视口时移到块首。\:普通段落按行居中。
+.SS 标题、\:折叠与文件
+.TP
+.B t T r
+t 打开目录，\:左右箭头在全部和精确 H1 到 H6 之间循环，\:保留过滤词。
+T 在表格上切换卡片，\:在其他位置切换侧栏。\:r 选择文件。
+选择器可输入模糊查询，\:用上下箭头或 Ctrl-p、\:Ctrl-n 移动，\:Tab 向下，\:Ctrl-u 清空，\:Enter 确认。
+.TP
+.B ]] [[ ]h [h
+跳到下一个、\:上一个同级标题，\:或下一个、\:上一个任意级别标题。
+.TP
+.B ma 'a Ctrl-o Ctrl-i
+字母 a 可替换为任一小写字母。\:分别设置和跳回书签、\:后退和前进。
+终端无法区分 Tab 与 Ctrl-i 时用 Alt-i 前进。
+.TP
+.B Tab za zc zo zC zO
+切换、\:关闭、\:打开折叠。\:大写 C、\:O 递归操作子折叠。
+标题、\:复合列表项、\:提示块、\:details、\:代码和图块可折叠。
+.TP
+.B zM zR zm zr 1 到 6
+全部关闭、\:全部展开、\:收起一级、\:展开一级，\:或按指定标题深度展开。
+.SS 搜索与链接
+.TP
+.B / ? n N * #
+正向、\:反向搜索，\:按原方向或反方向继续，\:搜索光标处单词。
+在代码等片段上 # 切换行号。\:查询无大写字母时忽略大小写。
+默认搜索显示文本，\:用 re: 或 \\v 启用正则，\:用 raw: 搜索源码。
+例如 /raw:re:^## 查找二级及更深标题。\:Esc 取消增量搜索并恢复临时展开的折叠。
+.TP
+.B f Enter K ]l [l
+显示可见链接的字母提示、\:激活当前目标、\:预览目标、\:定位后一个或前一个链接。
+脚注可预览或进入阅读。\:预览中用 j、\:k 滚动。
+.TP
+.B gf gx gl gy gb gs
+跟随路径、\:外部打开、\:列出链接、\:复制目标、\:查看反向链接、\:切换剧透内容。
+支持相对路径、\:标题锚点、\:Wiki 链接、\:脚注及源码范围。
+.SS 选择、\:复制与视图
+.TP
+.B v V o y
+按字符或按行选择，\:o 交换选区端点，\:y 复制。\:支持次数、\:词和段落移动、
+f/F/t/T 字符查找以及 iw、\:aw、\:iW、\:ip、\:引号和括号等文本对象。
+例如 yiw 复制当前单词，\:y2w 复制两个词的移动范围，\:yy 复制当前行。
+语义复制去除排版前缀与自动空格。\:表格可用 yt、\:yc 导出 TSV、\:CSV。
+.TP
+.B gc Y
+用字母提示复制代码、\:公式或图的源码。\:Y 复制当前章节的 Markdown。
+.TP
+.B Enter R W s e
+Enter 放大表格或图，\:R 打开代码原文，\:W 切换代码折行，\:s 切换公式、\:图的源码，
+e 在编辑器中定位当前源码行。\:Esc 退出子视图。\:未折行代码的右端标记表示仍可向右浏览。
+.TP
+.B A C zf zi zI z- zp zL
+切换对齐、\:主题、\:专注模式、\:Org 引导线、\:章节缩进、\:细线、\:中西文间距、\:列表间距。
+.TP
+.B zS zB zv zK
+切换表格行分隔、\:边框、\:卡片模式和卡片样式。
+.TP
+.B gU
+打开更新与变更日志弹窗，\:支持按 m 一键安装中英文 man 手册、\:y 复制升级命令、\:r 重新检查更新和 d 忽略当前远端版本提醒。
+.SH REVIEW
+普通模式按 c 评论当前行，\:或在 v、\:V 选区按 c。
+当前行已有活动评论时会重新打开它。\:清空已有评论并保存会删除它。
+标准输入的评论只在当前会话中保留，\:离开前按 gY 导出。
+文件评论保存在本机，\:不修改 Markdown。\:按 gR 展开或收起评论，\:宽屏使用右轨，\:窄屏在正文间插入卡片。
+用 ]c、\:[c 跳到相邻评论。\:重载后按引文和上下文重新定位，\:失配的评论标为 outdated。
+.PP
+.na
+按 gr 打开列表，\:Tab 轮换活动、\:全部、\:已解决。\:j、\:k 选择，\:Enter 跳转，\:e 编辑，
+x 解决或重新打开，\:X 解决所有过期评论，\:d 删除所选评论。\:按 y 或在正文按 gY 复制开放评论的 Markdown 汇总。
+.PP
+.na
+编辑器中 Enter 换行，\:Ctrl-s 或 Alt-Enter 保存，\:Ctrl-g 调用外部编辑器，\:Ctrl-x 收起提示。
+Ctrl-c 可放弃草稿。\:Shift-Tab 循环类型，\:Alt-1 至 Alt-5 依次选择普通、\:问题、\:建议、\:提问、\:细节。\:单条正文上限 5000 个字符。
+.PP
+.na
+emacs 模式下 Ctrl-a/e 到行首尾，\:Ctrl-b/f 和 Ctrl-p/n 左右上下移动，
+Alt-b/f 按词移动，\:Ctrl-k/u 剪切到行尾或行首，\:Ctrl-w 删除前一词，\:Ctrl-y 粘贴，
+Ctrl-z、\:Ctrl-r 撤销和重做，\:Esc 请求取消。
+vim 模式下 Esc 返回普通模式，\:支持 i/a/o、\:移动、\:查找、\:d/c/y、\:p/P、\:v/V、\:u 和 Ctrl-r。
+ZZ 保存，\:q 请求取消，\:ZQ 放弃。\:注意取消提示，\:以免丢失未保存的草稿。
+.SH DIAGRAMS AND MATH
+在 mermaid 围栏内写图。\:支持流程图、\:时序图、\:类图、\:状态图、\:ER 图、\:思维导图、
+Git 图及多种统计图的文本渲染。\:语法不支持或空间不足时查看源码和原因。\:示例：
+.nf
+~~~mermaid
+flowchart LR
+  A[Read] -->|parse| B[Layout]
+  B -->|retry after an error| A
+~~~
+.fi
+.PP
+.na
+在带路径信息的图上，\:将阅读光标移到连线、\:编号或节点，\:相关路径与端点会点亮。
+右侧留白足够时就近列出注释，\:窄屏在底部显示。\:K 查看完整注释，\:gD 切换动态显示与静态图例。
+此功能无需捕获鼠标。\:无头输出保留静态注释。
+.PP
+.na
+时序图标签内的分号建议写成 &#59;。\:如需将无法解析为独立语句的分号后缀保留在标签中，
+在单张图的 YAML 头内显式开启兼容模式。\:合法语句仍会分开解析。
+.nf
+~~~mermaid
+---
+zmdLooseSemicolons: true
+---
+sequenceDiagram
+  A->>B: read()&#59; parse()
+~~~
+.fi
+.PP
+.na
+行内公式用单个美元符号，\:独立公式用双美元符号。\:默认使用纯文本。
+启用 kitty_math 后，\:直连本地 Kitty、\:启用颜色并有足够空间时，\:可在文字下方显示预览。
+需要 PATH 中的 python3 在隔离模式下能导入 Matplotlib 和 Pillow。
+只解析 MathText 子集，\:不执行 TeX。\:缺少依赖、\:公式过长、\:SSH、\:tmux、\:screen 或无头模式保留文字。
+.SH CONFIGURATION
+Linux 默认读取 $XDG_CONFIG_HOME/zmd/config.toml，\:未设置时使用
+~/.config/zmd/config.toml。\:macOS 使用 ~/Library/Application Support/zmd/config.toml。
+默认文件可以不存在。\:配置采用 UTF-8 TOML，\:键名使用下划线，\:枚举值为带引号的小写字符串，
+布尔值为 true 或 false。\:命令行覆盖配置。\:交互模式可恢复文档上次保存的主题，\:显式的
+\-\-theme 优先。\:示例中的 [keys] 放在最后，\:避免后续选项被解析成键位映射。
+.PP
+.na
+.nf
+measure = 84
+alignment = "center"
+icons = "unicode"
+theme = "gruvbox-dark"
+table_style = "auto"
+card_width = 72
+code_wrap = true
+editor = "nvim"
+comment_editor_mode = "vim"
+[keys]
+"J" = "Ctrl-d"
+"U" = "Ctrl-u"
+"Q t" = "t"
+.fi
+.PP
+.na
+以下逐项给出默认值。\:整数为非负值，\:注明上下限的设置在读取时收敛到相应范围。
+.SS 正文与标题
+.TP
+.B measure = 96
+正文目标列宽，\:1 到 4096。\:宽代码、\:表格和图可以使用额外留白。
+.TP
+.B alignment = \(dqcenter\(dq
+center 居中，\:left 靠左，\:full 使用两侧边距之间的全部空间。
+.TP
+.B org_indent = false
+显示 Org 风格的层级引导线。\:开启时优先于无引导线的阶梯缩进。
+.TP
+.B section_indent = true
+随标题层级缩进正文，\:窄屏自动限制深度。
+.TP
+.B section_rule = true
+显示章节上方的细分隔线。
+.TP
+.B indent_width = 2
+每级缩进所占列数，\:1 到 16。
+.TP
+.B list_spacing = \(dqstructural\(dq
+structural 区分简单项和含子块的复合项，\:source 跟随源码空行，
+wrapped 也考虑折成多行的项目。
+.TP
+.B rule_style = \(dqtapered\(dq
+水平分隔线可用 tapered、\:diamond、\:dot。
+.TP
+.B heading_markers = \(dqsquare\(dq
+标题标记可用 square、\:rounded、\:diamond、\:circle。\:深层标题使用较小的标记。
+.TP
+.B pangu = true
+中西文之间自动加入显示间距，\:复制原文时不带这些空格。
+.TP
+.B scrolloff = 5
+滚动时尽量在光标上下保留的行数，\:受视口高度限制。
+.TP
+.B frontmatter = \(dqopen\(dq
+文首元数据可用 open 展开、\:closed 折叠或 hidden 隐藏。
+.SS 终端、\:字体与主题
+.TP
+.B icons = \(dqnerd\(dq
+nerd 使用 Nerd Font，\:unicode 使用普通 Unicode 符号，\:ascii 使用基本字符图标。
+.TP
+.B theme = \(dqauto\(dq
+auto 根据终端选择。\:也可用 gruvbox-light、\:gruvbox-dark、\:catppuccin-latte、
+catppuccin-mocha、\:one-light、\:github-light、\:paper、\:sepia、\:terminal。
+.TP
+.B mouse_capture = false
+启用后将鼠标事件交给阅读器，\:可能影响终端原生拖选。
+.TP
+.B osc66 = \(dqauto\(dq
+标题文字缩放可用 auto、\:on、\:off。\:终端显示异常时选 off。
+.TP
+.B osc66_levels = 6
+允许缩放的最深标题级别，\:0 到 6。\:0 不缩放任何级别。
+.TP
+.B osc8 = true
+为受支持的链接输出 OSC 8 超链接。\:SSH 下省略本地文件链接的终端跳转序列。
+.TP
+.B probe_timeout_ms = 300
+启动时等待终端能力探测的毫秒数，\:20 到 3000。
+.TP
+.B math_glyphs = \(dqunicode\(dq
+unicode 保留数学字形，\:portable 简化数学字母。\:只作用于成功解析的公式。
+.TP
+.B kitty_math = false
+允许放大公式时附加 Kitty 图形预览，\:见 DIAGRAMS AND MATH。
+.SS 代码与表格
+.TP
+.B code_width = \(dqmeasure\(dq
+measure 优先使用正文宽度，\:full 允许使用整个窗格。
+.TP
+.B code_wrap = false
+折行显示长代码。\:关闭时可横向平移。
+.TP
+.B line_numbers = false
+显示代码行号。
+.TP
+.B highlight_line_limit = 2048
+语法高亮的单行字节上限。\:超长行保留文本并重置高亮状态，\:0 关闭常规语法高亮。
+.TP
+.B tab_width = 4
+制表位宽度，\:1 到 16 列。
+.TP
+.B table_style = \(dqauto\(dq
+auto 自动选择，\:grid 优先网格，\:cards 显示字段卡片。
+.TP
+.B table_border = \(dqbooktabs\(dq
+booktabs 使用表头与上下横线，\:minimal 简化边框，\:box 绘制方框。
+.TP
+.B table_row_sep = \(dqadaptive\(dq
+adaptive 按行内容选择分隔，\:always 每行分隔，\:header-only 只分隔表头。
+.TP
+.B max_table_width = 240
+表格可用宽度上限，\:1 到 4096 列，\:仍受实际窗格限制。
+.TP
+.B zebra = true
+交替使用表格行背景色。
+.TP
+.B card_width = 88
+卡片最大列宽，\:20 到 4096。
+.TP
+.B card_align = \(dqcenter\(dq
+center 居中，\:left 靠左，\:full 使用可用宽度。
+.TP
+.B card_style = \(dqrule\(dq
+rule 用线分隔卡片，\:bands 使用色带。
+.SS Markdown 扩展
+以下开关可能改变原有标记的含义，\:默认均关闭。
+.TP
+.B subscript = false
+启用单波浪号下标，\:例如 H~2~O。
+.TP
+.B superscript = false
+启用脱字符上标，\:例如 x^2^。
+.TP
+.B underline = false
+将双下划线标记解释为下划线。
+.TP
+.B smart_punctuation = false
+启用智能引号、\:破折号和省略号等排版替换。
+.TP
+.B wikilinks_title_before_pipe = false
+开启后按 [[标题|目标]] 解释 Wiki 链接，\:默认顺序为 [[目标|标题]]。
+.TP
+.B greentext = false
+启用 greentext 引用规则，\:区分带空格的引用和紧接文本的大于号。
+.SS 编辑、\:审阅与集成
+.TP
+.B code_links = \(dqreader\(dq
+reader 内置查看源码，\:editor 交给编辑器。
+.TP
+.B editor
+默认未设置。\:字符串命令，\:例如 "nvim"。\:未配置时依次使用 VISUAL、\:EDITOR、\:vi。
+自动处理常见编辑器的文件与行号参数，\:包括 Vim、\:Neovim、\:Helix、\:Zed 和 VS Code。
+.TP
+.B live_reload = true
+监视磁盘变更并尝试保留阅读位置。\:正在编辑评论等情形会延后重载。
+.TP
+.B comment_editor_mode = \(dqemacs\(dq
+内置评论编辑器可用 emacs 或 vim。\:此设置不改变正文的导航方式。
+.TP
+.B check_updates = \(dqauto\(dq
+auto 在交互模式后台异步检查 crates.io 新版本并按 24 小时缓存节流，\:off 禁用自动更新检查与升级首屏弹窗。
+.TP
+.B keys = {}
+自定义按键表，\:默认空。\:左侧按空格分隔连续输入，\:右侧可写紧凑字符序列或空格分隔的键名。
+例如 "J" = "3" 折叠到三级。\:精确匹配优先，\:前缀会等待后续输入，
+不要将常用单键同时用作前缀。\:映射结果不递归展开。
+搜索与筛选输入、\:评论编辑、\:审阅列表及字母提示直接处理原始键。
+.TP
+.B tmux_hook = []
+在 tmux 内打开源码链接时，\:可指定编辑器跳转命令数组。\:首项为程序，\:后续参数可使用
+{file}、\:{line}、\:{end_line}、\:{pane}。\:不会经 shell 展开。\:命令非零退出会报告失败。
+例如在 [keys] 之前写入以下配置，\:程序需自行提供：
+.nf
+tmux_hook = [
+  "open-in-pane", "{pane}", "{file}",
+  "{line}", "{end_line}"
+]
+.fi
+.SH FILES
+.TP
+.I $XDG_STATE_HOME/zmd/docs/xx/hash/
+按文档路径散列分片，\:xx 为散列的前两位。\:未设置 XDG_STATE_HOME 时使用
+~/.local/state。\:position.json 保存进度、\:折叠与书签，\:reviews.json 保存评论和引文。
+多个进程的修改不会自动合并，\:请避免同时修改同一文件的评论。\:审阅数据可能包含原文，\:请按文档的保密要求管理。
+.TP
+.I $XDG_STATE_HOME/zmd/update.json
+保存已查看版本、\:忽略版本、\:上次检查时间与远端更新摘要缓存。
+.SH ENVIRONMENT
+LC_ALL、\:LC_MESSAGES、\:LANGUAGE 和 LANG 决定内置手册与更新界面的中英文语言。
+ZMD_NO_UPDATE_CHECK、\:NO_UPDATE_NOTIFIER 或 CI 禁用自动更新检查与升级首屏弹窗。
+COLUMNS 为纯文本输出提供列数。\:非空 NO_COLOR 禁用颜色。
+TERM、\:COLORTERM 和 COLORFGBG 参与终端能力和配色判断。
+TMUX、\:STY 和 SSH 相关环境变量影响终端协议。
+剪贴板可使用 OSC 52，\:实际写入依赖终端权限和复用器支持。
+本地复制还可使用 pbcopy、\:wl-copy、\:xclip 或 xsel。
+.SH EXIT STATUS
+0 表示成功，\:1 表示读取、\:配置或运行错误，\:2 表示命令行用法错误。
+.SH SEE ALSO
+.BR man (1),
+.BR tmux (1),
+.BR vim (1)

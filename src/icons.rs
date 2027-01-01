@@ -103,6 +103,7 @@ pub enum ChromeKind {
     Disambiguate,
     Review,
     CommentEdit,
+    Update,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +161,7 @@ pub struct ChromeIcons {
     pub disambiguate: Cow<'static, str>,
     pub review: Cow<'static, str>,
     pub comment_edit: Cow<'static, str>,
+    pub update: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -454,6 +456,7 @@ pub struct IconOverrides {
     pub media_image: Option<String>,
     pub media_embed: Option<String>,
     pub code_wrap: Option<String>,
+    pub code_overflow: Option<String>,
     pub rule_diamond: Option<String>,
     pub rule_dot: Option<String>,
     pub scrollbar_hit: Option<String>,
@@ -483,6 +486,7 @@ pub struct IconSet {
     pub headers: HeaderIcons,
     pub chrome: ChromeIcons,
     pub code_wrap: Cow<'static, str>,
+    pub code_overflow: Cow<'static, str>,
     pub rule_diamond: Cow<'static, str>,
     pub rule_dot: Cow<'static, str>,
     pub scrollbar_hit: Cow<'static, str>,
@@ -576,8 +580,10 @@ impl IconSet {
                 disambiguate: Cow::Borrowed("󰌹"),
                 review: Cow::Borrowed("󰆉"),
                 comment_edit: Cow::Borrowed("󱋄"),
+                update: Cow::Borrowed("󰚰"),
             },
             code_wrap: Cow::Borrowed("󰘍"),
+            code_overflow: Cow::Borrowed("›"),
             rule_diamond: Cow::Borrowed("󰜌"),
             rule_dot: Cow::Borrowed("·"),
             scrollbar_hit: Cow::Borrowed("▪"),
@@ -611,9 +617,9 @@ impl IconSet {
         Self {
             style: Icons::Unicode,
             fold: FoldIcons {
-                collapsed: Cow::Borrowed("▶"),
+                collapsed: Cow::Borrowed("▸"),
                 expanded: Cow::Borrowed("▾"),
-                sidebar_folded: Cow::Borrowed("▹"),
+                sidebar_folded: Cow::Borrowed("▸"),
             },
             selected_rail: Cow::Borrowed("▎"),
             headings: heading_preset(HeadingMarkers::default(), Icons::Unicode),
@@ -652,19 +658,21 @@ impl IconSet {
                 frontmatter: Cow::Borrowed(""),
             },
             chrome: ChromeIcons {
-                outline: Cow::Borrowed(""),
-                files: Cow::Borrowed(""),
-                links: Cow::Borrowed(""),
-                backlinks: Cow::Borrowed(""),
-                search: Cow::Borrowed(""),
-                help: Cow::Borrowed(""),
-                footnote: Cow::Borrowed(""),
-                spoiler: Cow::Borrowed(""),
-                disambiguate: Cow::Borrowed(""),
+                outline: Cow::Borrowed("≡"),
+                files: Cow::Borrowed("→"),
+                links: Cow::Borrowed("↗"),
+                backlinks: Cow::Borrowed("↩"),
+                search: Cow::Borrowed("/"),
+                help: Cow::Borrowed("?"),
+                footnote: Cow::Borrowed("§"),
+                spoiler: Cow::Borrowed("…"),
+                disambiguate: Cow::Borrowed("↔"),
                 review: Cow::Borrowed("◈"),
                 comment_edit: Cow::Borrowed("◈"),
+                update: Cow::Borrowed("↑"),
             },
             code_wrap: Cow::Borrowed("↪"),
+            code_overflow: Cow::Borrowed("›"),
             rule_diamond: Cow::Borrowed("◇"),
             rule_dot: Cow::Borrowed("·"),
             scrollbar_hit: Cow::Borrowed("▪"),
@@ -750,8 +758,10 @@ impl IconSet {
                 disambiguate: Cow::Borrowed(""),
                 review: Cow::Borrowed("*"),
                 comment_edit: Cow::Borrowed(">"),
+                update: Cow::Borrowed("*"),
             },
             code_wrap: Cow::Borrowed(">"),
+            code_overflow: Cow::Borrowed(">"),
             rule_diamond: Cow::Borrowed("*"),
             rule_dot: Cow::Borrowed("."),
             scrollbar_hit: Cow::Borrowed("*"),
@@ -803,6 +813,7 @@ impl IconSet {
         apply_slot(&mut self.media.image, overrides.media_image.as_deref());
         apply_slot(&mut self.media.embed, overrides.media_embed.as_deref());
         apply_slot(&mut self.code_wrap, overrides.code_wrap.as_deref());
+        apply_single_cell_slot(&mut self.code_overflow, overrides.code_overflow.as_deref());
         apply_slot(&mut self.rule_diamond, overrides.rule_diamond.as_deref());
         apply_slot(&mut self.rule_dot, overrides.rule_dot.as_deref());
         apply_single_cell_slot(&mut self.scrollbar_hit, overrides.scrollbar_hit.as_deref());
@@ -1041,6 +1052,7 @@ impl IconSet {
             ChromeKind::Disambiguate => self.chrome.disambiguate.as_ref(),
             ChromeKind::Review => self.chrome.review.as_ref(),
             ChromeKind::CommentEdit => self.chrome.comment_edit.as_ref(),
+            ChromeKind::Update => self.chrome.update.as_ref(),
         }
     }
 
@@ -1078,8 +1090,8 @@ fn heading_preset(preset: HeadingMarkers, style: Icons) -> [Cow<'static, str>; 6
         Cow::Borrowed("▎"),
         Cow::Borrowed(h3),
         Cow::Borrowed(h4),
-        Cow::Borrowed("·"),
-        Cow::Borrowed("·"),
+        Cow::Borrowed("▪"),
+        Cow::Borrowed("▫"),
     ]
 }
 
@@ -1162,6 +1174,7 @@ mod tests {
                 ("chrome.disambiguate", &icons.chrome.disambiguate),
                 ("chrome.review", &icons.chrome.review),
                 ("chrome.comment_edit", &icons.chrome.comment_edit),
+                ("chrome.update", &icons.chrome.update),
                 ("review.comment", &icons.review.comment),
                 ("review.edit", &icons.review.edit),
                 ("review.outdated", &icons.review.outdated),
@@ -1224,10 +1237,34 @@ mod tests {
     }
 
     #[test]
+    fn deep_headings_and_unicode_chrome_are_distinct_single_cells() {
+        for style in [Icons::Nerd, Icons::Unicode] {
+            for preset in [HeadingMarkers::Square, HeadingMarkers::Rounded, HeadingMarkers::Diamond, HeadingMarkers::Circle] {
+                let icons = IconSet::builtin(style, preset);
+                assert_eq!(icons.headings[4], "▪");
+                assert_eq!(icons.headings[5], "▫");
+            }
+        }
+        let mut icons = IconSet::unicode();
+        for kind in [ChromeKind::Outline, ChromeKind::Files, ChromeKind::Links,
+            ChromeKind::Backlinks, ChromeKind::Search, ChromeKind::Help,
+            ChromeKind::Footnote, ChromeKind::Spoiler, ChromeKind::Disambiguate,
+            ChromeKind::Update] {
+            assert_eq!(text::width(icons.chrome(kind)), 1);
+        }
+        icons.apply_overrides(&IconOverrides {
+            code_overflow: Some("界".into()),
+            ..IconOverrides::default()
+        });
+        assert_eq!(icons.code_overflow, "›");
+    }
+
+    #[test]
     fn structural_single_cell_slots_are_strictly_width_one_across_all_presets() {
         for style in [Icons::Nerd, Icons::Unicode, Icons::Ascii] {
             let icons = IconSet::builtin(style, HeadingMarkers::default());
-            let slots: [(&str, &str); 30] = [
+            let slots: [(&str, &str); 31] = [
+                ("code_overflow", &icons.code_overflow),
                 ("box_chars.top_left", &icons.box_chars.top_left),
                 ("box_chars.top_right", &icons.box_chars.top_right),
                 ("box_chars.bottom_left", &icons.box_chars.bottom_left),

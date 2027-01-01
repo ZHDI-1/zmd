@@ -12,6 +12,7 @@ macro_rules! choices {
 }
 
 choices!(Osc66, Auto, On, Off);
+choices!(MathGlyphs, Unicode, Portable);
 choices!(Alignment, Center, Left, Full);
 choices!(Separators, Adaptive, Always, HeaderOnly);
 choices!(TableStyle, Auto, Grid, Cards);
@@ -25,6 +26,7 @@ choices!(Icons, Nerd, Unicode, Ascii);
 choices!(CodeWidth, Measure, Full);
 choices!(CodeLinks, Reader, Editor);
 choices!(CommentEditorMode, Emacs, Vim);
+choices!(CheckUpdates, Auto, Off);
 choices!(
     Theme,
     Auto,
@@ -39,7 +41,7 @@ choices!(
     Terminal
 );
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub measure: usize,
@@ -54,6 +56,8 @@ pub struct Config {
     pub pangu: bool,
     pub mouse_capture: bool,
     pub scrolloff: usize,
+    pub math_glyphs: MathGlyphs,
+    pub kitty_math: bool,
     pub osc66: Osc66,
     pub osc66_levels: u8,
     pub osc8: bool,
@@ -84,6 +88,7 @@ pub struct Config {
     pub live_reload: bool,
     pub theme: Theme,
     pub comment_editor_mode: CommentEditorMode,
+    pub check_updates: CheckUpdates,
     pub keys: BTreeMap<String, String>,
     pub tmux_hook: Vec<String>,
 }
@@ -103,6 +108,8 @@ impl Default for Config {
             pangu: true,
             mouse_capture: false,
             scrolloff: 5,
+            math_glyphs: MathGlyphs::Unicode,
+            kitty_math: false,
             osc66: Osc66::Auto,
             osc66_levels: 6,
             osc8: true,
@@ -133,6 +140,7 @@ impl Default for Config {
             live_reload: true,
             theme: Theme::Auto,
             comment_editor_mode: CommentEditorMode::Emacs,
+            check_updates: CheckUpdates::Auto,
             keys: BTreeMap::new(),
             tmux_hook: Vec::new(),
         }
