@@ -1,5 +1,7 @@
 # `zmd` 核心数据结构关系与真实场景状态推演
 
+> 本文记录重构前的实现与设计动机。当前模块、缓存边界和显示行模型见 [架构入口](ARCHITECTURE.md)。旧行号仅用于定位历史版本。
+
 > **定位**：面向零排版引擎背景的实战参考文档。结合 `zmd` (`v0.1.1`) 真实 Rust 结构体字段，用 **6 个日常真实场景** 还原“数据在内存里长什么样、互相用什么键连起来、用户按键后状态如何变化”。
 > 配合总览文档 [`docs/LAYOUT_ENGINE_OVERVIEW.md`](LAYOUT_ENGINE_OVERVIEW.md) 阅读效果最佳。
 
@@ -130,7 +132,7 @@ flowchart TD
 ```
 
 #### ① 层 1（`Document` 里的 `Block`）
-`comrak` 解析完，源码第 12 行变成 1 个 `Block`（[document.rs:221](file:///Users/zhdi/dev/zmd/src/document.rs#L221)）：
+`comrak` 解析完，源码第 12 行变成 1 个 `Block`（[document.rs:221](../src/document.rs#L221)）：
 ```text
 doc.blocks[5] = Block {
     source: 12,
@@ -148,7 +150,7 @@ doc.blocks[5] = Block {
 }
 ```
 
-#### ② 文本塑形（`text::glyphs()`，[text.rs:357](file:///Users/zhdi/dev/zmd/src/text.rs#L357)）
+#### ② 文本塑形（`text::glyphs()`，[text.rs:357](../src/text.rs#L357)）
 开启中英文盘古空格（`pangu = true`）后，拆出 11 个 `Glyph` 并同步构建一份规范逻辑串 `logical_text = "安装zmd请看文档。"`（注意逻辑串里**没有**盘古空格）：
 
 ```text
@@ -167,7 +169,7 @@ doc.blocks[5] = Block {
 11   "。"      2     Text          Some(21..24)     None
 ```
 > **细节亮点**：
-> - `GlyphText` 内部用 `[u8; 15]` 内联存储（[text.rs:95](file:///Users/zhdi/dev/zmd/src/text.rs#L95)），中英文单字和常见 emoji **零堆分配**。
+> - `GlyphText` 内部用 `[u8; 15]` 内联存储（[text.rs:95](../src/text.rs#L95)），中英文单字和常见 emoji **零堆分配**。
 > - 普通字素的 `metadata` 是 `None`，只有带链接/剧透的字素（索引 9、10）才共享同一个 `Arc<GlyphMetadata>`，极大压低大文档内存占用。
 
 #### ③ 折行落盘成层 2（`text::wrap(glyphs, 16)` → `Vec<Line>`）
@@ -228,7 +230,7 @@ Block 3 ("第二点"):
   list_path:      [(1, 1)]              // 列表 #1，第 1 项
 ```
 
-#### ② `Layout::context()` 产出的 `LineContext`（[layout/mod.rs:845-1115](file:///Users/zhdi/dev/zmd/src/layout/mod.rs#L845-L1115)）
+#### ② `Layout::context()` 产出的 `LineContext`（[layout/mod.rs:845-1115](../src/layout/mod.rs#L845-L1115)）
 排到 Block 1 时，`LineContext` 同时建好首行前缀、续行前缀，并记下每个**容器前缀在 `prefix` 数组里的截断下标 `container_ends`**：
 ```text
 LineContext (for Block 1):
@@ -239,7 +241,7 @@ LineContext (for Block 1):
   surface:         Some(Surface::Callout(1))
 ```
 
-#### ③ 块间空行 & `apply_list_spacing()` 后处理（[layout/mod.rs:603-774](file:///Users/zhdi/dev/zmd/src/layout/mod.rs#L603-L774)）
+#### ③ 块间空行 & `apply_list_spacing()` 后处理（[layout/mod.rs:603-774](../src/layout/mod.rs#L603-L774)）
 1. Block 2（属于 `(1, 0)`）之后接 Block 3（属于 `(1, 1)`）。
 2. `apply_list_spacing` 扫描发现 `(1, 0)` 包含 **2 个不同的 `BlockId`**（Block 1 和 Block 2），判定为**复合列表项**，在 Block 2 和 Block 3 之间自动插入 1 条空行。
 3. 对比两者的 `container_path`：`[10]` 与 `[10]` 有 `shared = 1` 个共享容器。
@@ -267,12 +269,12 @@ LineContext (for Block 1):
      - 遇到 `Block 1..9`（`owner = Some(0)` 或 `Some(1)`）：因为 `unavailable[owner] == true`，**直接跳过**！
    - **现状瓶颈就在这里**：哪怕只折了最后 1 章，前面完全没动过的 `Block 0..N` 全部被重排了一遍。
 
-#### ② 折叠状态下按 `/` 搜索 `"foobar"`（[app/search.rs:14-81](file:///Users/zhdi/dev/zmd/src/app/search.rs#L14-L81)）
+#### ② 折叠状态下按 `/` 搜索 `"foobar"`（[app/search.rs:14-81](../src/app/search.rs#L14-L81)）
 用户想搜出藏在折叠里的 `"foobar"`，但 `app.lines` 里根本没有 `Block 7`！看看 `Prompt` 和 `search::Query` 怎么解决这个难题：
 1. `App.overlay = Some(Overlay::Prompt(prompt))`。
 2. `prompt.expanded_search_lines` 检测到当前有折叠关闭，**临时再跑一遍全展开（`FoldState::default()`）的 `layout::build()`**，缓存一整份完整 `Vec<Line>`。
 3. **关键难题**：全展开版 `Line` 的全局行号 `row` 和全局段落号 `CopyLine::Text.logical` 都和当前可见的 `app.lines` 不一样！怎么把命中的位置映射回可见行？
-4. 答案是 **`search::Unit`**（[app/search.rs:14](file:///Users/zhdi/dev/zmd/src/app/search.rs#L14)）：
+4. 答案是 **`search::Unit`**（[app/search.rs:14](../src/app/search.rs#L14)）：
    ```rust
    struct Unit {
        block: Option<usize>, // BlockId（永远稳定！）
@@ -289,7 +291,7 @@ LineContext (for Block 1):
 
 **用户输入**：一张 5 列宽表格（`Block 12`，`Kind::Table(table)`），包含 `ID`（纯数字）、`状态`（短标签）和 3 列长说明文字。
 
-#### ① 列分类与决策（[layout/table.rs:11-86](file:///Users/zhdi/dev/zmd/src/layout/table.rs#L11-L86)）
+#### ① 列分类与决策（[layout/table.rs:11-86](../src/layout/table.rs#L11-L86)）
 `table::analyze()` 给每列生成一个 `Column` 摘要：
 ```text
 col 0 ("ID"):    Column { class: Numeric,    natural: 4,  minimum: 4,  min_glyph: 4  }
@@ -318,7 +320,7 @@ line.copy = CopyLine::Table { id: 12, row: 3 }
 
 假设用户在第 47 行（`app.lines[62]`，属于 `section = Some(2)`）按 `c` 打开评论编辑器。
 
-#### ① 持久化数据与运行时定位（[review.rs:73-103](file:///Users/zhdi/dev/zmd/src/review.rs#L73-L103)、[app/review.rs:144-174](file:///Users/zhdi/dev/zmd/src/app/review.rs#L144-L174)）
+#### ① 持久化数据与运行时定位（[review.rs:73-103](../src/review.rs#L73-L103)、[app/review.rs:144-174](../src/app/review.rs#L144-L174)）
 磁盘 `docs/<xx>/<sha256>/reviews.json` 加载进 `app.reviews: Vec<ReviewComment>`：
 ```text
 ReviewComment {
@@ -359,14 +361,14 @@ ReviewComment {
 ### 场景 6：跨空行移动光标（`j/k`）、热重载与位置持久化
 
 #### ① 为什么按 `j` 经过空行时光标不会猛跳回最左边？
-看 `Line.cursor_x: Option<usize>`（[layout/mod.rs:634-688](file:///Users/zhdi/dev/zmd/src/layout/mod.rs#L634-L688)）：
+看 `Line.cursor_x: Option<usize>`（[layout/mod.rs:634-688](../src/layout/mod.rs#L634-L688)）：
 - `layout::build()` 结束后，后处理 `assign_blank_cursors()` 对 `Vec<Line>` 做一次正扫 + 一次反扫，算出每个空行上方最近正文列 `prev_cols[i]` 和下方最近正文列 `next_cols[i]`。
 - 取 `prev.min(next)` 写入该空行的 `cursor_x`（例如列表里两个缩进 14 格的段落中间的空行，`cursor_x = Some(14)`）。
 - `ui::marker()` 画光标槽时，正文行看 `line.x`，空行看 `line.cursor_x`，所以视觉上光标垂直平滑下落，不会左右抖动。
 
 #### ② 为什么关闭再打开文件 / 改了窗口宽度，光标还能停在同一个字上？
 `Cursor { row: 62, col: 8 }` 绑定的是**当前窗口宽度**，一旦把终端从 120 列缩到 80 列，原本第 62 行可能变成第 95 行。
-所以 `App` 用两套结构区分“瞬时位置”与“可恢复位置”（[app/mod.rs:108-130](file:///Users/zhdi/dev/zmd/src/app/mod.rs#L108-L130)）：
+所以 `App` 用两套结构区分“瞬时位置”与“可恢复位置”（[app/mod.rs:108-130](../src/app/mod.rs#L108-L130)）：
 - **瞬时态**：`Cursor { row, col }` + `top: usize`（每帧用，极快）。
 - **稳定锚点（`Location` / `Position`）**：
   ```text

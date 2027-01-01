@@ -1,6 +1,6 @@
 # RFC: Document Review & Inline Commenting for AI Agent Workflows
 
-- **Status**: Approved & Implementing (已确认，实施中)
+- **Status**: 已实施核心流程，§8 为预留扩展
 - **Target**: `zmd` (pure-text SSH + tmux terminal Markdown reader)
 - **Scope**:
   1. 文档审阅与精准划词评论（优先“阅读 + 一键复制给 AI Agent”）
@@ -26,7 +26,7 @@
 
 ## 2. 用户交互与零冲突键位设计
 
-> 键位决议：Normal 模式原先绑定的 `c`（代码复制提示）使用频率较低，直接释放给评论功能（无需引入 leader key），代码复制提示移至 `gy`。
+> 键位决议：Normal 模式原先绑定的 `c`（代码复制提示）使用频率较低，直接释放给评论功能（无需引入 leader key），代码复制提示移至 `gc`。保留 `gy` 复制链接、`zr` 减少折叠，使用 `gR` 切换评论卡片。
 
 ### 2.1 阅读与审阅键位（Normal / Visual 模式）
 
@@ -37,8 +37,8 @@
 | **Normal** | `gr` | 打开**审阅评论总览 Picker** | 查看/过滤/跳转/解决/删除/导出全部评论 |
 | **Normal** | `gY` | **一键复制**全部未解决（`open`）评论为结构化 Markdown | 走 OSC 52 / 系统剪贴板，状态栏提示条数 |
 | **Normal** | `]c` / `[c` | 跳转到下一条 / 上一条评论（跳过 `resolved`） | 与 `]h`/`[h` 标题跳转对称 |
-| **Normal** | `zr` | 切换行内评论卡片全局展开 / 折叠 | 不想干扰纯净阅读时一键收起 |
-| **Normal** | `gy` | 原代码/图表复制提示（Copy Hints） | 从原 `c` 迁出 |
+| **Normal** | `gR` | 切换行内评论卡片全局展开 / 折叠 | 不想干扰纯净阅读时一键收起 |
+| **Normal** | `gc` | 原代码/图表复制提示（Copy Hints） | 从原 `c` 迁出 |
 | **Visual** (`v`/`V`) | `D`（*RFC 预留*） | 一键标记选区为 `[delete]` 快捷批注（免输入正文） | 后续扩展，见 §8 |
 
 ### 2.2 评论总览 Picker（`gr`）内键位
@@ -94,6 +94,8 @@ pub struct CommentAnchor {
     pub byte_range: Option<(usize, usize)>,
     /// 被选中的原文摘录（截断上限 600 chars，用于抗漂移重定位与导出引用）
     pub quote: String,
+    #[serde(default)]
+    pub selection: bool, // 是否来自正文选区，旧状态默认 false
     /// 选区前/后各最多 48 chars 的上下文（用于同一段出现重复词时消歧）
     pub prefix_ctx: String,
     pub suffix_ctx: String,
@@ -132,7 +134,7 @@ AI 修订文档后行号经常整体偏移。每次 `Document` 重建时，对�
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Open: 用户创建评论 (v+c / gc)
+    [*] --> Open: 用户创建评论 (v+c / c)
     Open --> Outdated: LiveReload/重开检测到 quote 原文已变更 (自动)
     Outdated --> Open: 文档回滚/撤销后原文恢复匹配 (自动)
     Open --> Resolved: 用户手动标记解决 (x)
@@ -191,7 +193,7 @@ stateDiagram-v2
 | | `Enter` / `Ctrl-j` | 插入换行 |
 | | `Esc` | 取消并关闭（未修改直接关；已修改按两次 `Esc` 或 `Ctrl-c` 丢弃） |
 | | `Ctrl-g` | **逃生舱**：将当前草稿交给 `$EDITOR` 编辑，保存退出后自动回填 |
-| | `Alt-1`..`Alt-5` / `Ctrl-t`? | 切换评论类型标签（`Comment`/`Issue`/`Suggestion`/`Question`/`Nit`）*(注：`Ctrl-t` 留给 Emacs 交换字符，切标签改用 `Alt-1..5` 或 `Tab` 焦点切换)* |
+| | `Alt-1`..`Alt-5` / `Shift-Tab` | 切换评论类型标签（`Comment`/`Issue`/`Suggestion`/`Question`/`Nit`） |
 | **字符 / 行移动** | `Ctrl-f` / `Right` | 向右移动一个 grapheme（行尾跨到下一行首） |
 | | `Ctrl-b` / `Left` | 向左移动一个 grapheme（行首跨到上一行尾） |
 | | `Ctrl-n` / `Down` | 向下移动一行（保留 `preferred_col`） |
@@ -272,7 +274,7 @@ stateDiagram-v2
    - 有评论的行在左侧 gutter 显示评论徽标（多条时标计数）；
    - 字符级划选评论对应的原文使用柔和背景高亮（复用 `Surface::Highlight` 或独立评论高亮 token，保持 WCAG ≥ 4.5:1）。
 3. **行内评论卡片（Inline Thread）**：
-   - 在锚定段落/行下方渲染轻量缩进卡片（左竖轨 `▎` + `[kind] status` 顶栏 + 折行评论正文），不干扰代码复制与 `y` yank 语义；支持 `zr` 全局折叠为单行摘要或隐藏。
+   - 在锚定段落/行下方渲染轻量缩进卡片（左竖轨 `▎` + `[kind] status` 顶栏 + 折行评论正文），不干扰代码复制与 `y` yank 语义；支持 `gR` 全局折叠为单行摘要或隐藏。
 4. **评论编辑浮层（极简克制原则）**：
    - 标题栏只用审阅图标（如 `󱋄`）+ 行号（如 `L42`）+ 非默认标签，不写冗长的 `"Comment"` 文字；
    - 不展示 Emacs/Vim 快捷键列表；
@@ -325,14 +327,14 @@ stateDiagram-v2
 | **已有代码复用** | `src/navigation.rs` 已有 `document_key(path)` = SHA-256 | 需重新实现编解码 |
 | **人类可读性** | 文件名不可直读，但可在 JSON 顶层存 `"path": "/abs/path.md"` 字段，`rg` 一搜即得 | 目录名可直接看出路径，但长路径很乱 |
 
-**推荐目录布局**（位于 `$XDG_STATE_HOME/zmd/`，默认 `~/.local/state/zmd/`）：
+**实际目录布局**（位于 `$XDG_STATE_HOME/zmd/`，默认 `~/.local/state/zmd/`）：
 
 ```text
 ~/.local/state/zmd/
 ├── docs/
 │   └── <sha256[0..2]>/
 │       └── <sha256>/
-│           ├── position.json   # 仅该文档的 Position（含 path 供排错）
+│           ├── position.json   # 仅该文档的 Position
 │           ├── reviews.json    # 仅该文档的 Vec<ReviewComment>（无评论时不创建）
 │           └── .lock           # 单文档粒度的 flock，消除全局锁竞争
 └── positions.json.migrated     # 旧文件迁移后重命名备份（后续版本删除迁移逻辑）
@@ -343,37 +345,17 @@ stateDiagram-v2
 - `position.json` 与 `reviews.json` 拆开，普通阅读不触发评论文件 I/O，评论读写不影响位置记录；
 - 多开 `zmd` 实例阅读不同文档时锁完全隔离，零阻塞。
 
-### 7.2 轻量旧 `positions.json` 一次性迁移 Snippet（后续版本可删）
+### 7.2 旧位置文件迁移与异常恢复
 
-放在 `src/navigation.rs` 初始化 `StateStore` 时调用一次，代码极短、幂等、失败不影响正常启动：
+[Positions::migrate_legacy](../src/navigation.rs) 在打开状态目录时读取旧文件。每个分片先取得文档锁，再检查目标是否存在，避免覆盖其他窗口刚写入的位置。全部成功后将源文件改名为 `positions.json.migrated`。若某个分片不可写，下次启动重试，已经成功的分片保持原样。
 
-```rust
-/// Temporary one-shot migration from legacy single-file `positions.json`
-/// to per-document `docs/<xx>/<sha256>/position.json`. Remove in a future release.
-fn migrate_legacy_positions(state_dir: &Path) {
-    let legacy = state_dir.join("positions.json");
-    let Ok(bytes) = read_regular_bytes(&legacy, MAX_DOCUMENT_BYTES) else {
-        return;
-    };
-    let Ok(map) = serde_json::from_slice::<HashMap<String, Position>>(&bytes) else {
-        return;
-    };
-    for (key, pos) in map {
-        if key.len() < 4 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let doc_dir = state_dir.join("docs").join(&key[..2]).join(&key);
-        let target = doc_dir.join("position.json");
-        if target.exists() {
-            continue; // 新分片已存在则不覆盖
-        }
-        if fs::create_dir_all(&doc_dir).is_ok() {
-            let _ = write_atomic(&target, &doc_dir, |file| serde_json::to_writer(file, &pos));
-        }
-    }
-    let _ = fs::remove_file(&legacy);
-}
-```
+损坏的 JSON 首次修复前备份为同名 `.corrupt` 文件。位置和评论独立原子写入，删除最后一条评论会移除 `reviews.json`。单文档锁保护写入，不提供跨进程同时编辑同一份评论列表的内容合并。
+
+### 7.3 当前验证入口
+
+- [锚定与导出](../src/review.rs) 覆盖跨多行空白、富文本选区、过期恢复以及旧分片反序列化。正文在逻辑文本中匹配，按源行定位，展开卡片时只高亮未过期选区。跨不同逻辑块的引文回退到源码匹配。
+- [阅读工作流](../tests/reader.rs) 覆盖同一行多处重复文本、缩放、评论跳转、批量解决和导出。已解决的评论保留原锚点，默认隐藏。
+- [编辑器](../src/app/editor.rs) 与 [终端测试](../tests/pty.rs) 覆盖 Emacs / Vim、草稿保护、括号粘贴、撤销和 tmux OSC 52 导出。[界面场景](../tools/ui_review.py) 包含窄屏、宽屏和评论选择器。
 
 ---
 
@@ -389,7 +371,7 @@ fn migrate_legacy_positions(state_dir: &Path) {
 ## 9. 分阶段实施计划与验收标准
 
 - **Phase 1 — 状态存储重构与迁移**
-  - 引入 `StateStore`（`docs/<xx>/<sha256>/position.json` + `reviews.json`）+ `migrate_legacy_positions`；
+  - 使用 `navigation::Positions`（`docs/<xx>/<sha256>/position.json` + `reviews.json`）+ `migrate_legacy_positions`；
   - 单元测试覆盖：旧 `positions.json` 自动迁移、幂等性、并发单文档锁、损坏恢复。
 - **Phase 2 — 内置多行编辑器（`src/app/editor.rs`）**
   - 完成 `event_key` 修饰键增强 + Bracketed Paste；
@@ -397,7 +379,7 @@ fn migrate_legacy_positions(state_dir: &Path) {
   - 单元测试全量覆盖 Emacs & Vim 键位表、CJK 宽字符边界、5000 字上限与撤销栈。
 - **Phase 3 — 审阅闭环与 UI 呈现**
   - 实现 `ReviewComment`、三级抗漂移重定位 + `LiveReload` 自动标记 `Outdated`；
-  - 实现 Visual `c` / Normal `gc` / `gr` Picker / `]c` `[c` / `gY` 一键复制 / 行内评论卡片 / Gutter 微标与选区高亮；
+  - 实现 Visual `c` / Normal `c` / `gr` Picker / `]c` `[c` / `gY` 一键复制 / 行内评论卡片 / Gutter 微标与选区高亮；
   - 新增 `IconSet` 审阅槽位并验证 `--icons nerd | unicode | ascii` 全量宽度与对比度。
 - **Phase 4 — 端到端验证**
   - `cargo test`（含新增 PTY 测试验证多行输入、Bracketed Paste、OSC 52 导出）；

@@ -1,8 +1,44 @@
 # `zmd` 架构与工程实现文档（Architecture & Implementation Guide）
 
-> 本文档定义 `zmd` 的完整 Rust 工程架构、核心数据结构、渲染管线算法、终端协议处理与验证体系，作为直接编码实现的蓝图。
+## 当前实现与阅读入口
+
+启动参数和配置由 [main.rs](../src/main.rs) 与 [config.rs](../src/config.rs) 解析。使用方式、键位和 TOML 示例见 [zmd(1)](../man/zmd.1)。本文开头描述本轮集成实现，后半保留历史方案供溯源。
+
+```mermaid
+flowchart LR
+    A[Document 与 FoldState] --> B[build_inner]
+    B --> C[页面几何与可见块间距]
+    C --> D[块测量或缓存复用]
+    D --> E[列表间距与复制位置]
+    E --> F[正文行]
+    E --> G[流式纯文本]
+    F --> H[Viewport 与 DisplayList]
+    I[评论卡片与图例占位] --> H
+    H --> J[ui::frame]
+    J --> K[paint 与 terminal]
+```
+
+### 从输入到一屏
+
+[App](../src/app/mod.rs) 负责输入分发和状态转换。DocumentState 保存重载、书签、渲染输入和两类缓存，ViewportState 保存平移、期望列、侧栏和图边开关，UiState 保存命令前缀和未完成的操作。公开的 doc、folds、lines、cursor、top 继续由 App 持有。换行后用 [SourceLine 和 TextByte](../src/app/position.rs) 找回语义位置，表格同时记录字段。图中的同一源码行可能对应几十个画布行，[CanvasAnchor](../src/app/trace.rs) 因此还保存画布位置及命中标签的端点。
+
+[PageGeometry](../src/layout/geometry.rs) 计算正文和外扩区域，右侧评论轨只压缩可能侵入它的区域。[SpacingRule](../src/layout/spacing.rs) 根据相邻可见块生成间距，列表等到子项行数已知后再处理。[折行](../src/text/wrapping.rs) 复用字素与断点，普通正文、均衡表头、字面评论分别选择策略。[宽度分配](../src/text/widths.rs) 支持按权重分配和按测量结果逐列增长。
+
+[LayoutCache](../src/layout/cache.rs) 复用块内行，在使用时重新分配复制逻辑编号。折叠标志、源码视图、块内容、标题层级和布局参数参与复用判断。相邻间距、剧透遮罩及空行光标在缓存外处理。临时调整宽度先绕过缓存，回到原宽度仍能复用。上限为 16384 个块、估算载荷 32 MiB。渲染仍遍历可见块并构造连续的行数组，缓存节省重复测量，无法保证整次重排只与变动块数成正比。无头、源码放大和独立放大路径不填充缓存。
+
+[Viewport](../src/app/viewport.rs) 将文档行和内联附件映射为屏幕行。滚动、硬件光标、提示和鼠标命中共享投影，不能用简单的行号相减代替。正文搜索和复制看不到评论虚拟行。[图布局](../src/diagram/graph_layout.rs) 在绘制时记录折线、徽标与节点坐标，[trace](../src/app/trace.rs) 按当前光标和可见范围选择相关边。[ui](../src/app/ui.rs) 合成行，[paint](../src/app/ui/paint.rs) 编码样式和链接，最终由 [terminal](../src/terminal.rs) 输出。可选的 [Kitty 公式预览](MATH_PREVIEW.md) 独立于文本行。
+
+### 验证入口
+
+- [等价性测试](../tests/layout_equivalence.rs) 在缩进阈值两侧比较收集与流式输出，在同一批按键、缩放和重载后比较缓存开关两条路径。
+- [块缓存差分](../tests/layout_cache.rs) 核对字节、链接、样式和折叠。[图边测试](../tests/diagram_trace.rs) 核对路径与画布坐标。
+- 运行 `cargo run --release --example layout_bench -- off` 和 `cargo run --release --example layout_bench -- on`。首轮单列，后续比较相同操作的中位数。计时覆盖同步 App 操作，不含终端绘制。搜索若未触发布局，计数器表示最近一次布局。
 
 ---
+
+## 历史附录 · 初版架构设想
+
+以下保留设计时的命名、依赖和伪代码。实际实现使用 crossterm 和自有字符网格，未采用下文的 Ratatui 方案。旧坐标公式未计入内联附件，当前实现见上文。
 
 ## 1. 总体架构与数据流
 
@@ -96,15 +132,16 @@ src/
 ├── theme/
 │   ├── mod.rs                 # SemanticStyle, ThemePalette, WCAG 对比度校验
 │   └── builtin.rs             # Gruvbox Light/Dark, Catppuccin Latte/Mocha, Paper, Sepia, Terminal
+├── navigation.rs              # 位置与评论按文档分片持久化，迁移旧位置文件，监听重载
+├── review.rs                  # 选区锚定、重定位、状态与 Markdown 导出
 ├── app/
 │   ├── mod.rs                 # App 状态机、事件分发、渲染调度
 │   ├── cursor.rs              # 光标移动、scrolloff、硬件光标坐标同步、Visual 选区
 │   ├── search.rs              # 增量搜索、正则/子串、标点归一化、滚动条刻度计算
 │   ├── toc.rs                 # TOC 树过滤、弹窗/侧边栏切换、scrollspy
 │   ├── nav.rs                 # 跳转历史栈 (Ctrl-O/I)、书签 (m/')、链接/脚注提示 (f)
-│   ├── editor.rs              # $VISUAL/$EDITOR 精准行号启动与 tmux 联动钩子
-│   ├── watch.rs               # 父目录 notify 监听 + 120ms 防抖 + AST 锚点保位重载
-│   └── positions.rs           # SHA-256 键控 positions.json 原子持久化
+│   ├── editor.rs              # 多行评论编辑器和撤销栈
+│   └── review.rs              # 审阅选择器、评论跳转和卡片布局
 └── ui/
     ├── mod.rs                 # Ratatui 根视图拼装（Sticky Bar + 正文 + Scrollbar + 状态栏）
     ├── document_view.rs       # 正文视口切片绘制、OSC 66 Cell Skip 写入、Visual 选区高亮

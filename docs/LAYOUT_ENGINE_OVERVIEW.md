@@ -1,5 +1,7 @@
 # 排版引擎与相关子系统 — 设计、架构与实现总览
 
+> 本文记录重构前的实现与设计动机。当前模块、缓存边界和显示行模型见 [架构入口](ARCHITECTURE.md)。旧行号仅用于定位历史版本。
+
 > **范围**：基于 `zmd` (`v0.1.1`) 当前 `src/` 实际代码的现状技术文档。
 > **说明**：[`docs/ARCHITECTURE.md`](ARCHITECTURE.md) 是一份已过时的实现前 v0 蓝图（其中仍描述了 `ratatui`、`src/parser/`、`src/doc/` 和 `BlockCache`）。当前生产代码是一个**纯 `crossterm` 自定义单元格行渲染器**，完全不依赖 `ratatui`。
 

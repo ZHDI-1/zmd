@@ -30,3 +30,11 @@ Read this contract before modifying `src/layout/`, `src/document/`, `src/app/`, 
 - **Mermaid & LaTeX figures**:
   - May expand up to full pane width; source fallback headers MUST state the explicit reason (e.g., `too wide: need X cols, pane Y · s retry`).
   - Adaptive framing: in very wide text areas (`body > 104`), small/medium figures left-align with prose while large figures center; in normal text areas, figures center with a card-like minimum width proportional to prose width.
+
+## Review rail and breakout geometry
+
+A visible review rail leaves four clear columns after prose. In a naturally wide pane, opening a comment keeps the original prose measure and origin. Otherwise the pane may shrink to make room for the rail. In either case the **exclusive right edge** for wide code, grid tables, cards, Mermaid and math is the rail's left edge minus four columns, relative to the document pane. A sidebar offset is applied only when converting to screen coordinates.
+
+`PageGeometry` owns the prose and breakout limits. Small centered figures keep their original center until they would intersect the gap. Larger blocks shift left before shrinking. Unwrapped code remains horizontally pannable. Opening or closing the rail invalidates the breakout limit even when the pane width is unchanged. Narrow inline comments, zoom, raw and headless modes have no rail limit.
+
+`SpacingRule` resolves adjacent visible blocks into blank rows, shared container depth and an optional H2 micro-rule. List spacing is finalized after item heights are known, with streaming output buffering at most the current list group for this step. Block caches must exclude inter-block gaps and list post-processing.
