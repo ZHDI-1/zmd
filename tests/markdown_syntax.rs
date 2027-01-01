@@ -19,6 +19,7 @@ fn build(
         doc,
         &FoldState::default(),
         LayoutOptions {
+            breakout_right: None,
             config,
             icons: None,
             width,
@@ -707,6 +708,7 @@ fn code_fence_metadata_highlights_wraps_and_infers_only_unlabeled_code() {
         &doc,
         &folds,
         LayoutOptions {
+            breakout_right: None,
             config: &config,
             icons: None,
             width: 80,

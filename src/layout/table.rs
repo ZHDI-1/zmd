@@ -250,28 +250,21 @@ fn squeeze(
             widths[widest] -= 1;
         }
     }
-    let mut remaining = budget.saturating_sub(widths.iter().sum::<usize>());
-    let mut stats: Vec<(usize, usize)> = (0..columns.len())
-        .map(|col| wrap_stats.height(col, widths[col]))
+    // A column's demand changes when a wrapped cell loses a row.
+    let tracks: Vec<_> = widths
+        .into_iter()
+        .zip(&targets)
+        .map(|(min, &target)| text::widths::Track {
+            min,
+            preferred: target,
+            max: target,
+            weight: 1,
+        })
         .collect();
-    // Greedily allocate remaining budget to the column with the heaviest wrapped line height,
-    // balancing narrative/dense columns instead of leaving wide empty voids in sparse columns.
-    while remaining > 0 {
-        let best = (0..columns.len())
-            .filter(|&c| widths[c] < targets[c])
-            .max_by_key(|&c| {
-                let (total_lines, max_lines) = stats[c];
-                let deficit = targets[c] - widths[c];
-                (total_lines, max_lines, deficit)
-            });
-        let Some(col) = best else {
-            break;
-        };
-        widths[col] += 1;
-        remaining -= 1;
-        stats[col] = wrap_stats.height(col, widths[col]);
-    }
-    Some(widths)
+    text::widths::allocate_measured(&tracks, budget, |col, width| {
+        let (total_lines, max_lines) = wrap_stats.height(col, width);
+        (total_lines, max_lines, targets[col] - width)
+    })
 }
 
 type WrappedGrid = Vec<Vec<Vec<std::ops::Range<usize>>>>;
@@ -358,14 +351,7 @@ pub(super) fn render(
     let border = config.table_border;
     let columns = analyze(table, &glyphs);
     let top_level = block.container_path.is_empty() && block.prefixes.is_empty();
-    let pane = layout.options.width.max(1);
-    let margins = super::document_margins(pane);
-    let body = if config.alignment == Alignment::Full {
-        pane.saturating_sub(margins * 2)
-    } else {
-        config.measure.min(pane.saturating_sub(margins * 2))
-    }
-    .max(1);
+    let body = layout.page.body;
     let avail = ctx.limit();
     let headless = layout.options.headless && !zoom;
 
@@ -546,12 +532,40 @@ fn auto_card_reason(
     }
 }
 
+/// A cell owns its own byte offsets. Cards repeat the header as a field label,
+/// sometimes on the same visual row as the value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TableField {
+    pub column: usize,
+    pub label: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CellSegment {
+    pub field: TableField,
+    pub glyphs: std::ops::Range<usize>,
+}
+
+fn append_cell(line: &mut Line, column: usize, label: bool, glyphs: impl IntoIterator<Item = Glyph>) {
+    let start = line.content.len();
+    line.content.extend(glyphs);
+    if start < line.content.len()
+        && let super::CopyLine::Table { cells, .. } = &mut line.copy
+    {
+        cells.push(CellSegment {
+            field: TableField { column, label },
+            glyphs: start..line.content.len(),
+        });
+    }
+}
+
 fn row_line(ctx: &LineContext, table: &Table, index: usize, first_row: bool) -> Line {
     let mut line = ctx.line(first_row);
     line.source = table.sources.get(index).copied().unwrap_or(ctx.source);
     line.copy = super::CopyLine::Table {
         id: ctx.block,
         row: index,
+        cells: Vec::new(),
     };
     line
 }
@@ -683,38 +697,31 @@ fn framed(
     let mut context = original.clone();
     let config = layout.options.config;
     let prefix = context.first.iter().map(|glyph| glyph.width()).sum::<usize>();
-    let pane = layout.options.width.max(1);
     let top_level = block.container_path.is_empty() && block.prefixes.is_empty();
     let natural = content_width + prefix;
     if layout.options.zoom.is_some() {
-        context.width = natural.min(pane.saturating_sub(context.x)).max(1);
+        context.width = natural.min(layout.page.right.saturating_sub(context.x)).max(1);
         return context;
     }
     if !top_level || prefix > 0 {
         context.width = natural
             .min(context.width)
-            .min(pane.saturating_sub(context.x))
+            .min(layout.page.right.saturating_sub(context.x))
             .max(1);
         return context;
     }
-    let margins = super::document_margins(pane);
-    let body = if config.alignment == Alignment::Full {
-        pane.saturating_sub(margins * 2)
-    } else {
-        config.measure.min(pane.saturating_sub(margins * 2))
-    }
-    .max(1);
+    let body = layout.page.body;
     let wide_text = body > 104;
     let table_w = content_width.min(context.width).max(1);
     if !wide_text || table_w * 3 > body * 2 {
         // Normal/split text areas or large tables in wide areas: symmetrically centered.
-        context.x = pane.saturating_sub(table_w) / 2;
+        context.x = layout.page.centered_x(table_w);
     } else {
         // Small/medium tables in ultra-wide text areas: align with prose + section indent.
         let sec_pad = super::section_indent_width(doc, block, config, body);
-        context.x = super::document_x(config, pane, false) + sec_pad;
+        context.x = layout.page.x + sec_pad;
     }
-    context.width = table_w.min(pane.saturating_sub(context.x)).max(1);
+    context.width = table_w.min(layout.page.right.saturating_sub(context.x)).max(1);
     context
 }
 
@@ -850,7 +857,7 @@ fn grid(
                         },
                     );
                 }
-                line.content.extend(visible);
+                append_cell(&mut line, col, false, visible);
                 match geom.border {
                     TableBorder::Booktabs | TableBorder::Minimal => {
                         if right > 0 {
@@ -1005,9 +1012,7 @@ fn card_frame(layout: &Layout, original: &LineContext) -> LineContext {
         .iter()
         .map(|glyph| glyph.width())
         .sum::<usize>();
-    let pane = layout.options.width;
-    let margins = super::document_margins(pane);
-    let max_avail = pane.saturating_sub(margins * 2).max(1);
+    let max_avail = layout.page.inner_width().max(1);
     let target = match config.card_align {
         Alignment::Full => max_avail,
         Alignment::Center | Alignment::Left => config.card_width.min(max_avail),
@@ -1018,10 +1023,10 @@ fn card_frame(layout: &Layout, original: &LineContext) -> LineContext {
     }
     let card_total = target.min(context.width).max(1);
     context.x = match config.card_align {
-        Alignment::Center => pane.saturating_sub(card_total) / 2,
-        Alignment::Left | Alignment::Full => margins,
+        Alignment::Center => layout.page.centered_x(card_total),
+        Alignment::Left | Alignment::Full => layout.page.margins,
     };
-    context.width = card_total.min(pane.saturating_sub(context.x)).max(1);
+    context.width = card_total.min(layout.page.right.saturating_sub(context.x)).max(1);
     context
 }
 
@@ -1194,7 +1199,7 @@ fn cards(
             head.decorate(" ".repeat(pad), Role::Guide);
         }
         let title_w = if let Some(identity) = identity {
-            head.content.extend(identity.iter().cloned().map(key_glyph));
+            append_cell(&mut head, 0, false, identity.iter().cloned().map(key_glyph));
             identity.iter().map(|g| g.width()).sum::<usize>()
         } else {
             let fallback = format!("Record {row}");
@@ -1286,8 +1291,7 @@ fn cards(
                     if pad > 0 {
                         line.decorate(" ".repeat(pad), Role::Guide);
                     }
-                    line.content
-                        .extend(header[part].iter().cloned().map(key_glyph));
+                    append_cell(&mut line, col, true, header[part].iter().cloned().map(key_glyph));
                     layout.lines.push(line);
                 }
                 let rail = inner >= 10;
@@ -1305,7 +1309,7 @@ fn cards(
                     if rail {
                         line.decorate(format!("{} ", layout.icons.box_chars.vertical), Role::Rule);
                     }
-                    line.content.extend_from_slice(&value[part]);
+                    append_cell(&mut line, col, false, value[part].iter().cloned());
                     layout.lines.push(line);
                 }
             } else {
@@ -1314,12 +1318,12 @@ fn cards(
                 if pad > 0 {
                     line.decorate(" ".repeat(pad), Role::Guide);
                 }
-                line.content.extend(header.iter().cloned().map(key_glyph));
+                append_cell(&mut line, col, true, header.iter().cloned().map(key_glyph));
                 line.decorate(
                     " ".repeat((inline_key_w + 2).saturating_sub(widths[col]).max(2)),
                     Role::Guide,
                 );
-                line.content.extend_from_slice(value);
+                append_cell(&mut line, col, false, value.iter().cloned());
                 layout.lines.push(line);
             }
             prev_stacked = stacked;

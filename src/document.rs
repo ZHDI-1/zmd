@@ -86,7 +86,7 @@ fn blank_list_prefixes(prefixes: &mut [Prefix]) {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Prefix {
     Quote,
     Callout(u8),
@@ -96,7 +96,7 @@ pub enum Prefix {
     Description,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Callout {
     pub name: &'static str,
     pub color: u8,
@@ -160,7 +160,7 @@ pub const CALLOUTS: [Callout; 27] = [
     callout!("Cite", 5, Quote),
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Table {
     pub markdown: Vec<Vec<String>>,
     pub rows: Vec<Vec<Vec<Span>>>,
@@ -168,7 +168,7 @@ pub struct Table {
     pub sources: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Kind {
     Prose(Vec<Span>),
     Heading {
@@ -217,7 +217,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
     pub kind: Kind,
     pub source: usize,
@@ -313,7 +313,13 @@ impl Document {
         let arena = Arena::new();
         let root = parse_document(&arena, &input.text, &options);
         fill_missing_source_lines(root);
-        let mut builder = Builder::new(&input, &options, icons, retain_table_source);
+        let mut builder = Builder::new(
+            &input,
+            &options,
+            icons,
+            retain_table_source,
+            config.math_glyphs,
+        );
         let mut context = Context::default();
         if let Some((title, end, ref values)) = input.frontmatter {
             let fold = builder.fold(
@@ -601,7 +607,7 @@ fn fill_missing_source_lines<'n>(root: &'n AstNode<'n>) {
         }
         let line = if let Some(previous) = node.previous_sibling() {
             let data = previous.data.borrow();
-            data.sourcepos.end.line
+            data.sourcepos.end.line.max(data.sourcepos.start.line)
                 + usize::from(matches!(
                     data.value,
                     NodeValue::SoftBreak | NodeValue::LineBreak
@@ -649,6 +655,7 @@ struct Builder<'a> {
     options: &'a Options<'a>,
     icons: &'a IconSet,
     retain_table_source: bool,
+    math_glyphs: crate::config::MathGlyphs,
     occurrences: HashMap<String, usize>,
     slug_counts: HashMap<String, usize>,
     next_spoiler: usize,
@@ -663,6 +670,7 @@ impl<'a> Builder<'a> {
         options: &'a Options<'a>,
         icons: &'a IconSet,
         retain_table_source: bool,
+        math_glyphs: crate::config::MathGlyphs,
     ) -> Self {
         Self {
             doc: Document::empty(),
@@ -670,6 +678,7 @@ impl<'a> Builder<'a> {
             options,
             icons,
             retain_table_source,
+            math_glyphs,
             occurrences: HashMap::new(),
             slug_counts: HashMap::new(),
             next_spoiler: 0,
@@ -1400,6 +1409,7 @@ impl<'a> Builder<'a> {
                     self.options,
                     self.icons,
                     self.retain_table_source,
+                    self.math_glyphs,
                 );
                 body.next_spoiler = self.next_spoiler;
                 body.next_link = self.next_link;
@@ -1581,7 +1591,9 @@ impl<'a> Builder<'a> {
             NodeValue::LineBreak => Some("\n".into()),
             NodeValue::Math(formula) => {
                 inline.style.role = Role::Code;
-                Some(math::inline_rich(&formula.literal).unwrap_or_else(|_| {
+                if let Ok(value) = math::inline_rich(&formula.literal) {
+                    Some(math::apply_glyphs(value, self.math_glyphs))
+                } else {
                     let (open, close) = if formula.display_math {
                         ("$$", "$$")
                     } else if formula.dollar_math {
@@ -1596,8 +1608,8 @@ impl<'a> Builder<'a> {
                     } else {
                         ("$`", "`$")
                     };
-                    format!("{open}{}{close}", formula.literal)
-                }))
+                    Some(format!("{open}{}{close}", formula.literal))
+                }
             }
             NodeValue::Link(link) => {
                 inline.link(
@@ -2033,5 +2045,33 @@ impl TextImage {
 impl ImageRenderer for TextImage {
     fn render(&self, alt: &str, url: &str) -> Span {
         self.render_with(&IconSet::default(), alt, url)
+    }
+}
+
+#[cfg(test)]
+mod source_line_tests {
+    use super::*;
+
+    #[test]
+    fn generated_nodes_inherit_valid_sibling_lines_even_when_end_is_missing() {
+        for (input, expected) in [("abc *def*", 7), ("abc\nxyz", 8), ("abc  \nxyz", 8)] {
+            let arena = Arena::new();
+            let root = parse_document(&arena, input, &Options::default());
+            let generated = root.first_child().unwrap().last_child().unwrap();
+            let previous = generated.previous_sibling().unwrap();
+            {
+                let mut data = previous.data.borrow_mut();
+                data.sourcepos.start.line = 7;
+                data.sourcepos.end.line = 0;
+            }
+            {
+                let mut data = generated.data.borrow_mut();
+                data.sourcepos.start.line = 0;
+                data.sourcepos.end.line = 0;
+            }
+            fill_missing_source_lines(root);
+            let pos = generated.data.borrow().sourcepos;
+            assert_eq!((pos.start.line, pos.end.line), (expected, expected), "{input:?}");
+        }
     }
 }

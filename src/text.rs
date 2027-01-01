@@ -1,3 +1,7 @@
+pub(crate) mod widths;
+mod wrapping;
+pub(crate) use wrapping::{WrapMode, wrap_plain};
+
 use std::{
     borrow::Cow,
     num::NonZeroU32,
@@ -52,7 +56,7 @@ pub enum MediaKind {
     EmbedDoc { label: String },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Span {
     pub text: String,
     pub style: Style,

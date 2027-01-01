@@ -1,15 +1,25 @@
+mod cache;
 pub(crate) mod code;
+mod geometry;
+mod spacing;
 pub mod table;
+
+use spacing::{SpacingRule, apply_list_spacing};
+
+pub(crate) use geometry::PageGeometry;
+use geometry::section_indent_width;
+pub use geometry::{BlockFrame, document_margins, document_x, section_body_frame};
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub use cache::{LayoutCache, LayoutStats};
 pub use code::HighlightCache;
 
 use crate::{
@@ -34,6 +44,7 @@ pub enum CopyLine {
     Table {
         id: BlockId,
         row: usize,
+        cells: Vec<table::CellSegment>,
     },
     Snippet(BlockId),
 }
@@ -44,8 +55,18 @@ pub enum LargeHeading {
     Second(u8),
 }
 
+/// Map a figure row back to the renderer grid, before centring and horizontal pan.
+#[derive(Clone, Debug)]
+pub struct DiagramRow {
+    pub trace: Arc<diagram::Trace>,
+    pub row: usize,
+    pub trim: usize,
+    pub height: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Line {
+    pub diagram: Option<Arc<DiagramRow>>,
     pub x: usize,
     pub prefix: Vec<Glyph>,
     pub prefix_surfaces: Vec<Option<Surface>>,
@@ -151,6 +172,8 @@ pub struct LayoutOptions<'a> {
     pub config: &'a Config,
     pub icons: Option<&'a IconSet>,
     pub width: usize,
+    /// Optional exclusive pane-relative edge for blocks expanding past prose.
+    pub breakout_right: Option<usize>,
     pub osc66: bool,
     pub syntax: SyntaxTheme,
     pub source_blocks: &'a HashSet<BlockId>,
@@ -175,29 +198,6 @@ pub(crate) fn glyphs_with_icons(icons: &IconSet, spans: &[Span], pangu: bool) ->
         text::glyphs(&resolved, pangu)
     } else {
         text::glyphs(spans, pangu)
-    }
-}
-
-pub fn document_margins(width: usize) -> usize {
-    usize::from(width >= 12) + usize::from(width >= 40)
-}
-
-pub fn document_x(config: &Config, width: usize, isolated: bool) -> usize {
-    if isolated {
-        return 0;
-    }
-    let width = width.max(1);
-    let margins = document_margins(width);
-    let body = if config.alignment == Alignment::Full {
-        width.saturating_sub(margins * 2)
-    } else {
-        config.measure.min(width.saturating_sub(margins * 2))
-    }
-    .max(1);
-    if config.alignment == Alignment::Center {
-        (width - body) / 2
-    } else {
-        margins
     }
 }
 
@@ -253,6 +253,7 @@ impl LineContext {
 pub struct Layout<'a> {
     pub lines: Vec<Line>,
     options: LayoutOptions<'a>,
+    page: PageGeometry,
     pub(crate) icons: IconSet,
     logical: usize,
     stream: Option<LineStream<'a>>,
@@ -272,7 +273,20 @@ pub fn build(
     options: LayoutOptions<'_>,
     syntax: &mut HighlightCache,
 ) -> Vec<Line> {
-    build_inner(doc, folds, options, syntax, None).expect("in-memory layout has no writer")
+    build_inner(doc, folds, options, syntax, None, None).expect("in-memory layout has no writer")
+}
+
+/// Reuse block-local measurements between interactive rebuilds. The public
+/// uncached builder remains the reference for differential tests.
+pub fn build_cached(
+    doc: &Document,
+    folds: &FoldState,
+    options: LayoutOptions<'_>,
+    syntax: &mut HighlightCache,
+    cache: &mut LayoutCache,
+) -> Vec<Line> {
+    build_inner(doc, folds, options, syntax, None, Some(cache))
+        .expect("in-memory layout has no writer")
 }
 
 pub(crate) fn stream(
@@ -283,7 +297,7 @@ pub(crate) fn stream(
     write: &mut dyn FnMut(&Line) -> io::Result<()>,
 ) -> io::Result<()> {
     debug_assert!(options.headless);
-    build_inner(doc, folds, options, syntax, Some(write))?;
+    build_inner(doc, folds, options, syntax, Some(write), None)?;
     Ok(())
 }
 
@@ -293,6 +307,7 @@ fn build_inner<'a>(
     options: LayoutOptions<'a>,
     syntax: &mut HighlightCache,
     write: Option<&'a mut dyn FnMut(&Line) -> io::Result<()>>,
+    mut cache: Option<&mut LayoutCache>,
 ) -> io::Result<Vec<Line>> {
     let icons = options
         .icons
@@ -300,6 +315,7 @@ fn build_inner<'a>(
         .unwrap_or_else(|| IconSet::from_config(options.config));
     let mut layout = Layout {
         lines: Vec::new(),
+        page: PageGeometry::new(options.config, options.width, options.breakout_right),
         options,
         icons,
         logical: 0,
@@ -311,10 +327,16 @@ fn build_inner<'a>(
         }),
         stream_block: false,
     };
+    if let Some(cache) = &mut cache {
+        cache.begin(options, &layout.icons);
+    }
     if let Some(id) = options.zoom.or(options.raw) {
         if let Some(block) = doc.blocks.get(id) {
             let context = layout.context(doc, id, block, true);
             layout.block(doc, block, &context, folds, syntax)?;
+            if let Some(cache) = &mut cache {
+                cache.bypass();
+            }
         }
     } else {
         let closed: Vec<_> = doc
@@ -362,6 +384,11 @@ fn build_inner<'a>(
                 computed[id] = true;
             }
         }
+        let spacing = SpacingRule {
+            doc,
+            unavailable: &unavailable,
+            section_rule: options.config.section_rule,
+        };
         let mut prev_block: Option<BlockId> = None;
         for (id, block) in doc.blocks.iter().enumerate() {
             if block.owner.is_some_and(|id| unavailable[id])
@@ -386,164 +413,12 @@ fn build_inner<'a>(
             }
             layout.stream_block = layout.stream.is_some() && list.is_none();
             let context = layout.context(doc, id, block, false);
-            let is_frontmatter = block
-                .fold
-                .is_some_and(|fid| doc.folds[fid].kind == FoldKind::Frontmatter);
-            let is_card_block = matches!(
-                block.kind,
-                Kind::Table(_) | Kind::Code { .. } | Kind::Diagram { .. } | Kind::Math { .. }
-            );
-            let gap = if layout.lines.is_empty()
-                && layout
-                    .stream
-                    .as_ref()
-                    .is_none_or(|stream| !stream.has_lines)
-            {
-                usize::from(matches!(block.kind, Kind::Heading { level: 1, .. }) || is_frontmatter)
-            } else if let Some(pid) = prev_block {
-                let prev = &doc.blocks[pid];
-                let prev_folded = prev.fold.is_some_and(|fid| unavailable[fid]);
-                let prev_frontmatter = (matches!(prev.kind, Kind::Properties(_))
-                    && prev
-                        .owner
-                        .is_some_and(|fid| doc.folds[fid].kind == FoldKind::Frontmatter))
-                    || (prev
-                        .fold
-                        .is_some_and(|fid| doc.folds[fid].kind == FoldKind::Frontmatter)
-                        && !matches!(block.kind, Kind::Properties(_)));
-                let exited_list = !prev.list_path.is_empty()
-                    && prev.list_path.first().map(|(l, _)| *l)
-                        != block.list_path.first().map(|(l, _)| *l);
-                let prev_card_table = matches!(prev.kind, Kind::Table(_))
-                    && layout.lines.last().map_or_else(
-                        || {
-                            layout
-                                .stream
-                                .as_ref()
-                                .is_some_and(|stream| stream.last_cards)
-                        },
-                        |line| line.table_cards,
-                    );
-                if prev_folded {
-                    if matches!(block.kind, Kind::Heading { level: 1 | 2, .. })
-                        && !matches!(prev.kind, Kind::Heading { .. })
-                    {
-                        2
-                    } else {
-                        1
-                    }
-                } else if let Kind::Heading { level: pl, .. } = prev.kind {
-                    if let Kind::Heading { level: cl, .. } = block.kind {
-                        if cl <= pl {
-                            if cl <= 2 { 2 } else { 1 }
-                        } else if pl <= 4 {
-                            1
-                        } else {
-                            0
-                        }
-                    } else if pl <= 4 {
-                        1
-                    } else {
-                        0
-                    }
-                } else if matches!(prev.kind, Kind::Rule) || prev_frontmatter {
-                    1
-                } else {
-                    let prev_after = if prev_card_table
-                        && !matches!(block.kind, Kind::Rule | Kind::Heading { .. })
-                    {
-                        2
-                    } else if matches!(
-                        prev.kind,
-                        Kind::Table(_)
-                            | Kind::Code { .. }
-                            | Kind::Diagram { .. }
-                            | Kind::Math { .. }
-                    ) || exited_list
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    let curr_before = match block.kind {
-                        Kind::Heading { level: 1 | 2, .. } => 2,
-                        Kind::Heading { .. } | Kind::Rule => 1,
-                        _ if is_card_block => 1,
-                        _ if block.separated => 1,
-                        _ => 0,
-                    };
-                    prev_after.max(curr_before)
-                }
+            layout.append_spacing(&spacing, prev_block, block, &context);
+            if let Some(cache) = &mut cache {
+                cache.append(&mut layout, doc, &context, folds, syntax)?;
             } else {
-                0
-            };
-            let mut existing_blanks = layout
-                .lines
-                .iter()
-                .rev()
-                .take_while(|l| l.block.is_none())
-                .count();
-            if existing_blanks == layout.lines.len() {
-                existing_blanks += layout
-                    .stream
-                    .as_ref()
-                    .map_or(0, |stream| stream.trailing_blanks);
+                layout.block(doc, block, &context, folds, syntax)?;
             }
-            let shared_containers = prev_block.map_or(0, |pid| {
-                doc.blocks[pid]
-                    .container_path
-                    .iter()
-                    .zip(&block.container_path)
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            });
-            let micro_rule_width = if options.config.section_rule
-                && shared_containers == 0
-                && block.container_path.is_empty()
-                && block.prefixes.is_empty()
-                && gap >= 2
-                && context.limit() >= 12
-                && let Kind::Heading { level: 2, .. } = block.kind
-                && prev_block.is_some_and(|pid| {
-                    let prev = &doc.blocks[pid];
-                    let prev_folded = prev.fold.is_some_and(|fid| unavailable[fid]);
-                    !prev_folded
-                        && !matches!(prev.kind, Kind::Rule)
-                        && !matches!(prev.kind, Kind::Heading { level: 1, .. })
-                }) {
-                Some(context.limit())
-            } else {
-                None
-            };
-            let plain_gap = if micro_rule_width.is_some() {
-                gap.saturating_sub(1)
-            } else {
-                gap
-            };
-            for _ in existing_blanks..plain_gap {
-                let mut empty = context.line(false);
-                empty.block = None;
-                if shared_containers == 0 {
-                    empty.width = 0;
-                    empty.surface = None;
-                    empty.prefix.clear();
-                    empty.prefix_surfaces.clear();
-                    empty.container_ends.clear();
-                    empty.x = 0;
-                } else {
-                    trim_blank_to_containers(&mut empty, shared_containers);
-                }
-                layout.lines.push(empty);
-            }
-            if let Some(rule_w) = micro_rule_width {
-                let mut hairline = context.line(false);
-                hairline.block = None;
-                hairline.width = 0;
-                hairline.surface = None;
-                hairline.decorate(layout.icons.rails.h2_hairline.repeat(rule_w), Role::Guide);
-                layout.lines.push(hairline);
-            }
-            layout.block(doc, block, &context, folds, syntax)?;
             prev_block = Some(id);
             layout.flush_rows()?;
         }
@@ -565,11 +440,11 @@ fn build_inner<'a>(
     } else {
         assign_blank_cursors(
             &mut layout.lines,
-            document_x(
-                options.config,
-                options.width,
-                options.zoom.is_some() || options.raw.is_some(),
-            ),
+            if options.zoom.is_some() || options.raw.is_some() {
+                0
+            } else {
+                layout.page.x
+            },
         );
         mask_spoilers(
             &mut layout.lines,
@@ -597,37 +472,6 @@ fn mask_spoilers(lines: &mut [Line], revealed: Option<&HashSet<usize>>, shade: &
                 shade.repeat(width).as_str().into()
             };
         }
-    }
-}
-
-fn trim_blank_to_containers(line: &mut Line, shared_containers: usize) {
-    let Some(&(keep_glyphs, container_surface)) = line
-        .container_ends
-        .get(shared_containers.saturating_sub(1))
-        .or_else(|| line.container_ends.last())
-    else {
-        line.prefix.clear();
-        line.prefix_surfaces.clear();
-        line.container_ends.clear();
-        line.width = 0;
-        line.surface = None;
-        line.x = 0;
-        return;
-    };
-    let keep = keep_glyphs.min(line.prefix.len());
-    line.prefix.truncate(keep);
-    line.container_ends.truncate(shared_containers);
-    while line
-        .prefix
-        .last()
-        .is_some_and(|g| g.text.trim().is_empty())
-    {
-        line.prefix.pop();
-    }
-    line.prefix_surfaces.truncate(line.prefix.len());
-    line.surface = container_surface;
-    if container_surface.is_none() {
-        line.width = 0;
     }
 }
 
@@ -687,187 +531,11 @@ fn assign_blank_cursors(lines: &mut [Line], default_x: usize) {
     }
 }
 
-/// List item spacing (configurable via `config.list_spacing`):
-/// - `Structural` (default): plain single-block items stay compact uniformly at all depths;
-///   compound items containing sub-blocks (nested lists, code blocks, multiple paragraphs)
-///   separate from the following sibling with 1 blank line to cleanly close their subtree.
-/// - `Source`: strictly follows explicit blank lines in the Markdown source (tight vs loose).
-/// - `Wrapped`: inserts 1 blank line around any item that wraps to >= 2 visual rows at any depth.
-fn apply_list_spacing(doc: &Document, lines: &mut Vec<Line>, mode: ListSpacing) {
-    if mode == ListSpacing::Source {
-        return;
-    }
-    let mut item_rows: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut item_blocks: HashMap<(usize, usize), HashSet<BlockId>> = HashMap::new();
-    for line in lines.iter() {
-        let Some(id) = line.block else {
-            continue;
-        };
-        for &(list_id, item_idx) in &doc.blocks[id].list_path {
-            *item_rows.entry((list_id, item_idx)).or_default() += 1;
-            item_blocks.entry((list_id, item_idx)).or_default().insert(id);
-        }
-    }
-    let compound: HashSet<(usize, usize)> = item_blocks
-        .into_iter()
-        .filter_map(|(key, blocks)| (blocks.len() >= 2).then_some(key))
-        .collect();
-    if mode == ListSpacing::Structural && compound.is_empty() {
-        return;
-    }
-    let mut out = Vec::with_capacity(lines.len() + 32);
-    let mut prev_block_id: Option<BlockId> = None;
-    let mut last_was_blank = true;
-    for line in std::mem::take(lines) {
-        if let Some(curr_id) = line.block {
-            if !last_was_blank
-                && let Some(prev_id) = prev_block_id
-            {
-                let diverging = doc.blocks[prev_id]
-                    .list_path
-                    .iter()
-                    .zip(&doc.blocks[curr_id].list_path)
-                    .find(|((pl, pi), (cl, ci))| pl == cl && pi != ci)
-                    .map(|(&p, &c)| (p, c));
-                let needs_gap = match (mode, diverging) {
-                    (ListSpacing::Structural, Some((prev_item, _))) => compound.contains(&prev_item),
-                    (ListSpacing::Wrapped, Some((prev_item, curr_item))) => {
-                        item_rows.get(&prev_item).copied().unwrap_or(0) >= 2
-                            || item_rows.get(&curr_item).copied().unwrap_or(0) >= 2
-                    }
-                    _ => false,
-                };
-                if needs_gap {
-                    let prev_block = &doc.blocks[prev_id];
-                    let curr_block = &doc.blocks[curr_id];
-                    let shared = prev_block
-                        .container_path
-                        .iter()
-                        .zip(&curr_block.container_path)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let mut blank = Line {
-                        source: line.source,
-                        section: line.section,
-                        fold: line.fold,
-                        ..Line::default()
-                    };
-                    if shared > 0 {
-                        blank.x = line.x;
-                        blank.width = line.width;
-                        blank.prefix = line.prefix.clone();
-                        blank.prefix_surfaces = line.prefix_surfaces.clone();
-                        blank.container_ends = line.container_ends.clone();
-                        trim_blank_to_containers(&mut blank, shared);
-                    }
-                    out.push(blank);
-                }
-            }
-            prev_block_id = Some(curr_id);
-            last_was_blank = false;
-        } else {
-            last_was_blank = true;
-        }
-        out.push(line);
-    }
-    *lines = out;
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BlockFrame {
-    pub x: usize,
-    pub width: usize,
-    pub space_above: usize,
-    pub space_below: usize,
-}
-
-fn section_indent_for_level(
-    level: u8,
-    is_heading: bool,
-    config: &Config,
-    budget: usize,
-) -> usize {
-    if config.org_indent || !config.section_indent {
-        return 0;
-    }
-    let indent = config.indent_width.max(1);
-    let max_depth = if budget < 36 {
-        0
-    } else if budget < 52 {
-        1
-    } else if budget < 68 {
-        2
-    } else if budget < 84 {
-        3
-    } else {
-        4
-    };
-    let depth = if is_heading {
-        usize::from(level.saturating_sub(2)).min(3)
-    } else {
-        usize::from(level.saturating_sub(1)).max(1)
-    }
-    .min(max_depth);
-    depth * indent
-}
-
-fn section_indent_width(doc: &Document, block: &Block, config: &Config, budget: usize) -> usize {
-    let Some(section) = block.section else {
-        return 0;
-    };
-    section_indent_for_level(
-        doc.sections[section].level,
-        matches!(block.kind, Kind::Heading { .. }),
-        config,
-        budget,
-    )
-}
-
-/// Shared horizontal + vertical geometry for inline blocks (code, cards, inline review comments)
-/// inside a document section, using the exact same `document_x` and `section_indent` rules.
-pub fn section_body_frame(
-    doc: &Document,
-    section: Option<usize>,
-    pane_width: usize,
-    config: &Config,
-    next_is_blank: bool,
-) -> BlockFrame {
-    let width = pane_width.max(1);
-    let margins = document_margins(width);
-    let body = if config.alignment == Alignment::Full {
-        width.saturating_sub(margins * 2)
-    } else {
-        config.measure.min(width.saturating_sub(margins * 2))
-    }
-    .max(1);
-    let base_x = document_x(config, width, false);
-    let sec_pad = section.map_or(0, |sec| {
-        section_indent_for_level(doc.sections[sec].level, false, config, body)
-    });
-    let x = base_x + sec_pad;
-    let avail = width.saturating_sub(x);
-    let block_w = body.saturating_sub(sec_pad).min(avail).max(16.min(avail));
-    BlockFrame {
-        x,
-        width: block_w,
-        space_above: 1,
-        space_below: usize::from(!next_is_blank),
-    }
-}
-
 impl Layout<'_> {
     fn context(&self, doc: &Document, id: usize, block: &Block, isolated: bool) -> LineContext {
         let config = self.options.config;
-        let width = self.options.width.max(1);
-        let margins = document_margins(width);
-        let body = if config.alignment == Alignment::Full {
-            width.saturating_sub(margins * 2)
-        } else {
-            config.measure.min(width.saturating_sub(margins * 2))
-        }
-        .max(1);
-        let mut x = document_x(config, width, isolated);
-        let mut budget = body;
+        let mut x = self.page.x;
+        let mut budget = self.page.body;
         let mut first: Vec<Glyph> = Vec::new();
         let mut continuation: Vec<Glyph> = Vec::new();
         let mut first_surfaces: Vec<Option<Surface>> = Vec::new();
@@ -896,7 +564,7 @@ impl Layout<'_> {
             && block.prefixes.is_empty();
         if isolated || full_code {
             x = 0;
-            budget = width;
+            budget = self.page.right;
         } else {
             if top_level
                 && matches!(
@@ -904,13 +572,11 @@ impl Layout<'_> {
                     Kind::Table(_) | Kind::Diagram { .. } | Kind::Math { .. }
                 )
             {
-                budget = width
-                    .saturating_sub(margins * 2)
-                    .min(config.max_table_width);
+                budget = self.page.inner_width().min(config.max_table_width);
                 x = if config.alignment == Alignment::Center {
-                    (width - budget) / 2
+                    self.page.centered_x(budget)
                 } else {
-                    margins
+                    self.page.margins
                 };
             }
             if config.org_indent {
@@ -1124,13 +790,7 @@ impl Layout<'_> {
     ) -> io::Result<()> {
         let badge = block.fold.and_then(|id| {
             let fold = &doc.folds[id];
-            let closed = folds.0.get(&fold.key).copied().unwrap_or_else(|| {
-                if fold.kind == FoldKind::Frontmatter {
-                    self.options.config.frontmatter == Frontmatter::Closed
-                } else {
-                    fold.closed
-                }
-            });
+            let closed = cache::badge_closed(fold, folds, self.options.config);
             closed.then(|| {
                 let lines = fold.lines.end().saturating_sub(*fold.lines.start()).max(1);
                 let sections = fold.sections;
@@ -1369,10 +1029,17 @@ impl Layout<'_> {
                 } else {
                     ctx.limit().saturating_sub(side_pad).max(1)
                 };
+                let mut trace = None;
                 let outcome = if source || self.options.raw.is_some() {
                     Err(None)
                 } else {
-                    diagram::render_detailed_with(text, render_limit, &self.icons.diagram)
+                    diagram::render_traced_with(text, render_limit, &self.icons.diagram)
+                        .map(|diagram| {
+                            if !self.options.headless {
+                                trace = diagram.trace;
+                            }
+                            diagram.rows
+                        })
                         .map_err(Some)
                 };
                 self.figure(
@@ -1380,6 +1047,7 @@ impl Layout<'_> {
                     block,
                     ctx,
                     outcome,
+                    trace,
                     HeaderKind::Mermaid,
                     "Mermaid",
                     text,
@@ -1419,7 +1087,10 @@ impl Layout<'_> {
                             Ok(display
                                 .lines
                                 .into_iter()
-                                .map(|row| vec![Span::styled(row, Role::Code)])
+                                .map(|row| {
+                                    let text = math::apply_glyphs(row, self.options.config.math_glyphs);
+                                    vec![Span::styled(text, Role::Code)]
+                                })
                                 .collect())
                         })
                         .map_err(Some)
@@ -1429,6 +1100,7 @@ impl Layout<'_> {
                     block,
                     ctx,
                     outcome,
+                    None,
                     HeaderKind::Latex,
                     "LaTeX",
                     text,
@@ -1878,16 +1550,9 @@ impl Layout<'_> {
         if !top_level || isolated || config.code_width == CodeWidth::Full {
             return ctx.clone();
         }
-        let pane = self.options.width.max(1);
-        let margins = document_margins(pane);
-        let body = if config.alignment == Alignment::Full {
-            pane.saturating_sub(margins * 2)
-        } else {
-            config.measure.min(pane.saturating_sub(margins * 2))
-        }
-        .max(1);
+        let body = self.page.body;
         let mut out = ctx.clone();
-        out.x = document_x(config, pane, false);
+        out.x = self.page.x;
         out.width = body;
         let sec_pad = section_indent_width(doc, block, config, body);
         if sec_pad > 0 && out.first.is_empty() {
@@ -1958,15 +1623,8 @@ impl Layout<'_> {
             return (out, min_leading, target_left);
         }
 
-        let pane = self.options.width.max(1);
-        let margins = document_margins(pane);
         let max_avail = ctx.width;
-        let body = if config.alignment == Alignment::Full {
-            pane.saturating_sub(margins * 2)
-        } else {
-            config.measure.min(pane.saturating_sub(margins * 2))
-        }
-        .max(1);
+        let body = self.page.body;
         let wide_text = body > 104;
         if !wide_text {
             // Normal/split text area: centered B-mode with a body-proportional minimum width,
@@ -1974,7 +1632,7 @@ impl Layout<'_> {
             let min_w = (body * 58).div_ceil(100).clamp(32, 56).min(body);
             let frame_w = natural_w.max(min_w).max(header_min).min(max_avail);
             out.width = frame_w;
-            out.x = pane.saturating_sub(frame_w) / 2;
+            out.x = self.page.centered_x(frame_w);
         } else {
             // Ultra-wide text area: small/medium figures align with prose + section indent,
             // while large figures center across the pane.
@@ -1982,11 +1640,11 @@ impl Layout<'_> {
             let frame_w = natural_w.max(min_w).max(header_min).min(max_avail);
             if frame_w * 3 > body * 2 {
                 out.width = frame_w;
-                out.x = pane.saturating_sub(frame_w) / 2;
+                out.x = self.page.centered_x(frame_w);
             } else {
                 let sec_pad = section_indent_width(doc, block, config, body);
-                out.x = document_x(config, pane, false) + sec_pad;
-                out.width = frame_w.min(pane.saturating_sub(out.x + margins)).max(1);
+                out.x = self.page.x + sec_pad;
+                out.width = frame_w.min(self.page.inner_right().saturating_sub(out.x)).max(1);
             }
         }
         let target_left = out.limit().saturating_sub(actual_w) / 2;
@@ -2000,6 +1658,7 @@ impl Layout<'_> {
         block: &Block,
         ctx: &LineContext,
         outcome: Result<Vec<Vec<Span>>, Option<String>>,
+        trace: Option<Arc<diagram::Trace>>,
         kind: HeaderKind,
         lang: &str,
         code: &str,
@@ -2024,6 +1683,7 @@ impl Layout<'_> {
             let tag = tag.map(|tag| format!("({})", text::safe(tag).replace(['\n', '\t'], " ")));
             let frame_width = frame_ctx.limit();
             let middle = rows.len() / 2;
+            let height = trace.as_ref().and_then(|graph| graph.legend).unwrap_or(rows.len());
             let inline_tag = tag.as_deref().and_then(|tag| {
                 let column = frame_width.checked_sub(text::width(tag) + 1)?;
                 let equation_width = rows
@@ -2048,6 +1708,14 @@ impl Layout<'_> {
                         .take_while(|g| g.text == " ")
                         .count();
                     glyphs.drain(..strip);
+                }
+                if let Some(trace) = &trace {
+                    line.diagram = Some(Arc::new(DiagramRow {
+                        trace: Arc::clone(trace),
+                        row: index,
+                        trim: strip_leading,
+                        height,
+                    }));
                 }
                 let added_left = target_left > 0 && (!glyphs.is_empty() || !self.options.headless);
                 if added_left {
@@ -2099,12 +1767,7 @@ impl Layout<'_> {
         if isolated || !top_level || config.code_width == CodeWidth::Full || config.org_indent {
             return ctx.clone();
         }
-        let pane = self.options.width.max(1);
-        let margins = document_margins(pane);
-        let max_avail = pane
-            .saturating_sub(margins * 2)
-            .min(config.max_table_width)
-            .max(1);
+        let max_avail = self.page.inner_width().min(config.max_table_width).max(1);
         let prose_limit = ctx.limit();
         if max_avail <= prose_limit {
             return ctx.clone();
@@ -2131,12 +1794,7 @@ impl Layout<'_> {
         if natural_w <= prose_limit {
             return ctx.clone();
         }
-        let body = if config.alignment == Alignment::Full {
-            pane.saturating_sub(margins * 2)
-        } else {
-            config.measure.min(pane.saturating_sub(margins * 2))
-        }
-        .max(1);
+        let body = self.page.body;
         let frame_w = natural_w.max(body).min(max_avail);
         let mut out = ctx.clone();
         out.first.clear();
@@ -2147,16 +1805,16 @@ impl Layout<'_> {
         match config.alignment {
             Alignment::Center => {
                 out.width = frame_w;
-                out.x = pane.saturating_sub(frame_w) / 2;
+                out.x = self.page.centered_x(frame_w);
             }
             Alignment::Left | Alignment::Full => {
                 let sec_pad: usize = ctx.first.iter().map(|g| g.width()).sum();
                 let sec_x = ctx.x + sec_pad;
-                let max_right = pane.saturating_sub(margins);
+                let max_right = self.page.inner_right();
                 out.x = if sec_x + frame_w <= max_right {
                     sec_x
                 } else {
-                    margins
+                    self.page.margins
                 };
                 out.width = frame_w.min(max_right.saturating_sub(out.x)).max(1);
             }
@@ -2527,7 +2185,7 @@ pub fn semantic_copy_as(
                     parts.push(Part::Text(*logical, piece.to_owned()));
                 }
             }
-            CopyLine::Table { id, row } => {
+            CopyLine::Table { id, row, .. } => {
                 if let Some(Part::Table(last, rows)) = parts.last_mut()
                     && last == id
                 {

@@ -173,6 +173,16 @@ impl Search {
 }
 
 pub fn fuzzy(query: &str, item: &str) -> Option<usize> {
+    fuzzy_matches(query, item, |_| {})
+}
+
+// Emit scalar offsets in normalized, lowercased text. Ranking and popup
+// highlighting must agree even when the query skips whitespace or punctuation.
+pub(crate) fn fuzzy_matches(
+    query: &str,
+    item: &str,
+    mut matched: impl FnMut(usize),
+) -> Option<usize> {
     let query = normalize(query).to_lowercase();
     if query.is_empty() {
         return Some(0);
@@ -183,6 +193,7 @@ pub fn fuzzy(query: &str, item: &str) -> Option<usize> {
     let mut previous = None;
     for ch in query.chars().filter(|ch| !ch.is_whitespace()) {
         let (i, _) = chars.find(|(_, candidate)| *candidate == ch)?;
+        matched(i);
         gap += previous.map_or(i * 2, |prior| i - prior - 1);
         previous = Some(i);
     }
@@ -195,6 +206,8 @@ pub struct Position {
     pub anchor: Anchor,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_byte: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_field: Option<crate::layout::table::TableField>,
     pub folds: Vec<(HeadingKey, bool)>,
     pub marks: BTreeMap<char, Anchor>,
     pub theme: Option<Theme>,
@@ -273,18 +286,16 @@ impl Positions {
     }
 
     /// One-shot full migration from legacy single-file `positions.json` into
-    /// sharded `docs/<xx>/<sha256>/position.json`, then deletes `positions.json`.
+    /// sharded `docs/<xx>/<sha256>/position.json`, keeping a migration backup.
     fn migrate_legacy(state_dir: &Path) {
         let legacy = state_dir.join("positions.json");
         let Ok(bytes) = read_regular_bytes(&legacy, MAX_DOCUMENT_BYTES) else {
             return;
         };
         let Ok(map) = serde_json::from_slice::<HashMap<String, Position>>(&bytes) else {
-            let backup = state_dir.join("positions.json.corrupt");
-            if fs::symlink_metadata(&backup).is_err() {
-                let _ = Self::write_atomic(&backup, state_dir, |file| file.write_all(&bytes));
+            if Self::backup_corrupt_once(&legacy, state_dir, &bytes).is_ok() {
+                let _ = fs::remove_file(&legacy);
             }
-            let _ = fs::remove_file(&legacy);
             return;
         };
         let mut all_ok = true;
@@ -294,21 +305,29 @@ impl Positions {
             }
             let doc_dir = state_dir.join("docs").join(&key[..2]).join(&key);
             let target = doc_dir.join("position.json");
-            if target.exists() {
+            // A second reader may have migrated and saved a newer position
+            // while we were parsing the old file. Check under the shard lock.
+            let Ok(_lock) = fs::create_dir_all(&doc_dir).and_then(|_| Self::lock_dir(&doc_dir)) else {
+                all_ok = false;
                 continue;
+            };
+            match target.try_exists() {
+                Ok(true) => continue,
+                Err(_) => {
+                    all_ok = false;
+                    continue;
+                }
+                Ok(false) => {}
             }
-            if fs::create_dir_all(&doc_dir).is_err()
-                || Self::write_atomic(&target, &doc_dir, |file| {
-                    serde_json::to_writer(&mut *file, &pos)?;
-                    file.write_all(b"\n")
-                })
-                .is_err()
-            {
+            if Self::write_atomic(&target, &doc_dir, |file| {
+                serde_json::to_writer(&mut *file, &pos)?;
+                file.write_all(b"\n")
+            }).is_err() {
                 all_ok = false;
             }
         }
         if all_ok {
-            let _ = fs::remove_file(&legacy);
+            let _ = fs::rename(&legacy, state_dir.join("positions.json.migrated"));
         }
     }
 
@@ -401,15 +420,28 @@ impl Positions {
             return Ok(());
         };
         let file = doc_dir.join("reviews.json");
-        if comments.is_empty() {
-            if file.exists() {
-                let _lock = Self::lock_dir(&doc_dir)?;
-                let _ = fs::remove_file(&file);
-            }
+        if comments.is_empty() && !doc_dir.try_exists()? {
             return Ok(());
         }
         fs::create_dir_all(&doc_dir)?;
         let _lock = Self::lock_dir(&doc_dir)?;
+        match read_regular_bytes(&file, MAX_DOCUMENT_BYTES) {
+            Ok(data) => {
+                if serde_json::from_slice::<Vec<ReviewComment>>(&data).is_err() {
+                    Self::backup_corrupt_once(&file, &doc_dir, &data)?;
+                }
+                if comments.is_empty() {
+                    fs::remove_file(&file)?;
+                    return fs::File::open(&doc_dir)?.sync_all();
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if comments.is_empty() {
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(error),
+        }
         Self::write_atomic(&file, &doc_dir, |out| {
             serde_json::to_writer_pretty(&mut *out, comments)?;
             out.write_all(b"\n")
@@ -1383,8 +1415,9 @@ mod tests {
         )
         .unwrap();
         let mut delayed = Positions::new(Some(legacy.clone()));
-        // Legacy file is fully migrated and deleted.
+        // Only a complete migration retires the legacy file.
         assert!(!legacy.exists());
+        assert!(work.path().join("positions.json.migrated").is_file());
         assert_eq!(delayed.get(&document).anchor.source, 1);
         assert_eq!(delayed.get(&document).updated_at, 0);
 
@@ -1409,6 +1442,40 @@ mod tests {
         let merged = Positions::new(Some(work.path().to_path_buf()));
         assert_eq!(merged.get(&document).anchor.source, 5);
         assert_eq!(merged.get(&document).updated_at, timestamp + 1);
+    }
+
+    #[test]
+    fn migration_retries_failed_shards_without_clobbering_existing_positions() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let document = root.join("reader.md");
+        let key = document_key(&document);
+        let legacy = root.join("positions.json");
+        let shard = root.join("docs").join(&key[..2]).join(&key);
+        fs::create_dir_all(shard.join(".lock")).unwrap();
+        fs::write(&legacy, serde_json::to_vec(&HashMap::from([(key, Position::default())])).unwrap()).unwrap();
+        Positions::new(Some(root.to_owned()));
+        assert!(legacy.exists());
+        fs::remove_dir(shard.join(".lock")).unwrap();
+        let newer = Position { updated_at: 88, ..Position::default() };
+        fs::write(shard.join("position.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+        let store = Positions::new(Some(root.to_owned()));
+        assert_eq!(store.get(&document).updated_at, 88);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn corrupt_reviews_are_preserved_before_recovery() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("reader.md");
+        let store = Positions::new(Some(work.path().to_owned()));
+        let shard = store.doc_dir(&document_key(&path)).unwrap();
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(shard.join("reviews.json"), b"[broken").unwrap();
+        assert!(store.reviews(&path).is_empty());
+        store.save_reviews(&path, &[]).unwrap();
+        assert_eq!(fs::read(shard.join("reviews.json.corrupt")).unwrap(), b"[broken");
+        assert!(!shard.join("reviews.json").exists());
     }
 
     #[test]
