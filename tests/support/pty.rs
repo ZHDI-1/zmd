@@ -71,6 +71,7 @@ impl Pty {
             .env("COLORTERM", "truecolor")
             .env("XDG_CONFIG_HOME", work.join("config"))
             .env("XDG_STATE_HOME", work.join("state"))
+            .env("ZMD_NO_UPDATE_CHECK", "1")
             .env_remove("SSH_CONNECTION")
             .env_remove("SSH_TTY")
             .env_remove("TMUX")

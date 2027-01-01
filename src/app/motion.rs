@@ -101,8 +101,7 @@ fn same_run(a: CharClass, b: CharClass) -> bool {
     }
 }
 
-fn word_ranges(line: &Line, big_word: bool) -> Vec<Range<usize>> {
-    let items = cells(line, big_word);
+fn word_ranges(items: &[Cell]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < items.len() {
@@ -154,7 +153,7 @@ pub fn step_word_forward(
     }
     let row = cursor.row.min(lines.len() - 1);
     let items = cells(&lines[row], big_word);
-    let ranges = word_ranges(&lines[row], big_word);
+    let ranges = word_ranges(&items);
     if let Some(next) = ranges
         .iter()
         .find(|range| items[range.start].col > cursor.col)
@@ -174,7 +173,7 @@ pub fn step_word_forward(
     }
     for next_row in row + 1..lines.len() {
         let items = cells(&lines[next_row], big_word);
-        let ranges = word_ranges(&lines[next_row], big_word);
+        let ranges = word_ranges(&items);
         if let Some(first) = ranges.first() {
             return Cursor {
                 row: next_row,
@@ -194,7 +193,7 @@ pub fn step_word_backward(lines: &[Line], cursor: Cursor, big_word: bool) -> Cur
     }
     let row = cursor.row.min(lines.len() - 1);
     let items = cells(&lines[row], big_word);
-    let ranges = word_ranges(&lines[row], big_word);
+    let ranges = word_ranges(&items);
     if let Some(prev) = ranges
         .iter()
         .rfind(|range| items[range.start].col < cursor.col)
@@ -206,7 +205,7 @@ pub fn step_word_backward(lines: &[Line], cursor: Cursor, big_word: bool) -> Cur
     }
     for prev_row in (0..row).rev() {
         let items = cells(&lines[prev_row], big_word);
-        let ranges = word_ranges(&lines[prev_row], big_word);
+        let ranges = word_ranges(&items);
         if let Some(last) = ranges.last() {
             return Cursor {
                 row: prev_row,
@@ -223,7 +222,7 @@ pub fn step_word_end_forward(lines: &[Line], cursor: Cursor, big_word: bool) -> 
     }
     let row = cursor.row.min(lines.len() - 1);
     let items = cells(&lines[row], big_word);
-    let ranges = word_ranges(&lines[row], big_word);
+    let ranges = word_ranges(&items);
     if let Some(target) = ranges
         .iter()
         .find(|range| items[range.end - 1].col > cursor.col)
@@ -235,7 +234,7 @@ pub fn step_word_end_forward(lines: &[Line], cursor: Cursor, big_word: bool) -> 
     }
     for next_row in row + 1..lines.len() {
         let items = cells(&lines[next_row], big_word);
-        let ranges = word_ranges(&lines[next_row], big_word);
+        let ranges = word_ranges(&items);
         if let Some(first) = ranges.first() {
             return Cursor {
                 row: next_row,
@@ -255,7 +254,7 @@ pub fn step_word_end_backward(lines: &[Line], cursor: Cursor, big_word: bool) ->
     }
     let row = cursor.row.min(lines.len() - 1);
     let items = cells(&lines[row], big_word);
-    let ranges = word_ranges(&lines[row], big_word);
+    let ranges = word_ranges(&items);
     if let Some(prev) = ranges
         .iter()
         .rfind(|range| items[range.end - 1].col < cursor.col)
@@ -267,7 +266,7 @@ pub fn step_word_end_backward(lines: &[Line], cursor: Cursor, big_word: bool) ->
     }
     for prev_row in (0..row).rev() {
         let items = cells(&lines[prev_row], big_word);
-        let ranges = word_ranges(&lines[prev_row], big_word);
+        let ranges = word_ranges(&items);
         if let Some(last) = ranges.last() {
             return Cursor {
                 row: prev_row,
@@ -283,42 +282,28 @@ pub fn find_char(
     col: usize,
     search: CharSearch,
     count: usize,
+    repeat: bool,
 ) -> Option<usize> {
     let items = cells(line, false);
     let current = cell_index(&items, col)?;
-    let count = count.max(1);
-    if search.forward {
-        let mut seen = 0;
-        for idx in current + 1..items.len() {
-            if items[idx].ch == search.ch {
-                seen += 1;
-                if seen == count {
-                    let target = if search.till {
-                        idx.saturating_sub(1)
-                    } else {
-                        idx
-                    };
-                    return (items[target].col >= col).then_some(items[target].col);
-                }
-            }
-        }
+    // Repeating t/T from immediately before/after a match must make progress.
+    // The adjacent match would otherwise put the cursor right back here.
+    let skip = usize::from(repeat && search.till);
+    let nth = count.saturating_sub(1);
+    let offset = usize::from(search.till);
+    let target = if search.forward {
+        let hit = (current + 1 + skip..items.len())
+            .filter(|&i| items[i].ch == search.ch)
+            .nth(nth)?;
+        hit - offset
     } else {
-        let mut seen = 0;
-        for idx in (0..current).rev() {
-            if items[idx].ch == search.ch {
-                seen += 1;
-                if seen == count {
-                    let target = if search.till {
-                        (idx + 1).min(items.len() - 1)
-                    } else {
-                        idx
-                    };
-                    return (items[target].col <= col).then_some(items[target].col);
-                }
-            }
-        }
-    }
-    None
+        let hit = (0..current.saturating_sub(skip))
+            .rev()
+            .filter(|&i| items[i].ch == search.ch)
+            .nth(nth)?;
+        hit + offset
+    };
+    Some(items[target].col)
 }
 
 pub fn matching_bracket(lines: &[Line], cursor: Cursor) -> Option<Cursor> {

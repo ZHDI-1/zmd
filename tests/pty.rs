@@ -43,6 +43,37 @@ fn tty_uses_real_cursor_no_mouse_and_semantic_osc52() {
 }
 
 #[test]
+fn tty_review_pastes_multiline_text_as_one_edit_and_exports_over_tmux() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("review.md");
+    let original = "first occurrence and second occurrence\n";
+    fs::write(&path, original).unwrap();
+    let mut pty = Pty::launch(work.path(), "review.md", &["--osc66", "off"], true).unwrap();
+    pty.until("\x1b[c");
+    pty.send("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[0n\x1b[?62;1c");
+    pty.until("\x1b[?2026l");
+    // Select the second occurrence. Undo must remove both pasted lines.
+    pty.send("wwwwvec\x1b[200~discard\nthis\x1b[201~\x1a");
+    pty.send("\x1b[200~first line\n第二行\x1b[201~\x13");
+    pty.until("Comment saved");
+    pty.send("gY");
+    pty.until("\x1bPtmux;\x1b\x1b]52;c;");
+    let mut encoded = pty.until("\x07");
+    encoded.pop();
+    let feedback = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+    assert!(feedback.contains("> occurrence\n\n   first line\n   第二行"), "{feedback:?}");
+    assert!(!feedback.contains("discard"));
+    pty.quit();
+    let store = zmd::navigation::Positions::new(Some(work.path().join("state/zmd")));
+    let comments = store.reviews(&path);
+    assert_eq!(comments[0].anchor.byte_range, Some((28, 38)));
+    assert_eq!(comments[0].anchor.prefix_ctx, "first occurrence and second ");
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
 fn tty_keeps_a2_cursor_gutter_marker_and_dynamic_footnote_preview() {
     let work = tempfile::tempdir().unwrap();
     fs::write(

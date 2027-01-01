@@ -286,7 +286,7 @@ impl App {
                             row.for_each_match(
                                 &batch,
                                 |range| range.clone(),
-                                &self.revealed_spoilers,
+                                &self.document.revealed_spoilers,
                                 |index, _, hidden| {
                                     let (source, masked) = &mut matches[index];
                                     source.get_or_insert(row.line.source);
@@ -352,7 +352,7 @@ impl App {
             search.for_each_match(
                 hits,
                 |&index| self.query.hits[index].bytes.clone(),
-                &self.revealed_spoilers,
+                &self.document.revealed_spoilers,
                 |offset, col, _| {
                     self.query.row_units.insert(row, search.unit);
                     let (cursor, end) = self.query.positions[hits[offset]].get_or_insert((
@@ -419,12 +419,12 @@ impl App {
         }
         if let Some((cursor, end)) = self.query.positions[index] {
             self.cursor = cursor;
-            self.curswant = Some(cursor.col);
+            self.viewport_state.curswant = Some(cursor.col);
             self.follow();
             self.reveal_columns(end);
         } else {
             self.move_to(layout::closest(&self.lines, source));
-            self.curswant = Some(self.cursor.col);
+            self.viewport_state.curswant = Some(self.cursor.col);
         }
         self.query.index = Some(index);
         let suffix = if self.query.truncated { "+" } else { "" };
@@ -455,7 +455,7 @@ impl App {
         };
         let available = width.saturating_sub(line.x);
         let capacity = available.min(line.width).saturating_sub(prefix).max(1);
-        let pan = self.pan.entry(block).or_default();
+        let pan = self.viewport_state.pan.entry(block).or_default();
         if self.cursor.col < *pan {
             *pan = self.cursor.col;
         } else if end > *pan + capacity {
@@ -535,7 +535,7 @@ impl App {
         search.for_each_match(
             &self.query.unit_hits[&unit],
             |&index| self.query.hits[index].bytes.clone(),
-            &self.revealed_spoilers,
+            &self.document.revealed_spoilers,
             |_, col, _| {
                 if let Some(last) = columns.last_mut().filter(|last| last.end >= col.start) {
                     last.end = last.end.max(col.end);

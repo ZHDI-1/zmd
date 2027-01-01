@@ -1,9 +1,14 @@
 mod editor;
 mod links;
+mod math_preview;
 mod motion;
+mod position;
+use position::{SourceLine, TextByte};
 mod review;
 mod search;
+mod trace;
 mod ui;
+mod viewport;
 
 use std::{
     cell::OnceCell,
@@ -22,17 +27,19 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     config::{
-        Alignment, CardStyle, Config, Frontmatter, ListSpacing, Separators, TableBorder,
-        TableStyle, Theme,
+        Alignment, CardStyle, CheckUpdates, Config, Frontmatter, ListSpacing, Separators,
+        TableBorder, TableStyle, Theme,
     },
     document::{Anchor, Document, FoldId, FoldKind, FoldState, HeadingKey, Kind},
     icons::{ChromeKind, IconSet, LinkKind},
     layout::{self, Cursor, HighlightCache, LayoutOptions, Line, Selection},
+    locale::Lang,
     navigation::{self, LiveReload, MAX_DOCUMENT_BYTES, Position, Positions, read_regular_file},
     review::ReviewComment,
     terminal::{self, Capabilities, ClipMode, Clipboard, ClipboardResult, Terminal},
-    text::{Glyph, Target},
+    text::Target,
     theme::{Palette, THEMES},
+    update::{self, UpdateManager},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,11 +65,20 @@ struct Prompt {
     kind: PromptKind,
     input: String,
     choice: usize,
+    /// The outline cycles through all headings (0) and exact levels H1–H6.
+    toc_level: u8,
     origin: Place,
     previous_query: search::Query,
     temp_unfolded: Vec<(HeadingKey, Option<bool>)>,
     entries: Vec<links::PickerEntry>,
     expanded_search_lines: Option<Vec<Line>>,
+}
+
+pub(super) struct UpdateOverlay {
+    pub(super) offset: usize,
+    pub(super) whats_new: bool,
+    pub(super) manual_status: update::ManualStatus,
+    pub(super) manual_feedback: Option<(bool, String)>,
 }
 
 enum Overlay {
@@ -79,6 +95,7 @@ enum Overlay {
         offset: usize,
     },
     Help(usize),
+    Update(UpdateOverlay),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -89,6 +106,7 @@ enum OverlayKind {
     Hint,
     Preview,
     Help,
+    Update,
 }
 
 impl Overlay {
@@ -100,6 +118,7 @@ impl Overlay {
             Self::Hint { .. } => OverlayKind::Hint,
             Self::Preview { .. } => OverlayKind::Preview,
             Self::Help(_) => OverlayKind::Help,
+            Self::Update(_) => OverlayKind::Update,
         }
     }
 }
@@ -109,21 +128,23 @@ struct Location {
     path: Option<PathBuf>,
     requested_path: Option<PathBuf>,
     anchor: Anchor,
-    text_byte: Option<usize>,
+    text_byte: Option<TextByte>,
+    table_field: Option<layout::table::TableField>,
     highlight_lines: Option<RangeInclusive<usize>>,
     is_source: bool,
 }
 
 #[derive(Clone)]
 struct Place {
-    location: Location,
-    cursor: Cursor,
+    canvas: Option<trace::CanvasAnchor>,
     curswant: Option<usize>,
-    top: usize,
-    wrapped_byte: Option<usize>,
-    pan: HashMap<usize, usize>,
     source_blocks: HashSet<usize>,
     revealed_spoilers: HashSet<usize>,
+    pan: HashMap<usize, usize>,
+    location: Location,
+    cursor: Cursor,
+    top: usize,
+    wrapped_byte: Option<usize>,
     view: View,
     footnote: Option<String>,
     document_place: Option<Arc<Place>>,
@@ -171,14 +192,50 @@ pub enum Action {
     OpenFile(PathBuf),
 }
 
+/// Document-local rendering inputs, caches, saved anchors and live reload.
+#[derive(Default)]
+struct DocumentState {
+    recorded_position: Option<Position>,
+    marks: BTreeMap<char, Anchor>,
+    watch: Option<LiveReload>,
+    syntax: HighlightCache,
+    layout_cache: layout::LayoutCache,
+    source_blocks: HashSet<usize>,
+    revealed_spoilers: HashSet<usize>,
+    pending_reload: Option<String>,
+}
+
+/// Mutable view preferences and offsets. The per-frame projection lives in viewport.
+struct ViewportState {
+    curswant: Option<usize>,
+    pan: HashMap<usize, usize>,
+    block_overflow: HashMap<usize, usize>,
+    sidebar: bool,
+    focus: bool,
+    trace_enabled: bool,
+}
+
+/// Transient command state, independent of document loading and painting.
+#[derive(Default)]
+struct UiState {
+    operator: Option<PendingOperator>,
+    motion_count: Option<usize>,
+    last_char_search: Option<motion::CharSearch>,
+    prefix: Option<PrefixKey>,
+    pending_y: Option<TableYank>,
+    key_pending: Vec<String>,
+}
+
 pub struct App {
+    input: UiState,
+    viewport_state: ViewportState,
+    document: DocumentState,
     pub config: Config,
     pub icons: IconSet,
     pub doc: Document,
     pub folds: FoldState,
     pub lines: Vec<Line>,
     pub cursor: Cursor,
-    curswant: Option<usize>,
     pub top: usize,
     pub path: Option<PathBuf>,
     requested_path: Option<PathBuf>,
@@ -188,44 +245,28 @@ pub struct App {
     pub session_files: Vec<PathBuf>,
     pub recent_files: Vec<PathBuf>,
     positions: Positions,
-    recorded_position: Option<Position>,
-    marks: BTreeMap<char, Anchor>,
-    watch: Option<LiveReload>,
     previous: Vec<Place>,
     next: Vec<Place>,
     view: View,
     document_place: Option<Arc<Place>>,
     footnote: Option<FootnoteContext>,
-    syntax: HighlightCache,
-    source_blocks: HashSet<usize>,
-    revealed_spoilers: HashSet<usize>,
-    pan: HashMap<usize, usize>,
-    block_overflow: HashMap<usize, usize>,
     capabilities: Capabilities,
     theme: Theme,
     theme_overridden: bool,
     palette: Palette,
     width: usize,
     height: usize,
-    sidebar: bool,
-    focus: bool,
     status: String,
     query: search::Query,
     visual: Option<(Cursor, bool)>,
-    operator: Option<PendingOperator>,
-    motion_count: Option<usize>,
-    last_char_search: Option<motion::CharSearch>,
     overlay: Option<Overlay>,
-    prefix: Option<PrefixKey>,
-    pending_y: Option<TableYank>,
-    pending_reload: Option<String>,
     clipboard: Option<Clipboard>,
     next_clipboard: Option<String>,
     pub last_yank: Option<String>,
     pub reviews: Vec<ReviewComment>,
     pub reviews_expanded: bool,
     pub comment_hint_dismissed: bool,
-    key_pending: Vec<String>,
+    pub update: UpdateManager,
 }
 
 impl App {
@@ -269,13 +310,22 @@ impl App {
         let icons = IconSet::from_config(&config);
         let comment_hint_dismissed = positions.comment_hint_dismissed();
         let mut app = Self {
+            input: UiState::default(),
+            viewport_state: ViewportState {
+                curswant: None,
+                pan: HashMap::new(),
+                block_overflow: HashMap::new(),
+                sidebar: false,
+                focus: false,
+                trace_enabled: true,
+            },
+            document: DocumentState::default(),
             doc,
             config,
             icons,
             folds: FoldState::default(),
             lines: Vec::new(),
             cursor: Cursor::default(),
-            curswant: None,
             top: 0,
             path,
             requested_path,
@@ -285,52 +335,62 @@ impl App {
             session_files,
             recent_files: Vec::new(),
             positions,
-            recorded_position: None,
-            marks: BTreeMap::new(),
-            watch: None,
             previous: Vec::new(),
             next: Vec::new(),
             view: View::Document,
             document_place: None,
             footnote: None,
-            syntax: HighlightCache::default(),
-            source_blocks: HashSet::new(),
-            revealed_spoilers: HashSet::new(),
-            pan: HashMap::new(),
-            block_overflow: HashMap::new(),
             capabilities,
             theme,
             theme_overridden: false,
             palette: Palette::new(theme, capabilities.light),
             width: dimensions.0.max(1),
             height: dimensions.1.max(1),
-            sidebar: false,
-            focus: false,
             status: String::new(),
             query: search::Query::default(),
             visual: None,
-            operator: None,
-            motion_count: None,
-            last_char_search: None,
             overlay: None,
-            prefix: None,
-            pending_y: None,
-            pending_reload: None,
             clipboard: None,
             next_clipboard: None,
             last_yank: None,
             reviews: Vec::new(),
             reviews_expanded: false,
             comment_hint_dismissed,
-            key_pending: Vec::new(),
+            update: UpdateManager::disabled(Lang::detect()),
         };
         app.load_position();
         app.watch();
         app
     }
 
+    pub fn init_updates(&mut self, cli_disabled: bool) {
+        let lang = Lang::detect();
+        let (manager, open_whats_new) = UpdateManager::new(
+            update::default_state_dir(),
+            self.config.check_updates == CheckUpdates::Auto,
+            cli_disabled,
+            lang,
+        );
+        self.update = manager;
+        if open_whats_new && self.overlay.is_none() {
+            self.open_update_overlay(true);
+        }
+    }
+
+    fn open_update_overlay(&mut self, whats_new: bool) {
+        if !self.can_open_overlay(OverlayKind::Update) {
+            return;
+        }
+        self.overlay = Some(Overlay::Update(UpdateOverlay {
+            offset: 0,
+            whats_new,
+            manual_status: update::manual_status(None),
+            manual_feedback: None,
+        }));
+    }
+
     fn load_position(&mut self) {
-        self.recorded_position = None;
+        self.document.recorded_position = None;
         let position = if let Some(path) = self.path.as_deref() {
             self.positions.get(path)
         } else {
@@ -345,31 +405,23 @@ impl App {
         }
         self.palette = Palette::new(self.theme, self.capabilities.light);
         self.folds = FoldState(position.folds.into_iter().collect());
-        self.marks = position.marks;
+        self.document.marks = position.marks;
+        // The incoming document's reviews, not the previous file's, determine
+        // whether to constrain wide blocks when review mode is expanded.
+        self.load_reviews();
         self.rebuild();
         let source = self.doc.resolve(&position.anchor);
-        if let Some(byte) = position.text_byte
-            && let Some(row) = self.wrapped_row(source, byte)
+        if let Some(cursor) =
+            position::resolve(&self.lines, SourceLine(source), position.text_byte.map(TextByte), position.table_field)
         {
-            let col = self.lines[row]
-                .content
-                .iter()
-                .take_while(|glyph| {
-                    !glyph
-                        .copy_range()
-                        .is_some_and(|range| range.contains(&byte))
-                })
-                .map(Glyph::width)
-                .sum();
-            self.cursor = Cursor { row, col };
-            self.fix_column();
-            self.curswant = Some(self.cursor.col);
+            self.cursor = cursor;
+            self.viewport_state.curswant = Some(cursor.col);
+            self.ensure_horizontal_visible();
         } else {
             self.cursor.row = layout::closest(&self.lines, source);
             self.normal_column();
         }
         self.follow();
-        self.load_reviews();
     }
 
     pub fn override_theme(&mut self, theme: Theme) {
@@ -382,12 +434,12 @@ impl App {
     }
 
     fn watch(&mut self) {
-        self.watch = None;
+        self.document.watch = None;
         if self.config.live_reload
             && let Some(path) = &self.requested_path
         {
             match LiveReload::new(path, &self.doc.source) {
-                Ok(watch) => self.watch = Some(watch),
+                Ok(watch) => self.document.watch = Some(watch),
                 Err(error) => self.status = format!("Live reload: {error}"),
             }
         }
@@ -395,6 +447,9 @@ impl App {
 
     pub fn save(&mut self) -> io::Result<()> {
         self.record();
+        if !self.update.suppressed {
+            self.update.mark_seen();
+        }
         self.positions.save()
     }
 
@@ -406,9 +461,10 @@ impl App {
         let place = origin.map_or_else(|| self.location(), |place| place.location.clone());
         let position = Position {
             anchor: place.anchor,
-            text_byte: place.text_byte,
+            text_byte: place.text_byte.map(|b| b.0),
+            table_field: place.table_field,
             folds: Vec::new(),
-            marks: self.marks.clone(),
+            marks: self.document.marks.clone(),
             theme: Some(self.theme),
             updated_at: 0,
         }
@@ -417,10 +473,10 @@ impl App {
                 .as_ref()
                 .map_or(&self.folds, |note| &note.folds),
         );
-        if self.recorded_position.as_ref() == Some(&position) {
+        if self.document.recorded_position.as_ref() == Some(&position) {
             return;
         }
-        self.recorded_position = Some(position.clone());
+        self.document.recorded_position = Some(position.clone());
         if let Some(path) = &self.path {
             self.positions.record(path, position);
         } else if let Some((_, saved)) = &mut self.stdin {
@@ -446,23 +502,19 @@ impl App {
 
     pub fn pan_offset(&self) -> usize {
         self.current_block()
-            .and_then(|id| self.pan.get(&id).copied())
+            .and_then(|id| self.viewport_state.pan.get(&id).copied())
             .unwrap_or(0)
     }
 
     fn location(&self) -> Location {
         let line = self.active_line();
+        let (SourceLine(source), text_byte, table_field) = position::capture(line, self.cursor.col);
         Location {
             path: self.path.clone(),
             requested_path: self.requested_path.clone(),
-            anchor: self.doc.anchor(line.source, line.section),
-            text_byte: match line.copy {
-                layout::CopyLine::Text { .. } => self
-                    .glyph_at_cursor()
-                    .and_then(Glyph::copy_range)
-                    .map(|r| r.start),
-                _ => None,
-            },
+            anchor: self.doc.anchor(source, line.section),
+            text_byte,
+            table_field,
             highlight_lines: self.doc.highlight_lines(),
             is_source: self.doc.is_source,
         }
@@ -474,14 +526,15 @@ impl App {
             _ => None,
         };
         Place {
+            canvas: trace::CanvasAnchor::capture(self.active_line(), self.cursor.col),
             location: self.location(),
             cursor: self.cursor,
-            curswant: self.curswant,
+            curswant: self.viewport_state.curswant,
             top: self.top,
             wrapped_byte,
-            pan: self.pan.clone(),
-            source_blocks: self.source_blocks.clone(),
-            revealed_spoilers: self.revealed_spoilers.clone(),
+            pan: self.viewport_state.pan.clone(),
+            source_blocks: self.document.source_blocks.clone(),
+            revealed_spoilers: self.document.revealed_spoilers.clone(),
             view: self.view,
             footnote: self.footnote.as_ref().map(|note| note.name.clone()),
             document_place: self.document_place.clone(),
@@ -498,95 +551,11 @@ impl App {
     }
 
     fn width_for_document(&self) -> usize {
-        self.width.saturating_sub(
-            self.sidebar_width() + self.review_rail_reserve() + usize::from(self.width >= 8),
-        )
+        self.review_layout().pane_width
     }
 
-    fn review_rail_active_with_comment(&self, comment_open: bool) -> bool {
-        self.view == View::Document
-            && (comment_open || (self.reviews_expanded && self.has_active_reviews()))
-    }
-
-    /// How many columns must be reserved from `width_for_document()` for the right review rail.
-    /// Returns 0 if the centered prose ALREADY has enough natural right margin (zero reflow!).
-    pub(super) fn review_rail_reserve(&self) -> usize {
-        self.review_rail_reserve_with_comment(matches!(self.overlay, Some(Overlay::Comment(_))))
-    }
-
-    pub(super) fn review_rail_reserve_with_comment(&self, comment_open: bool) -> usize {
-        if !self.review_rail_active_with_comment(comment_open) {
-            return 0;
-        }
-        let side = self.sidebar_width();
-        let sb = usize::from(self.width >= 8);
-        let total_avail = self.width.saturating_sub(side + sb);
-        const GAP: usize = 4;
-        const RIGHT_MARGIN: usize = 2;
-        const RAIL_MIN: usize = 32;
-        const RAIL_MAX: usize = 40;
-
-        let natural_doc_x = layout::document_x(&self.config, total_avail, false);
-        let natural_margins = layout::document_margins(total_avail);
-        let natural_body = if self.config.alignment == Alignment::Full {
-            total_avail.saturating_sub(natural_margins * 2)
-        } else {
-            self.config
-                .measure
-                .min(total_avail.saturating_sub(natural_margins * 2))
-        }
-        .max(1);
-        let natural_right = total_avail.saturating_sub(natural_doc_x + natural_body);
-        if natural_right >= GAP + RAIL_MIN + RIGHT_MARGIN {
-            return 0; // Plenty of natural breathing space on the right: NO reflow!
-        }
-        if total_avail < 70 + GAP + RAIL_MIN + RIGHT_MARGIN {
-            return 0; // Too narrow for side rail: fall back to narrow inline push-down.
-        }
-        let rail = (total_avail * 28 / 100).clamp(RAIL_MIN, RAIL_MAX);
-        if total_avail.saturating_sub(rail + GAP + RIGHT_MARGIN) < 70 {
-            return 0;
-        }
-        rail + GAP + RIGHT_MARGIN
-    }
-
-    /// Exact `(x, width)` of the right-margin review rail, anchored close to the prose right edge
-    /// with a 4-column breathing gap. Returns `None` in narrow panes.
     pub(super) fn review_rail_rect(&self) -> Option<(usize, usize)> {
-        self.review_rail_rect_with_comment(matches!(self.overlay, Some(Overlay::Comment(_))))
-    }
-
-    pub(super) fn review_rail_rect_with_comment(&self, comment_open: bool) -> Option<(usize, usize)> {
-        if !self.review_rail_active_with_comment(comment_open) {
-            return None;
-        }
-        let side = self.sidebar_width();
-        let sb = usize::from(self.width >= 8);
-        const GAP: usize = 4;
-        const RIGHT_MARGIN: usize = 2;
-        const RAIL_MIN: usize = 32;
-        const RAIL_MAX: usize = 40;
-
-        let reserve = self.review_rail_reserve_with_comment(comment_open);
-        let doc_pane = self.width.saturating_sub(side + reserve + sb);
-        let doc_x = layout::document_x(&self.config, doc_pane, false);
-        let margins = layout::document_margins(doc_pane);
-        let body = if self.config.alignment == Alignment::Full {
-            doc_pane.saturating_sub(margins * 2)
-        } else {
-            self.config
-                .measure
-                .min(doc_pane.saturating_sub(margins * 2))
-        }
-        .max(1);
-        let prose_right = side + doc_x + body;
-        let max_right = self.width.saturating_sub(sb + RIGHT_MARGIN);
-        let rail_x = prose_right + GAP;
-        if rail_x + RAIL_MIN <= max_right {
-            let rail_w = (max_right - rail_x).clamp(RAIL_MIN, RAIL_MAX);
-            return Some((rail_x, rail_w));
-        }
-        None
+        self.review_layout().rail
     }
 
     pub(super) fn review_rail_width(&self) -> usize {
@@ -594,19 +563,21 @@ impl App {
     }
 
     fn sidebar_width(&self) -> usize {
-        if self.sidebar && self.width >= 85 && self.view == View::Document {
+        if self.viewport_state.sidebar && self.width >= 85 && self.view == View::Document {
             (self.width * 23 / 100).clamp(19, 34)
         } else {
             0
         }
     }
 
-    fn body_height(&self) -> usize {
-        if matches!(self.view, View::Raw(_)) {
-            self.height
-        } else {
-            self.height.saturating_sub(2).max(1)
-        }
+    /// Counters for the latest visible or expanded-search layout pass.
+    pub fn layout_stats(&self) -> layout::LayoutStats {
+        self.document.layout_cache.stats()
+    }
+
+    /// Disable reuse for diagnostics or an uncached benchmark. No relayout is forced.
+    pub fn set_layout_cache_enabled(&mut self, enabled: bool) {
+        self.document.layout_cache.set_enabled(enabled);
     }
 
     fn build_lines(&mut self, all_open: bool) -> Vec<Line> {
@@ -628,7 +599,8 @@ impl App {
         } else {
             (&self.folds, &self.config)
         };
-        layout::build(
+        let review = self.review_layout();
+        let mut lines = layout::build_cached(
             &self.doc,
             folds,
             LayoutOptions {
@@ -637,11 +609,12 @@ impl App {
                 width: if matches!(self.view, View::Raw(_)) {
                     self.width
                 } else {
-                    self.width_for_document()
+                    review.pane_width
                 },
+                breakout_right: review.breakout_right,
                 osc66: self.capabilities.osc66,
                 syntax: self.palette.syntax,
-                source_blocks: &self.source_blocks,
+                source_blocks: &self.document.source_blocks,
                 zoom: if let View::Zoom(id) = self.view {
                     Some(id)
                 } else {
@@ -653,10 +626,17 @@ impl App {
                     None
                 },
                 headless: false,
-                revealed_spoilers: Some(&self.revealed_spoilers),
+                revealed_spoilers: Some(&self.document.revealed_spoilers),
             },
-            &mut self.syntax,
-        )
+            &mut self.document.syntax,
+            &mut self.document.layout_cache,
+        );
+        // The interactive panel replaces only the static Edges appendix.
+        // Keep identical ordinals for expanded search and normal reading.
+        if self.viewport_state.trace_enabled {
+            lines.retain(|line| line.diagram.as_ref().is_none_or(|d| d.row < d.height));
+        }
+        lines
     }
 
     fn rebuild(&mut self) {
@@ -664,12 +644,12 @@ impl App {
             prompt.expanded_search_lines = None;
         }
         self.lines = self.build_lines(false);
-        self.block_overflow.clear();
+        self.viewport_state.block_overflow.clear();
         for line in &self.lines {
             if let Some(id) = line.block {
                 let overflow = line.horizontal_overflow();
                 if overflow > 0 {
-                    let entry = self.block_overflow.entry(id).or_default();
+                    let entry = self.viewport_state.block_overflow.entry(id).or_default();
                     *entry = (*entry).max(overflow);
                 }
             }
@@ -701,15 +681,28 @@ impl App {
     }
 
     fn reposition_place(&mut self, source: usize, place: &Place) {
-        self.cursor.row = place
-            .wrapped_byte
-            .and_then(|byte| self.wrapped_row(source, byte))
+        let resolved = position::resolve(
+            &self.lines,
+            SourceLine(source),
+            place.location.text_byte,
+            place.location.table_field,
+        ).or_else(|| place.canvas.as_ref()?.resolve(&self.lines, source));
+        self.cursor.row = resolved
+            .map(|cursor| cursor.row)
+            .or_else(|| place.wrapped_byte.and_then(|byte| self.wrapped_row(source, byte)))
             .unwrap_or_else(|| layout::closest(&self.lines, source));
         let offset = place.cursor.row.saturating_sub(place.top);
         self.top = self.cursor.row.saturating_sub(offset).min(self.max_top());
         self.ensure_visible();
-        self.curswant = place.curswant;
-        if place.curswant.is_none() && self.visual.is_none() {
+        self.viewport_state.curswant = place.curswant;
+        if let Some(cursor) = resolved {
+            self.cursor.col = cursor.col;
+            if place.canvas.is_some() { self.fix_column(); }
+            if self.viewport_state.curswant == Some(place.cursor.col) {
+                self.viewport_state.curswant = Some(cursor.col);
+            }
+            self.ensure_horizontal_visible();
+        } else if place.curswant.is_none() && self.visual.is_none() {
             self.normal_column();
         } else {
             self.cursor.col = place
@@ -728,14 +721,14 @@ impl App {
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
-        let previous = (self.width, self.width_for_document(), self.sidebar_width());
+        let previous = (self.width, self.review_layout(), self.sidebar_width());
         let dimensions_changed = self.width != width.max(1) || self.height != height.max(1);
         self.width = width.max(1);
         self.height = height.max(1);
         let width_changed = if matches!(self.view, View::Raw(_)) {
             self.width != previous.0
         } else {
-            self.width_for_document() != previous.1 || self.sidebar_width() != previous.2
+            self.review_layout() != previous.1 || self.sidebar_width() != previous.2
         };
         if width_changed {
             self.relayout();
@@ -747,19 +740,22 @@ impl App {
         if let Some(overlay) = &self.overlay {
             let kind = overlay.kind();
             if (kind == OverlayKind::Hint && dimensions_changed)
-                || !ui::overlay_fits(self.width, self.height, kind)
+                || (kind != OverlayKind::Comment && !ui::overlay_fits(self.width, self.height, kind))
             {
                 let overlay = self.overlay.take().unwrap();
                 self.overlay_key(overlay, "Esc");
             }
+        }
+        if matches!(self.overlay, Some(Overlay::Comment(_))) {
+            self.ensure_visible();
         }
         self.apply_pending_reload();
     }
 
     pub fn reload(&mut self, source: String) -> bool {
         if self.gesture_active() {
-            self.pending_reload = (self.doc.source != source).then_some(source);
-            if self.pending_reload.is_some() {
+            self.document.pending_reload = (self.doc.source != source).then_some(source);
+            if self.document.pending_reload.is_some() {
                 self.status = "Reload pending".into();
             } else if self.status == "Reload pending" {
                 self.status.clear();
@@ -778,7 +774,7 @@ impl App {
             Document::parse_with_icons(source, &self.config, &self.icons)
         };
         let old = std::mem::replace(&mut self.doc, doc);
-        let old_source_modes: HashSet<_> = self
+        let old_source_modes: HashSet<_> = self.document
             .source_blocks
             .iter()
             .filter_map(|&block| {
@@ -790,7 +786,7 @@ impl App {
             })
             .map(|(anchor, code)| (self.doc.resolve(&anchor), code))
             .collect();
-        self.source_blocks = self
+        self.document.source_blocks = self
             .doc
             .blocks
             .iter()
@@ -802,12 +798,12 @@ impl App {
                 .then_some(id)
             })
             .collect();
-        self.pan.clear();
-        self.revealed_spoilers.clear();
+        self.viewport_state.pan.clear();
+        self.document.revealed_spoilers.clear();
         self.view = View::Document;
         self.visual = None;
         self.overlay = None;
-        if let Some(watch) = &mut self.watch {
+        if let Some(watch) = &mut self.document.watch {
             watch.accept(self.doc.source.clone());
         }
         self.rebuild();
@@ -819,21 +815,21 @@ impl App {
     }
 
     fn background(&mut self) -> (bool, Action) {
-        let mut changed = false;
-        if let Some(watch) = &mut self.watch {
+        let mut changed = self.update.poll();
+        if let Some(watch) = &mut self.document.watch {
             let result = watch.changed(Instant::now());
             if result.is_ok()
                 && let Some(path) = watch.canonical()
                 && self.path.as_deref() != Some(path)
             {
                 self.path = Some(path.to_path_buf());
-                self.recorded_position = None;
+                self.document.recorded_position = None;
                 changed = true;
             }
             match result {
                 Ok(Some(source)) => changed |= self.reload(source),
                 Err(error) => {
-                    self.pending_reload = None;
+                    self.document.pending_reload = None;
                     self.status = format!("Reload: {error}");
                     changed = true;
                 }
@@ -870,12 +866,12 @@ impl App {
             changed = true;
         }
         let now = Instant::now();
-        if self
+        if self.input
             .pending_y
             .as_ref()
             .is_some_and(|yank| now >= yank.deadline)
         {
-            return (true, Action::Copy(self.pending_y.take().unwrap().markdown));
+            return (true, Action::Copy(self.input.pending_y.take().unwrap().markdown));
         }
         (changed, Action::None)
     }
@@ -895,46 +891,10 @@ impl App {
 
     fn apply_pending_reload(&mut self) {
         if !self.gesture_active()
-            && let Some(source) = self.pending_reload.take()
+            && let Some(source) = self.document.pending_reload.take()
         {
             self.reload(source);
         }
-    }
-
-    fn max_top(&self) -> usize {
-        self.lines.len().saturating_sub(self.body_height())
-    }
-
-    fn ensure_visible(&mut self) {
-        let height = self.body_height();
-        if self.cursor.row < self.top {
-            self.top = self.cursor.row;
-        }
-        if self.cursor.row >= self.top + height {
-            self.top = self.cursor.row.saturating_sub(height - 1);
-        }
-        // Account for narrow-pane inline virtual review rows between top and cursor.row.
-        if self.review_rail_width() == 0 && self.reviews_expanded && self.has_active_reviews() {
-            while self.top < self.cursor.row {
-                let extra = self.inline_extra_rows_in(self.top, self.cursor.row);
-                if (self.cursor.row - self.top) + extra < height {
-                    break;
-                }
-                self.top += 1;
-            }
-        }
-        self.top = self.top.min(self.max_top());
-    }
-
-    fn follow(&mut self) {
-        let height = self.body_height();
-        let scrolloff = self.config.scrolloff.min(height.saturating_sub(1) / 2);
-        if self.cursor.row < self.top + scrolloff {
-            self.top = self.cursor.row.saturating_sub(scrolloff);
-        } else if self.cursor.row >= self.top + height - scrolloff {
-            self.top = self.cursor.row + scrolloff + 1 - height;
-        }
-        self.top = self.top.min(self.max_top());
     }
 
     fn pane_width(&self) -> usize {
@@ -954,7 +914,7 @@ impl App {
     }
 
     fn block_max_overflow(&self, id: usize) -> usize {
-        self.block_overflow.get(&id).copied().unwrap_or(0)
+        self.viewport_state.block_overflow.get(&id).copied().unwrap_or(0)
     }
 
     fn last_glyph_col(&self) -> usize {
@@ -990,13 +950,13 @@ impl App {
         };
         let max_overflow = self.block_max_overflow(id);
         if max_overflow == 0 {
-            self.pan.remove(&id);
+            self.viewport_state.pan.remove(&id);
             return;
         }
         let line = self.active_line();
         if line.content.is_empty() {
-            if matches!(self.curswant, None | Some(0)) {
-                self.pan.remove(&id);
+            if matches!(self.viewport_state.curswant, None | Some(0)) {
+                self.viewport_state.pan.remove(&id);
             }
             return;
         }
@@ -1005,7 +965,7 @@ impl App {
             .glyph_at_cursor()
             .map_or(1, |glyph| glyph.width().max(1));
         let end_col = self.cursor.col + glyph_w;
-        let mut pan = self.pan.get(&id).copied().unwrap_or(0);
+        let mut pan = self.viewport_state.pan.get(&id).copied().unwrap_or(0);
         if self.cursor.col < pan {
             pan = self.cursor.col;
         } else if visible_w > 0 && end_col > pan + visible_w {
@@ -1013,9 +973,9 @@ impl App {
         }
         pan = pan.min(max_overflow);
         if pan == 0 {
-            self.pan.remove(&id);
+            self.viewport_state.pan.remove(&id);
         } else {
-            self.pan.insert(id, pan);
+            self.viewport_state.pan.insert(id, pan);
         }
     }
 
@@ -1025,7 +985,7 @@ impl App {
             .content_start()
             .saturating_sub(line.x + line.prefix.iter().map(|g| g.width()).sum::<usize>())
             .min(line.content_width().saturating_sub(1));
-        self.curswant = None;
+        self.viewport_state.curswant = None;
         self.ensure_horizontal_visible();
     }
 
@@ -1035,7 +995,7 @@ impl App {
             self.cursor.col = 0;
             return;
         }
-        match self.curswant {
+        match self.viewport_state.curswant {
             None if self.visual.is_none() => self.normal_column(),
             want => {
                 let want = want.unwrap_or(0);
@@ -1074,7 +1034,7 @@ impl App {
 
     fn scroll(&mut self, delta: isize) {
         self.top = self.top.saturating_add_signed(delta).min(self.max_top());
-        let end = self.top + self.body_height() - 1;
+        let end = self.viewport().project(self.top).bottom().saturating_sub(1);
         if self.cursor.row < self.top || self.cursor.row > end {
             self.cursor.row = self
                 .cursor
@@ -1083,39 +1043,69 @@ impl App {
                 .min(self.lines.len() - 1);
             self.apply_vertical_column();
             self.query.index = None;
+            self.ensure_visible();
         }
     }
 
     fn screen_position(&mut self, fraction: usize) {
         let offset = self.body_height().saturating_sub(1) * fraction / 2;
-        self.top = self.cursor.row.saturating_sub(offset).min(self.max_top());
+        self.top = self.top_for_offset(self.cursor.row, offset);
     }
 
-    fn screen_row(&mut self, fraction: usize) {
-        let visible = self
-            .body_height()
-            .min(self.lines.len().saturating_sub(self.top));
-        self.cursor.row = self.top + visible.saturating_sub(1) * fraction / 2;
-        self.apply_vertical_column();
-        self.query.index = None;
+    /// Center the contiguous rendered block, including attachments between its rows.
+    /// If the block is too tall, show its header and keep the cursor visible.
+    fn center_block(&mut self) {
+        let Some(id) = self.current_block().filter(|&id| {
+            matches!(
+                self.doc.blocks[id].kind,
+                Kind::Table(_) | Kind::Code { .. } | Kind::Diagram { .. }
+            )
+        }) else {
+            self.screen_position(1);
+            return;
+        };
+
+        let row = self.cursor.row;
+        let start = self.lines[..row]
+            .iter()
+            .rposition(|line| line.block != Some(id))
+            .map_or(0, |i| i + 1);
+        let height = self.body_height();
+        // At most one viewport of rows is needed to decide whether the block fits.
+        let last = row
+            + self.lines[row + 1..]
+                .iter()
+                .take(height)
+                .take_while(|line| line.block == Some(id))
+                .count();
+        let block_height = if last - start >= height {
+            height
+        } else {
+            self.display_height(start, last) + 1
+        };
+        self.top = self.top_for_offset(start, height.saturating_sub(block_height) / 2);
+        if row - start >= height || self.display_height(start, row) >= height {
+            self.cursor.row = start;
+            self.normal_column();
+            self.query.index = None;
+        }
     }
+
 
     fn move_column(&mut self, right: bool) {
-        let mut edges = Vec::new();
-        let mut col = 0;
-        for glyph in &self.active_line().content {
-            if glyph.width() > 0 {
-                edges.push(col);
-            }
-            col += glyph.width();
-        }
+        let mut edges = self.active_line().content.iter().filter(|g| g.width() > 0)
+            .scan(0, |col, glyph| {
+                let edge = *col;
+                *col += glyph.width();
+                Some(edge)
+            });
         if let Some(next) = if right {
-            edges.into_iter().find(|&col| col > self.cursor.col)
+            edges.find(|&col| col > self.cursor.col)
         } else {
-            edges.into_iter().rfind(|&col| col < self.cursor.col)
+            edges.take_while(|&col| col < self.cursor.col).last()
         } {
             self.cursor.col = next;
-            self.curswant = Some(next);
+            self.viewport_state.curswant = Some(next);
         } else if self.visual.is_some() {
             let next = if right {
                 (self.cursor.row + 1).min(self.lines.len() - 1)
@@ -1130,10 +1120,10 @@ impl App {
                     self.active_line().content_width().saturating_sub(1)
                 };
                 self.fix_column();
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
             }
         } else if !self.active_line().content.is_empty() {
-            self.curswant = Some(self.cursor.col);
+            self.viewport_state.curswant = Some(self.cursor.col);
         }
         self.ensure_horizontal_visible();
         self.query.index = None;
@@ -1166,7 +1156,7 @@ impl App {
         };
         let max_overflow = self.block_max_overflow(id);
         if max_overflow == 0 {
-            self.pan.remove(&id);
+            self.viewport_state.pan.remove(&id);
             return;
         }
         let step = if matches!(self.view, View::Zoom(_)) {
@@ -1180,16 +1170,16 @@ impl App {
         } else {
             max_overflow.min(self.last_glyph_col())
         };
-        let current = self.pan.get(&id).copied().unwrap_or(0);
+        let current = self.viewport_state.pan.get(&id).copied().unwrap_or(0);
         let next = if right {
             current.saturating_add(step).min(active_limit)
         } else {
             current.saturating_sub(step)
         };
         if next == 0 {
-            self.pan.remove(&id);
+            self.viewport_state.pan.remove(&id);
         } else {
-            self.pan.insert(id, next);
+            self.viewport_state.pan.insert(id, next);
         }
         let line = self.active_line();
         if line.content.is_empty() {
@@ -1206,7 +1196,7 @@ impl App {
                 .min(max_col);
             if self.cursor.col < min_visible {
                 self.cursor.col = self.first_col_at_or_after(min_visible);
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
             } else {
                 let glyph_w = self
                     .glyph_at_cursor()
@@ -1224,18 +1214,18 @@ impl App {
                     {
                         self.cursor.col = prev;
                     }
-                    self.curswant = Some(self.cursor.col);
+                    self.viewport_state.curswant = Some(self.cursor.col);
                 }
             }
         }
     }
 
     fn clamp_pan(&mut self) {
-        if self.pan.is_empty() {
+        if self.viewport_state.pan.is_empty() {
             return;
         }
-        self.pan.retain(|id, offset| {
-            *offset = (*offset).min(self.block_overflow.get(id).copied().unwrap_or(0));
+        self.viewport_state.pan.retain(|id, offset| {
+            *offset = (*offset).min(self.viewport_state.block_overflow.get(id).copied().unwrap_or(0));
             *offset > 0
         });
     }
@@ -1276,17 +1266,21 @@ impl App {
     }
 
     fn restore_place(&mut self, place: &Place) {
-        self.pan.clone_from(&place.pan);
+        self.viewport_state.pan.clone_from(&place.pan);
         self.clamp_pan();
         let source = self.doc.resolve(&place.location.anchor);
-        let same_row = self.lines.get(place.cursor.row).is_some_and(|line| {
+        let same_row = place.canvas.is_none() && self.lines.get(place.cursor.row).is_some_and(|line| {
+            if let Some(byte) = place.location.text_byte {
+                return position::capture(line, place.cursor.col)
+                    == (SourceLine(source), Some(byte), place.location.table_field);
+            }
             line.source == source && place.wrapped_byte.is_none_or(|byte| {
                 matches!(&line.copy, layout::CopyLine::Text { bytes, .. } if bytes.start == byte)
             })
         });
         if same_row {
             self.cursor = place.cursor;
-            self.curswant = place.curswant;
+            self.viewport_state.curswant = place.curswant;
             self.top = place.top.min(self.max_top());
             self.fix_column();
             self.ensure_visible();
@@ -1403,7 +1397,7 @@ impl App {
             self.push_history();
         }
         self.visual = None;
-        self.curswant = None;
+        self.viewport_state.curswant = None;
         self.unfold_to(source);
         self.move_to(layout::closest(&self.lines, source));
     }
@@ -1470,6 +1464,7 @@ impl App {
             scan_note,
             kind,
             input: String::new(),
+            toc_level: 0,
             choice: if kind == PromptKind::Toc {
                 self.active_line().section.unwrap_or(0)
             } else {
@@ -1500,19 +1495,23 @@ impl App {
             OverlayKind::Hint => "hints",
             OverlayKind::Preview => "preview",
             OverlayKind::Help => "help",
+            OverlayKind::Update => "updates",
         };
         self.status = format!("Too small for {name}");
         false
     }
 
-    fn toc_items(&self, query: &str) -> Vec<usize> {
+    fn toc_items(&self, prompt: &Prompt) -> Vec<usize> {
         let mut matches: Vec<_> = self
             .doc
             .sections
             .iter()
             .enumerate()
             .filter_map(|(i, section)| {
-                navigation::fuzzy(query, &self.doc.folds[section.fold].title)
+                if prompt.toc_level != 0 && section.level != prompt.toc_level {
+                    return None;
+                }
+                navigation::fuzzy(&prompt.input, &self.doc.folds[section.fold].title)
                     .map(|score| (score, i))
             })
             .collect();
@@ -1547,7 +1546,7 @@ impl App {
                         }
                     }
                     PromptKind::Toc => {
-                        if let Some(id) = self.toc_items(&prompt.input).get(prompt.choice) {
+                        if let Some(id) = self.toc_items(&prompt).get(prompt.choice) {
                             let fold = &self.doc.folds[self.doc.sections[*id].fold];
                             self.jump_to_source(*fold.lines.start(), true);
                         }
@@ -1560,12 +1559,16 @@ impl App {
                 }
                 return Action::None;
             }
+            "Left" | "Right" if prompt.kind == PromptKind::Toc => {
+                prompt.toc_level = (prompt.toc_level + if key == "Right" { 1 } else { 6 }) % 7;
+                prompt.choice = 0;
+            }
             "Up" | "Ctrl-p" => {
                 prompt.choice = prompt.choice.saturating_sub(1);
             }
             "Down" | "Ctrl-n" | "Tab" => {
                 let count = if prompt.kind == PromptKind::Toc {
-                    self.toc_items(&prompt.input).len()
+                    self.toc_items(&prompt).len()
                 } else {
                     prompt.filtered().len()
                 };
@@ -1610,13 +1613,13 @@ impl App {
         let mut links = Vec::new();
         let mut copies = Vec::new();
         let mut blocks = HashSet::new();
-        let bottom = (self.top + self.body_height()).min(self.lines.len());
+        let bottom = self.viewport().project(self.top).bottom();
         for row in self.top..bottom {
             let line = &self.lines[row];
             if link {
                 let pan = line
                     .block
-                    .and_then(|id| self.pan.get(&id).copied())
+                    .and_then(|id| self.viewport_state.pan.get(&id).copied())
                     .unwrap_or(0);
                 let width = line
                     .width
@@ -1708,7 +1711,7 @@ impl App {
                     if let Some((row, col, target)) = links.get(index) {
                         self.move_to(*row);
                         self.cursor.col = *col;
-                        self.curswant = Some(*col);
+                        self.viewport_state.curswant = Some(*col);
                         self.ensure_horizontal_visible();
                         return self.activate(target.clone());
                     }
@@ -1749,18 +1752,128 @@ impl App {
             Overlay::Help(offset) => {
                 if matches!(key, "j" | "k" | "Down" | "Up") {
                     self.overlay = Some(Overlay::Help(if matches!(key, "j" | "Down") {
-                        (offset + 1).min(ui::HELP_LEN - 1)
+                        (offset + 1).min(ui::help_max_offset(self))
                     } else {
                         offset.saturating_sub(1)
                     }));
                 }
                 Action::None
             }
+            Overlay::Update(mut state) => {
+                let lang = self.update.lang;
+                match key {
+                    "Esc" | "q" | "Ctrl-c" => {
+                        if state.whats_new {
+                            self.update.mark_seen();
+                        }
+                        Action::None
+                    }
+                    "j" | "Down" | "Ctrl-n" => {
+                        let max = ui::update_max_offset(self, &state);
+                        state.offset = (state.offset + 1).min(max);
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "k" | "Up" | "Ctrl-p" => {
+                        state.offset = state.offset.saturating_sub(1);
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "PageDown" | "Space" | "Ctrl-d" | "Ctrl-f" => {
+                        let max = ui::update_max_offset(self, &state);
+                        state.offset = (state.offset + 8).min(max);
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "PageUp" | "Ctrl-u" | "Ctrl-b" => {
+                        state.offset = state.offset.saturating_sub(8);
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "g" | "Home" => {
+                        state.offset = 0;
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "G" | "End" => {
+                        state.offset = ui::update_max_offset(self, &state);
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "m" => {
+                        match update::install_manuals(None) {
+                            Ok(res) => {
+                                state.manual_status = update::manual_status(None);
+                                let short = update::abbreviate_home(&res.base_dir);
+                                state.manual_feedback = Some((
+                                    true,
+                                    match lang {
+                                        Lang::En => {
+                                            format!("Installed EN & ZH manuals to {short}")
+                                        }
+                                        Lang::Zh => {
+                                            format!("已安装中英文手册至 {short}")
+                                        }
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                state.manual_feedback = Some((
+                                    false,
+                                    match lang {
+                                        Lang::En => format!("Manual install failed: {err}"),
+                                        Lang::Zh => format!("手册安装失败: {err}"),
+                                    },
+                                ));
+                            }
+                        }
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "y" => {
+                        let cmd = self.update.install.upgrade_command();
+                        self.overlay = Some(Overlay::Update(state));
+                        match cmd {
+                            Some(cmd) => Action::Copy(cmd),
+                            None => {
+                                self.status = self.update.install.upgrade_hint(lang);
+                                Action::None
+                            }
+                        }
+                    }
+                    "r" => {
+                        self.update.trigger_refresh();
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                    "d" => {
+                        if let Some(ver) =
+                            self.update.remote_update_version().map(str::to_owned)
+                        {
+                            self.update.dismiss_remote();
+                            if state.whats_new {
+                                self.update.mark_seen();
+                            }
+                            self.status = match lang {
+                                Lang::En => format!("Dismissed update notice for v{ver}"),
+                                Lang::Zh => format!("已忽略 v{ver} 更新提醒"),
+                            };
+                        } else {
+                            self.overlay = Some(Overlay::Update(state));
+                        }
+                        Action::None
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::Update(state));
+                        Action::None
+                    }
+                }
+            }
         }
     }
 
     fn take_count(&mut self) -> usize {
-        self.motion_count.take().unwrap_or(1).max(1)
+        self.input.motion_count.take().unwrap_or(1).max(1)
     }
 
     fn yank_selection(&mut self, selection: Selection) -> Action {
@@ -1772,7 +1885,7 @@ impl App {
             .iter()
             .any(|line| matches!(line.copy, layout::CopyLine::Table { .. }))
         {
-            self.pending_y = Some(TableYank {
+            self.input.pending_y = Some(TableYank {
                 deadline: Instant::now() + Duration::from_millis(380),
                 markdown: layout::semantic_copy(&self.doc, &self.lines, selection, false),
                 tsv: layout::semantic_copy(&self.doc, &self.lines, selection, true),
@@ -1815,14 +1928,14 @@ impl App {
             }
             "0" => {
                 self.cursor.col = 0;
-                self.curswant = Some(0);
+                self.viewport_state.curswant = Some(0);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Exclusive)
             }
             "^" => {
                 self.cursor.col = motion::first_non_blank(self.active_line());
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Exclusive)
@@ -1833,7 +1946,7 @@ impl App {
                 }
                 self.cursor.col = motion::line_end(self.active_line());
                 self.fix_column();
-                self.curswant = Some(usize::MAX);
+                self.viewport_state.curswant = Some(usize::MAX);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Inclusive)
@@ -1844,7 +1957,7 @@ impl App {
                     let op_last = for_operator && step + 1 == count;
                     self.cursor = motion::step_word_forward(&self.lines, self.cursor, big, op_last);
                 }
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
                 self.ensure_horizontal_visible();
@@ -1855,7 +1968,7 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_backward(&self.lines, self.cursor, big);
                 }
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
                 self.ensure_horizontal_visible();
@@ -1866,7 +1979,7 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_end_forward(&self.lines, self.cursor, big);
                 }
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
                 self.ensure_horizontal_visible();
@@ -1903,7 +2016,7 @@ impl App {
             "%" => {
                 if let Some(target) = motion::matching_bracket(&self.lines, self.cursor) {
                     self.cursor = target;
-                    self.curswant = Some(self.cursor.col);
+                    self.viewport_state.curswant = Some(self.cursor.col);
                     self.query.index = None;
                     self.follow();
                     self.ensure_horizontal_visible();
@@ -1913,13 +2026,14 @@ impl App {
                 }
             }
             ";" | "," => {
-                let mut search = self.last_char_search?;
+                let mut search = self.input.last_char_search?;
                 if key == "," {
                     search.forward = !search.forward;
                 }
-                let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
+                let col =
+                    motion::find_char(self.active_line(), self.cursor.col, search, count, true)?;
                 self.cursor.col = col;
-                self.curswant = Some(col);
+                self.viewport_state.curswant = Some(col);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(if search.forward {
@@ -1950,7 +2064,7 @@ impl App {
                 for _ in 0..count {
                     self.cursor = motion::step_word_end_backward(&self.lines, self.cursor, big);
                 }
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.query.index = None;
                 self.follow();
                 self.ensure_horizontal_visible();
@@ -1961,7 +2075,7 @@ impl App {
                     self.move_by((count - 1) as isize);
                 }
                 self.cursor.col = motion::last_non_blank(self.active_line());
-                self.curswant = Some(self.cursor.col);
+                self.viewport_state.curswant = Some(self.cursor.col);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(MotionKind::Inclusive)
@@ -2001,10 +2115,11 @@ impl App {
                     return None;
                 };
                 let search = motion::CharSearch { ch, forward, till };
-                self.last_char_search = Some(search);
-                let col = motion::find_char(self.active_line(), self.cursor.col, search, count)?;
+                self.input.last_char_search = Some(search);
+                let col =
+                    motion::find_char(self.active_line(), self.cursor.col, search, count, false)?;
                 self.cursor.col = col;
-                self.curswant = Some(col);
+                self.viewport_state.curswant = Some(col);
                 self.ensure_horizontal_visible();
                 self.query.index = None;
                 Some(if forward {
@@ -2033,6 +2148,7 @@ impl App {
                 self.fold_change(&format!("z{key}"));
             }
             (PrefixKey::Fold, "z") => self.screen_position(1),
+            (PrefixKey::Fold, "Z") => self.center_block(),
             (PrefixKey::Fold, "t") => self.screen_position(0),
             (PrefixKey::Fold, "b") => self.screen_position(2),
             (PrefixKey::Fold, "h") => {
@@ -2049,7 +2165,7 @@ impl App {
                     }
                 }
             }
-            (PrefixKey::Fold, "f") => self.focus = !self.focus,
+            (PrefixKey::Fold, "f") => self.viewport_state.focus = !self.viewport_state.focus,
             (PrefixKey::Fold, "i") => {
                 self.config.org_indent = !self.config.org_indent;
                 self.relayout();
@@ -2117,12 +2233,12 @@ impl App {
                 self.status = format!("List spacing: {:?}", self.config.list_spacing);
             }
             (PrefixKey::Mark, key) if alphabet_key(key).is_some() => {
-                self.marks
+                self.document.marks
                     .insert(alphabet_key(key).unwrap(), self.location().anchor);
                 self.status = format!("Mark {key} set");
             }
             (PrefixKey::Recall, key) if alphabet_key(key).is_some() => {
-                if let Some(anchor) = self.marks.get(&alphabet_key(key).unwrap()) {
+                if let Some(anchor) = self.document.marks.get(&alphabet_key(key).unwrap()) {
                     self.jump_to_source(self.doc.resolve(anchor), true);
                 } else {
                     self.status = format!("Mark {key} is unset");
@@ -2134,15 +2250,15 @@ impl App {
     }
 
     fn enter_visual(&mut self, linewise: bool) {
-        self.operator = None;
-        self.motion_count = None;
+        self.input.operator = None;
+        self.input.motion_count = None;
         if let Some((_, current)) = self.visual
             && current == linewise
         {
             self.visual = None;
         } else {
-            if !linewise && self.curswant.is_none() && self.cursor.col > 0 {
-                self.curswant = Some(self.cursor.col);
+            if !linewise && self.viewport_state.curswant.is_none() && self.cursor.col > 0 {
+                self.viewport_state.curswant = Some(self.cursor.col);
             }
             self.visual = Some((
                 self.visual.map_or(self.cursor, |(anchor, _)| anchor),
@@ -2153,14 +2269,14 @@ impl App {
 
     fn operator_key(&mut self, key: &str) -> Action {
         if matches!(key, "Esc" | "Ctrl-c") {
-            self.operator = None;
-            self.motion_count = None;
-            self.prefix = None;
+            self.input.operator = None;
+            self.input.motion_count = None;
+            self.input.prefix = None;
             return Action::None;
         }
-        if let Some(prefix) = self.prefix.take() {
+        if let Some(prefix) = self.input.prefix.take() {
             let count = self.take_count();
-            self.operator = None;
+            self.input.operator = None;
             if let PrefixKey::TextObject { around } = prefix {
                 if let Some(selection) =
                     motion::text_object(&self.lines, self.cursor, around, key, count)
@@ -2171,14 +2287,14 @@ impl App {
             }
             let origin = self.cursor;
             let origin_top = self.top;
-            let origin_curswant = self.curswant;
-            let origin_pan = self.pan.clone();
+            let origin_curswant = self.viewport_state.curswant;
+            let origin_pan = self.viewport_state.pan.clone();
             if let Some(kind) = self.apply_prefixed_motion(prefix, key, count, true) {
                 let end = self.cursor;
                 self.cursor = origin;
                 self.top = origin_top;
-                self.curswant = origin_curswant;
-                self.pan = origin_pan;
+                self.viewport_state.curswant = origin_curswant;
+                self.viewport_state.pan = origin_pan;
                 if let Some(selection) =
                     motion::selection_for_motion(&self.lines, origin, end, kind)
                 {
@@ -2187,27 +2303,27 @@ impl App {
             } else {
                 self.cursor = origin;
                 self.top = origin_top;
-                self.curswant = origin_curswant;
-                self.pan = origin_pan;
+                self.viewport_state.curswant = origin_curswant;
+                self.viewport_state.pan = origin_pan;
             }
             return Action::None;
         }
         if let Some(digit) = digit_key(key)
-            && (digit > 0 || self.motion_count.is_some())
+            && (digit > 0 || self.input.motion_count.is_some())
         {
-            let next = self
+            let next = self.input
                 .motion_count
                 .unwrap_or(0)
                 .saturating_mul(10)
                 .saturating_add(digit)
                 .min(9999);
-            self.motion_count = Some(next);
+            self.input.motion_count = Some(next);
             return Action::None;
         }
         match key {
             "y" => {
                 let count = self.take_count();
-                self.operator = None;
+                self.input.operator = None;
                 let end_row = (self.cursor.row + count - 1).min(self.lines.len() - 1);
                 let selection = Selection {
                     anchor: Cursor {
@@ -2223,63 +2339,75 @@ impl App {
                 return self.yank_selection(selection);
             }
             "i" => {
-                self.prefix = Some(PrefixKey::TextObject { around: false });
+                self.input.prefix = Some(PrefixKey::TextObject { around: false });
                 return Action::None;
             }
             "a" => {
-                self.prefix = Some(PrefixKey::TextObject { around: true });
+                self.input.prefix = Some(PrefixKey::TextObject { around: true });
                 return Action::None;
             }
             "f" | "F" | "t" | "T" => {
-                self.prefix = Some(PrefixKey::FindChar {
+                self.input.prefix = Some(PrefixKey::FindChar {
                     forward: matches!(key, "f" | "t"),
                     till: matches!(key, "t" | "T"),
                 });
                 return Action::None;
             }
             "g" => {
-                self.prefix = Some(PrefixKey::Go);
+                self.input.prefix = Some(PrefixKey::Go);
                 return Action::None;
             }
             "]" => {
-                self.prefix = Some(PrefixKey::Next);
+                self.input.prefix = Some(PrefixKey::Next);
                 return Action::None;
             }
             "[" => {
-                self.prefix = Some(PrefixKey::Previous);
+                self.input.prefix = Some(PrefixKey::Previous);
                 return Action::None;
             }
             _ => (),
         }
         let count = self.take_count();
-        self.operator = None;
+        self.input.operator = None;
         let origin = self.cursor;
         let origin_top = self.top;
-        let origin_curswant = self.curswant;
-        let origin_pan = self.pan.clone();
+        let origin_curswant = self.viewport_state.curswant;
+        let origin_pan = self.viewport_state.pan.clone();
         if let Some(kind) = self.apply_motion(key, count, true) {
             let end = self.cursor;
             self.cursor = origin;
             self.top = origin_top;
-            self.curswant = origin_curswant;
-            self.pan = origin_pan;
+            self.viewport_state.curswant = origin_curswant;
+            self.viewport_state.pan = origin_pan;
             if let Some(selection) = motion::selection_for_motion(&self.lines, origin, end, kind) {
                 return self.yank_selection(selection);
             }
         } else {
             self.cursor = origin;
             self.top = origin_top;
-            self.curswant = origin_curswant;
-            self.pan = origin_pan;
+            self.viewport_state.curswant = origin_curswant;
+            self.viewport_state.pan = origin_pan;
         }
         Action::None
     }
 
+    fn draft_hidden(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Comment(_)))
+            && !ui::overlay_fits(self.width, self.height, OverlayKind::Comment)
+    }
+
     pub fn key(&mut self, key: &str) -> Action {
-        if self.overlay.is_none() && self.pending_y.is_none() && self.pending_reload.is_none() {
+        if self.draft_hidden() {
+            return Action::None;
+        }
+        if self.overlay.is_none() && self.input.pending_y.is_none() && self.document.pending_reload.is_none() {
             self.status.clear();
         }
+        let review = matches!(self.overlay, Some(Overlay::Comment(_) | Overlay::Reviews(_)));
         let action = self.handle_key(key);
+        if review && self.overlay.is_none() && self.trace_dock_height() > 0 {
+            self.ensure_visible();
+        }
         if let Action::Copy(text) = &action
             && !text.is_empty()
         {
@@ -2290,20 +2418,20 @@ impl App {
     }
 
     fn handle_key(&mut self, key: &str) -> Action {
-        if self.pending_y.is_some() && matches!(key, "t" | "c") {
-            let yank = self.pending_y.take().unwrap();
+        if self.input.pending_y.is_some() && matches!(key, "t" | "c") {
+            let yank = self.input.pending_y.take().unwrap();
             return Action::Copy(if key == "t" { yank.tsv } else { yank.csv });
         }
-        if let Some(yank) = &mut self.pending_y {
+        if let Some(yank) = &mut self.input.pending_y {
             yank.deadline = Instant::now();
         }
         if let Some(overlay) = self.overlay.take() {
             return self.overlay_key(overlay, key);
         }
-        if self.operator.is_some() {
+        if self.input.operator.is_some() {
             return self.operator_key(key);
         }
-        if let Some(prefix) = self.prefix.take() {
+        if let Some(prefix) = self.input.prefix.take() {
             if let PrefixKey::TextObject { around } = prefix {
                 let count = self.take_count();
                 if let Some(sel) =
@@ -2311,13 +2439,17 @@ impl App {
                 {
                     self.visual = Some((sel.anchor, sel.linewise));
                     self.cursor = sel.end;
-                    self.curswant = Some(self.cursor.col);
+                    self.viewport_state.curswant = Some(self.cursor.col);
                     self.follow();
                     self.ensure_horizontal_visible();
                 }
                 return Action::None;
             }
             match (prefix, key) {
+                (PrefixKey::Go, "D") => {
+                    self.toggle_trace();
+                    return Action::None;
+                }
                 (PrefixKey::Go, "f") => return self.follow_at_cursor(),
                 (PrefixKey::Go, "x") => return self.open_at_cursor(),
                 (PrefixKey::Go, "y") => return self.yank_target(),
@@ -2330,11 +2462,12 @@ impl App {
                     return Action::None;
                 }
                 (PrefixKey::Go, "R") => {
-                    let before = self.review_rail_reserve();
+                    let before = self.review_layout();
                     self.reviews_expanded = !self.reviews_expanded;
-                    if self.review_rail_reserve() != before {
+                    if self.review_layout() != before {
                         self.relayout();
                     }
+                    self.ensure_visible();
                     self.status = if self.reviews_expanded {
                         "Reviews expanded".into()
                     } else {
@@ -2353,6 +2486,10 @@ impl App {
                 }
                 (PrefixKey::Go, "s") => {
                     self.toggle_spoiler(false);
+                    return Action::None;
+                }
+                (PrefixKey::Go, "U") => {
+                    self.open_update_overlay(false);
                     return Action::None;
                 }
                 (PrefixKey::Next | PrefixKey::Previous, "l") => {
@@ -2378,26 +2515,26 @@ impl App {
         }
         if let Some(selection) = self.selection() {
             if let Some(digit) = digit_key(key)
-                && (digit > 0 || self.motion_count.is_some())
+                && (digit > 0 || self.input.motion_count.is_some())
             {
-                let next = self
+                let next = self.input
                     .motion_count
                     .unwrap_or(0)
                     .saturating_mul(10)
                     .saturating_add(digit)
                     .min(9999);
-                self.motion_count = Some(next);
+                self.input.motion_count = Some(next);
                 return Action::None;
             }
             match key {
                 "y" => {
                     self.visual = None;
-                    self.motion_count = None;
+                    self.input.motion_count = None;
                     return self.yank_selection(selection);
                 }
                 "c" => {
                     self.visual = None;
-                    self.motion_count = None;
+                    self.input.motion_count = None;
                     self.open_comment_from_selection(selection);
                     return Action::None;
                 }
@@ -2406,23 +2543,23 @@ impl App {
                         let current = self.cursor;
                         self.visual = Some((current, linewise));
                         self.cursor = anchor;
-                        self.curswant = Some(self.cursor.col);
+                        self.viewport_state.curswant = Some(self.cursor.col);
                         self.follow();
                         self.ensure_horizontal_visible();
                     }
-                    self.motion_count = None;
+                    self.input.motion_count = None;
                     return Action::None;
                 }
                 "i" => {
-                    self.prefix = Some(PrefixKey::TextObject { around: false });
+                    self.input.prefix = Some(PrefixKey::TextObject { around: false });
                     return Action::None;
                 }
                 "a" => {
-                    self.prefix = Some(PrefixKey::TextObject { around: true });
+                    self.input.prefix = Some(PrefixKey::TextObject { around: true });
                     return Action::None;
                 }
                 "f" | "F" | "t" | "T" => {
-                    self.prefix = Some(PrefixKey::FindChar {
+                    self.input.prefix = Some(PrefixKey::FindChar {
                         forward: matches!(key, "f" | "t"),
                         till: matches!(key, "t" | "T"),
                     });
@@ -2441,14 +2578,14 @@ impl App {
             "q" | "Ctrl-c" => return Action::Quit,
             "Esc" => {
                 self.visual = None;
-                self.operator = None;
-                self.motion_count = None;
+                self.input.operator = None;
+                self.input.motion_count = None;
                 self.status.clear();
-                self.key_pending.clear();
+                self.input.key_pending.clear();
             }
             "y" => {
-                self.operator = Some(PendingOperator::Yank);
-                self.motion_count = None;
+                self.input.operator = Some(PendingOperator::Yank);
+                self.input.motion_count = None;
             }
             "j" | "Down" => self.move_by(1),
             "k" | "Up" => self.move_by(-1),
@@ -2456,14 +2593,14 @@ impl App {
             "l" | "Right" => self.move_column(true),
             "W" if matches!(self.current_kind(), Some(Kind::Code { .. } | Kind::SourceFile { .. })) => {
                 self.config.code_wrap = !self.config.code_wrap;
-                self.pan.clear();
+                self.viewport_state.pan.clear();
                 self.relayout();
             }
             "w" | "W" | "b" | "B" | "E" | "0" | "^" | "$" | "{" | "}" | "%" | ";" | "," => {
                 let _ = self.apply_motion(key, 1, false);
             }
             "F" => {
-                self.prefix = Some(PrefixKey::FindChar {
+                self.input.prefix = Some(PrefixKey::FindChar {
                     forward: false,
                     till: false,
                 });
@@ -2477,10 +2614,10 @@ impl App {
             "H" => self.screen_row(0),
             "M" => self.screen_row(1),
             "L" => self.screen_row(2),
-            "g" => self.prefix = Some(PrefixKey::Go),
+            "g" => self.input.prefix = Some(PrefixKey::Go),
             "Home" => self.move_to(0),
             "G" | "End" => self.move_to(self.lines.len() - 1),
-            "z" => self.prefix = Some(PrefixKey::Fold),
+            "z" => self.input.prefix = Some(PrefixKey::Fold),
             "Tab" => self.fold_change("za"),
             "1" | "2" | "3" | "4" | "5" | "6" => self.fold_change(key),
             "v" => self.enter_visual(false),
@@ -2493,7 +2630,7 @@ impl App {
                 self.toggle_table_cards();
             }
             "T" => {
-                self.sidebar = !self.sidebar;
+                self.viewport_state.sidebar = !self.viewport_state.sidebar;
                 self.relayout();
             }
             "r" => self.open_prompt(PromptKind::Files),
@@ -2527,13 +2664,14 @@ impl App {
                 self.word_search(true);
                 self.clamp_pan();
             }
-            "]" => self.prefix = Some(PrefixKey::Next),
-            "[" => self.prefix = Some(PrefixKey::Previous),
-            "m" => self.prefix = Some(PrefixKey::Mark),
-            "'" => self.prefix = Some(PrefixKey::Recall),
+            "]" => self.input.prefix = Some(PrefixKey::Next),
+            "[" => self.input.prefix = Some(PrefixKey::Previous),
+            "m" => self.input.prefix = Some(PrefixKey::Mark),
+            "'" => self.input.prefix = Some(PrefixKey::Recall),
             "Ctrl-o" => self.history(true),
             "Ctrl-i" | "Alt-i" => self.history(false),
             "f" => self.hints(true),
+            "K" if self.preview_edges() => (),
             "K" => self.preview(),
             "Enter" => {
                 if self.toggle_spoiler(true) {
@@ -2542,7 +2680,9 @@ impl App {
                 if let Some(target) = self.current_target() {
                     return self.activate(target);
                 }
-                if matches!(self.current_kind(), Some(Kind::Table(_) | Kind::Diagram { .. })) {
+                if matches!(self.current_kind(), Some(Kind::Table(_) | Kind::Diagram { .. }))
+                    || (self.config.kitty_math && matches!(self.current_kind(), Some(Kind::Math { .. })))
+                {
                     self.open_view(false);
                 }
             }
@@ -2563,8 +2703,8 @@ impl App {
                         Kind::Diagram { .. } | Kind::Math { .. }
                     )
                 {
-                    if !self.source_blocks.remove(&id) {
-                        self.source_blocks.insert(id);
+                    if !self.document.source_blocks.remove(&id) {
+                        self.document.source_blocks.insert(id);
                     }
                     self.relayout();
                 }
@@ -2587,16 +2727,17 @@ impl App {
                 Overlay::Prompt(_)
                     | Overlay::Comment(_)
                     | Overlay::Reviews(_)
-                    | Overlay::Hint { .. },
+                    | Overlay::Hint { .. }
+                    | Overlay::Update(_),
             )
         ) || self.config.keys.is_empty()
         {
             return self.key(key);
         }
-        self.key_pending.push(key.into());
-        let sequence = self.key_pending.join(" ");
+        self.input.key_pending.push(key.into());
+        let sequence = self.input.key_pending.join(" ");
         if let Some(mapping) = self.config.keys.get(&sequence).cloned() {
-            self.key_pending.clear();
+            self.input.key_pending.clear();
             return self.run_mapping(&mapping);
         }
         if self.config.keys.keys().any(|binding| {
@@ -2606,7 +2747,7 @@ impl App {
         }) {
             return Action::None;
         }
-        let pending = std::mem::take(&mut self.key_pending);
+        let pending = std::mem::take(&mut self.input.key_pending);
         for key in pending {
             let action = self.key(&key);
             if action != Action::None {
@@ -2663,21 +2804,17 @@ impl App {
                         let section = &self.doc.sections[id];
                         self.jump_to_source(*self.doc.folds[section.fold].lines.start(), true);
                     }
-                } else {
-                    let row = self.top
-                        + y.saturating_sub(usize::from(!matches!(self.view, View::Raw(_))));
-                    self.move_to(row);
-                    let line = self.active_line();
-                    let prefix = line.prefix.iter().map(|g| g.width()).sum::<usize>();
+                } else if let Some(row) = self.hit_row(y) {
+                    let line = &self.lines[row];
                     let pan = line
                         .block
-                        .and_then(|id| self.pan.get(&id).copied())
+                        .and_then(|id| self.viewport_state.pan.get(&id).copied())
                         .unwrap_or(0);
-                    self.cursor.col = x
-                        .saturating_sub(self.sidebar_width() + line.x + prefix)
-                        .saturating_add(pan);
+                    let origin = viewport::ContentOrigin::new(line, self.sidebar_width(), pan);
+                    self.move_to(row);
+                    self.cursor.col = origin.document(viewport::ScreenCol(x)).0;
                     self.fix_column();
-                    self.curswant = Some(self.cursor.col);
+                    self.viewport_state.curswant = Some(self.cursor.col);
                     self.ensure_horizontal_visible();
                 }
             }
@@ -2861,6 +2998,7 @@ fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Resul
             }
         }
     }
+    let mut math_preview = math_preview::Preview::default();
     let mut dirty = true;
     let mut queued = VecDeque::new();
     while terminal::pending_signal().is_none() {
@@ -2868,9 +3006,9 @@ fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Resul
         if dispatch(app, terminal, background)? {
             break;
         }
-        if dirty || changed {
+        if math_preview.poll() || dirty || changed {
             let (rows, cursor) = ui::frame(app);
-            terminal.draw(rows, cursor)?;
+            terminal.draw_with_preview(rows, cursor, math_preview.frame(app))?;
             dirty = false;
         }
         let input = if let Some(input) = queued.pop_front() {
@@ -2913,7 +3051,7 @@ fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Resul
                 terminal.invalidate();
                 Action::None
             }
-            Event::Mouse(event) => app.mouse(event.column.into(), event.row.into(), event.kind),
+            Event::Mouse(event) if app.overlay.is_none() => app.mouse(event.column.into(), event.row.into(), event.kind),
             _ => Action::None,
         };
         if dispatch(app, terminal, action)? {
@@ -2927,7 +3065,7 @@ fn event_loop(app: &mut App, terminal: &mut Terminal, input: &[u8]) -> io::Resul
 fn dispatch(app: &mut App, terminal: &mut Terminal, action: Action) -> io::Result<bool> {
     match action {
         Action::Quit => {
-            if let Some(yank) = app.pending_y.take() {
+            if let Some(yank) = app.input.pending_y.take() {
                 dispatch(app, terminal, Action::Copy(yank.markdown))?;
             }
             return Ok(true);
@@ -3014,7 +3152,7 @@ fn edit(
                 let path = navigation::canonical_path(current);
                 if app.path.as_ref() != Some(&path) {
                     app.path = Some(path);
-                    app.recorded_position = None;
+                    app.document.recorded_position = None;
                 }
                 app.reload(source);
             }
@@ -3092,6 +3230,7 @@ pub fn write_headless_document(
             config,
             icons: None,
             width,
+            breakout_right: None,
             osc66: false,
             syntax: crate::theme::SyntaxTheme::GruvboxLight,
             source_blocks: &HashSet::new(),

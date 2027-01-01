@@ -626,6 +626,7 @@ pub struct Terminal {
     enhanced_keys: bool,
     rows: Vec<Row>,
     cursor: Option<(usize, usize)>,
+    preview: Option<Arc<str>>,
 }
 
 impl Terminal {
@@ -637,6 +638,7 @@ impl Terminal {
             enhanced_keys: false,
             rows: Vec::new(),
             cursor: None,
+            preview: None,
         };
         result.resume()?;
         Ok(result)
@@ -673,7 +675,13 @@ impl Terminal {
         if PANIC_RESTORED.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
-        restore_terminal(&mut self.out.lock(), self.mouse, self.enhanced_keys)
+        let cleanup = if self.preview.take().is_some() {
+            self.write(&delete_preview())
+        } else {
+            Ok(())
+        };
+        let restored = restore_terminal(&mut self.out.lock(), self.mouse, self.enhanced_keys);
+        cleanup.and(restored)
     }
 
     pub fn write(&mut self, bytes: &str) -> io::Result<()> {
@@ -688,6 +696,15 @@ impl Terminal {
     }
 
     pub fn draw(&mut self, rows: Vec<Row>, cursor: (usize, usize)) -> io::Result<()> {
+        self.draw_with_preview(rows, cursor, None)
+    }
+
+    pub(crate) fn draw_with_preview(
+        &mut self,
+        rows: Vec<Row>,
+        cursor: (usize, usize),
+        preview: Option<Arc<str>>,
+    ) -> io::Result<()> {
         let height = rows.len();
         let mut changed: Vec<_> = rows
             .iter()
@@ -707,11 +724,16 @@ impl Terminal {
                 }
             }
         }
-        if !changed.iter().any(|dirty| *dirty) && self.cursor == Some(cursor) {
+        let clear = self.rows.is_empty() || self.rows.len() > height;
+        let repaint = preview != self.preview || clear;
+        if !repaint && !changed.iter().any(|dirty| *dirty) && self.cursor == Some(cursor) {
             return Ok(());
         }
         let mut frame = String::from("\x1b[?2026h");
-        if self.rows.is_empty() || self.rows.len() > height {
+        if repaint && self.preview.is_some() {
+            frame.push_str(&delete_preview());
+        }
+        if clear {
             frame.push_str("\x1b[0m\x1b[2J");
         }
         for (y, row) in rows.iter().enumerate().filter(|(y, _)| changed[*y]) {
@@ -725,14 +747,23 @@ impl Terminal {
                 frame.push_str(scaled);
             }
         }
+        if repaint && let Some(image) = &preview {
+            frame.push_str(image);
+        }
         frame.push_str("\x1b[0m\x1b[?7h");
         frame.push_str(&position(cursor.0, cursor.1));
         frame.push_str("\x1b[?2026l");
         self.write(&frame)?;
         self.rows = rows;
+        self.preview = preview;
         self.cursor = Some(cursor);
         Ok(())
     }
+}
+
+fn delete_preview() -> String {
+    // Remove only this reader's placement and image data, never the user's images.
+    format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", std::process::id())
 }
 
 impl Drop for Terminal {

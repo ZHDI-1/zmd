@@ -193,6 +193,7 @@ class Shot:
     expect: str = ""
     resize: tuple = ()
     options: tuple = ()
+    env: tuple = ()
 
 @dataclass
 class Capture:
@@ -209,7 +210,8 @@ class Tmux:
         self.config.write_text("set -g status off\nset -g default-terminal tmux-256color\n", encoding="utf-8")
         self.command = ["tmux", "-S", str(root / "tmux.sock"), "-f", str(self.config)]
         self.env = dict(os.environ, LC_ALL="C.UTF-8", TERM="xterm-256color",
-                        XDG_CONFIG_HOME=str(root), SSH_CONNECTION="ui-review")
+                        XDG_CONFIG_HOME=str(root), SSH_CONNECTION="ui-review",
+                        ZMD_NO_UPDATE_CHECK="1")
         for name in ("TMUX", "TMUX_PANE", "STY", "COLORFGBG", "TMUX_TMPDIR"):
             self.env.pop(name, None)
 
@@ -235,7 +237,8 @@ class Tmux:
         marks = bytearray()
         size = 0
         try:
-            argv = ["env", f"XDG_STATE_HOME={state}", str(binary), "--no-watch", "--osc66", "off",
+            env_overrides = [f"{k}={v}" for k, v in shot.env]
+            argv = ["env", f"XDG_STATE_HOME={state}", *env_overrides, str(binary), "--no-watch", "--osc66", "off",
                     "--config", str(config), "--theme", shot.theme, *shot.options, str(source)]
             gated = shlex.join(self.command + ["wait-for", session]) + " && exec " + shlex.join(argv)
             initial = shot.resize or (shot.width, shot.height)
@@ -455,19 +458,62 @@ def scenarios(root):
     yield Shot("table-zoom", "catppuccin-mocha", 60, 20, file, ("/Requests", "Enter", "Enter", "l", "l"), "Table zoom")
     yield Shot("layout-after-resize", "gruvbox-light", 48, 20, note, expect="Design notes", resize=(130, 28))
     yield Shot("toc-picker", "paper", 64, 22, note, ("t", "source"), "Runtime source")
+    yield Shot("toc-level", "catppuccin-mocha", 96, 22, note, ("t", "source", "Right", "Right"), "H2  ")
+    yield Shot("toc-level-empty", "paper", 36, 15, note, ("t", "source", "Left"), "No matches")
+    yield Shot("center-code", "paper", 76, 22, note, ("/pub fn", "Enter", "z", "Z"), "pub fn commit")
+    yield Shot("center-table", "gruvbox-dark", 100, 22, note, ("/Shard", "Enter", "z", "Z"), "109,432")
     yield Shot("toc-sidebar", "gruvbox-dark", 112, 25, note, ("T", "]", "h", "]", "h"), "Nested layouts")
     yield Shot("file-picker", "catppuccin-mocha", 74, 22, "corpus", ("r", "note-000"), "note-000")
     yield Shot("search", "gruvbox-light", 74, 22, note, ("/NIGHTSHIFT",), "Match 1 / 3")
     yield Shot("quick-help", "sepia", 55, 19, note, ("?",), "Quick keys")
     yield Shot("full-help", "catppuccin-latte", 72, 24, note, ("F1",), "Keyboard shortcuts")
+    yield Shot("update-popup-dark", "gruvbox-dark", 96, 22, note, ("g", "U"), "Changelog")
+    yield Shot("update-popup-light", "gruvbox-light", 96, 22, note, ("g", "U"), "Changelog")
+    yield Shot("update-popup-narrow", "catppuccin-mocha", 54, 18, note, ("g", "U"), "Manual")
+    yield Shot("update-popup-zh", "gruvbox-dark", 96, 22, note, ("g", "U"), "本地手册",
+               env=(("LC_ALL", "zh_CN.UTF-8"),))
+    specimen = str(REPO / "docs/UI_SPECIMEN.md")
+    for name, theme, width in (("light", "gruvbox-light", 74), ("dark", "catppuccin-mocha", 40)):
+        yield Shot(f"unicode-headings-{name}", theme, width, 21, specimen,
+                   ("/H5", "Enter", "z", "t"), "▫ H6", options=("--icons", "unicode"))
+        yield Shot(f"filtered-links-{name}", theme, width, 20, note,
+                   ("g", "l", "ext"), "external", options=("--icons", "unicode"))
+        yield Shot(f"empty-filter-{name}", theme, width, 18, note,
+                   ("t", "xxxzzz"), "No matches")
+    yield Shot("unicode-outline", "catppuccin-latte", 114, 25, note,
+               ("T", "]", "h"), "≡ Outline", options=("--icons", "unicode"))
+    yield Shot("stacked-help", "gruvbox-dark", 40, 19, note, ("F1",), "Navigation")
+    yield Shot("help-groups", "catppuccin-mocha", 82, 24, note, ("F1",) + ("j",) * 16, "Copy & View")
+    yield Shot("unwrapped-code", "paper", 39, 16, note, ("/pub fn", "Enter", "z", "t"), "›")
     yield Shot("folded-details", "paper", 70, 22, note, ("/Expansion", "Enter", "z", "t"), "Expansion details")
     yield Shot("callout", "catppuccin-mocha", 65, 23, note, ("/Reader controls", "Enter", "z", "t"), "Reader controls")
+    graph = str(REPO / "tests/fixtures/edge-trace.md")
+    badge = ("/[1]", "Enter")
+    for width, height, mode in [(144, 28, "rail"), (44, 19, "dock")]:
+        for theme in ("catppuccin-mocha", "catppuccin-latte"):
+            yield Shot(f"edge-{mode}-{theme}", theme, width, height, graph, badge, "K expand")
+    yield Shot("edge-preview", "paper", 48, 18, graph, (*badge, "K"), "Diagram edges")
+    yield Shot("edge-off", "gruvbox-dark", 80, 26, graph, (*badge, "g", "D"), "Diagram edges off")
     yield Shot("rendered-figures", "paper", 84, 34, note, ("/Rendered figures", "Enter", "z", "t"), "LaTeX")
+    math_note = str(REPO / "examples/math-preview.md")
+    yield Shot("portable-math", "gruvbox-light", 70, 16, math_note,
+               expect="Compare ∇, 1 and N with ℝ.", options=("--math-glyphs", "portable"))
+    yield Shot("math-text-zoom", "gruvbox-dark", 56, 16, math_note, ("Enter",),
+               "Math zoom", options=("--kitty-math",))
     yield Shot("syntax-and-diff", "gruvbox-dark", 90, 24, note, ("/Runtime source", "Enter", "z", "t"), "checkpoint.diff")
     yield Shot("raw-code", "terminal", 65, 18, note, ("/pub fn", "Enter", "R"), "pub fn commit")
     yield Shot("code-hints", "gruvbox-dark", 85, 22, note, ("/Runtime source", "Enter", "g", "c"), "COPY HINTS")
+    for width, theme in ((180, "paper"), (150, "catppuccin-mocha")):
+        yield Shot(f"comment-breakout-{width}", theme, width, 14,
+                   "fixtures/review-breakout.md", ("c",), "Ctrl-s Save")
     yield Shot("comment-modal", "catppuccin-mocha", 85, 22, note, ("/Runtime source", "Enter", "c"), "Ctrl-s Save")
     yield Shot("comment-wide-rail", "catppuccin-mocha", 136, 24, note, ("/Runtime source", "Enter", "c", "M-2", "Check lock", "C-s", "g", "R", "j", "j", "c"), "Ctrl-s Save")
+    for theme, width in (("gruvbox-light", 46), ("gruvbox-dark", 140)):
+        yield Shot(f"review-selection-{width}", theme, width, 23, note,
+                   ("/A quiet", "Enter", "w", "v", "e", "c", "Clarify", "C-s",
+                    "g", "r", "Enter"), "Clarify")
+    yield Shot("review-picker", "paper", 72, 22, note,
+               ("/A quiet", "Enter", "c", "Verify", "C-s", "g", "r"), "Verify")
     yield Shot("link-hints", "catppuccin-latte", 70, 23, note, ("/Final notes", "Enter", "f"), "LINK HINTS")
     yield Shot("visual-selection", "catppuccin-mocha", 70, 20, note, ("/A quiet", "Enter", "V", "j", "j"), "VISUAL LINE")
     yield Shot("empty-document", "paper", 52, 18, "fixtures/empty.md", expect="No content")

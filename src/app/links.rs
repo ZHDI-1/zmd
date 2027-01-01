@@ -192,8 +192,8 @@ impl App {
                 .unwrap_or_else(|| self.place());
             self.enter_footnote(note, origin);
         }
-        self.source_blocks.clone_from(&place.source_blocks);
-        self.revealed_spoilers.clone_from(&place.revealed_spoilers);
+        self.document.source_blocks.clone_from(&place.source_blocks);
+        self.document.revealed_spoilers.clone_from(&place.revealed_spoilers);
         self.view = match place.view {
             View::Zoom(id) | View::Raw(id) if self.doc.blocks.get(id).is_none() => View::Document,
             view => view,
@@ -225,14 +225,14 @@ impl App {
         self.view = View::Document;
         self.document_place = None;
         self.footnote = None;
-        self.source_blocks.clear();
-        self.revealed_spoilers.clear();
-        self.pan.clear();
+        self.document.source_blocks.clear();
+        self.document.revealed_spoilers.clear();
+        self.viewport_state.pan.clear();
         self.visual = None;
         self.overlay = None;
-        self.pending_reload = None;
+        self.document.pending_reload = None;
         self.cursor = Cursor::default();
-        self.curswant = None;
+        self.viewport_state.curswant = None;
         self.top = 0;
         self.load_position();
         self.watch();
@@ -322,11 +322,11 @@ impl App {
             folds: std::mem::take(&mut self.folds),
         });
         self.view = View::Footnote;
-        self.source_blocks.clear();
+        self.document.source_blocks.clear();
         self.cursor = Cursor::default();
-        self.curswant = None;
+        self.viewport_state.curswant = None;
         self.top = 0;
-        self.pan.clear();
+        self.viewport_state.pan.clear();
         self.rebuild();
         self.normal_column();
         self.refresh_search();
@@ -549,7 +549,7 @@ impl App {
         let id = glyph.and_then(|glyph| glyph.spoiler());
         let id = if at_cursor {
             id.filter(|id| {
-                !self.revealed_spoilers.contains(id)
+                !self.document.revealed_spoilers.contains(id)
                     || glyph.is_some_and(|glyph| glyph.target().is_none())
             })
         } else {
@@ -561,8 +561,8 @@ impl App {
             })
         };
         if let Some(id) = id {
-            if !self.revealed_spoilers.remove(&id) {
-                self.revealed_spoilers.insert(id);
+            if !self.document.revealed_spoilers.remove(&id) {
+                self.document.revealed_spoilers.insert(id);
             }
             self.relayout();
             true
@@ -598,7 +598,7 @@ impl App {
     fn focus_link(&mut self, cursor: Cursor) {
         self.move_to(cursor.row);
         self.cursor.col = cursor.col;
-        self.curswant = Some(cursor.col);
+        self.viewport_state.curswant = Some(cursor.col);
         self.reveal_column();
         self.clamp_pan();
     }
@@ -689,7 +689,7 @@ impl App {
         self.glyph_at_cursor()
             .and_then(|glyph| glyph.spoiler())
             .map(|id| {
-                let action = if self.revealed_spoilers.contains(&id) {
+                let action = if self.document.revealed_spoilers.contains(&id) {
                     "hide"
                 } else {
                     "reveal"

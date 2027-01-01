@@ -1,7 +1,5 @@
 use std::ops::RangeInclusive;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::{
     layout::{self, Selection},
     review::{
@@ -61,46 +59,76 @@ pub(super) struct ReviewPicker {
     pub choice: usize,
 }
 
-pub(super) fn wrap_plain(input: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    for raw in input.lines() {
-        if raw.is_empty() {
-            rows.push(String::new());
-            continue;
-        }
-        let mut cur = String::new();
-        let mut w = 0;
-        for g in raw.graphemes(true) {
-            let gw = text::grapheme_width(g);
-            if w > 0 && w + gw > width {
-                rows.push(std::mem::take(&mut cur));
-                w = 0;
-            }
-            cur.push_str(g);
-            w += gw;
-        }
-        if !cur.is_empty() {
-            rows.push(cur);
-        }
-    }
-    if rows.is_empty() {
-        rows.push(String::new());
-    }
-    rows
+/// The same five-row preview is used for sizing and painting the card.
+pub(super) fn readonly_card_rows(
+    comment: &ReviewComment,
+    inner_width: usize,
+    ellipsis: &str,
+) -> Vec<String> {
+    text::wrap_plain(
+        comment.body.strip_suffix('\n').unwrap_or(&comment.body),
+        inner_width,
+        text::WrapMode::Cells,
+        Some((5, ellipsis)),
+    )
 }
 
-/// Height (in terminal rows) of a read-only Editorial Rail comment card.
-/// Layout: 1 header row (`icon [kind]`) + up to 5 wrapped body rows.
-pub(super) fn readonly_card_rows(comment: &ReviewComment, inner_width: usize) -> Vec<String> {
-    let mut wrapped = wrap_plain(&comment.body, inner_width);
-    if wrapped.len() > 5 {
-        wrapped.truncate(5);
-    }
-    wrapped
+/// A rail in natural whitespace leaves the page width alone, but still
+/// constrains breakout blocks. Compare both when deciding to relayout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ReviewLayout {
+    pub pane_width: usize,
+    pub breakout_right: Option<usize>,
+    /// Screen-space rail origin and width, including the sidebar offset.
+    pub rail: Option<(usize, usize)>,
 }
 
 impl App {
+    pub(super) fn review_layout(&self) -> ReviewLayout {
+        self.review_layout_with_comment(matches!(self.overlay, Some(Overlay::Comment(_))))
+    }
+
+    fn review_layout_with_comment(&self, comment_open: bool) -> ReviewLayout {
+        const GAP: usize = 4;
+        const OUTER: usize = 2;
+        const MIN_RAIL: usize = 32;
+        const MAX_RAIL: usize = 40;
+        const MIN_PANE: usize = 70;
+
+        let side = self.sidebar_width();
+        let total = self.width.saturating_sub(side + usize::from(self.width >= 8));
+        let inline = ReviewLayout {
+            pane_width: total,
+            breakout_right: None,
+            rail: None,
+        };
+        if self.view != View::Document
+            || !(comment_open || self.reviews_expanded && self.has_active_reviews())
+        {
+            return inline;
+        }
+
+        let natural = layout::PageGeometry::new(&self.config, total, None);
+        let page = if total.saturating_sub(natural.prose_right()) >= GAP + MIN_RAIL + OUTER {
+            natural
+        } else {
+            let desired = (total * 28 / 100).clamp(MIN_RAIL, MAX_RAIL);
+            let pane = total.saturating_sub(desired + GAP + OUTER);
+            if pane < MIN_PANE {
+                return inline;
+            }
+            layout::PageGeometry::new(&self.config, pane, None)
+        };
+        let rail_x = page.prose_right() + GAP;
+        let rail_w = total.saturating_sub(rail_x + OUTER).min(MAX_RAIL);
+        debug_assert!(rail_w >= MIN_RAIL);
+        ReviewLayout {
+            pane_width: page.width,
+            breakout_right: Some(page.prose_right()),
+            rail: Some((side + rail_x, rail_w)),
+        }
+    }
+
     pub(super) fn has_active_reviews(&self) -> bool {
         self.reviews
             .iter()
@@ -145,10 +173,20 @@ impl App {
         if self.lines.is_empty() {
             return None;
         }
-        if let Some((byte, _)) = anchor.byte_range
-            && let Some(row) = self.wrapped_row(anchor.source_start, byte)
-        {
-            return Some(row);
+        if let Some((byte, _)) = anchor.byte_range {
+            if let Some(row) = self.wrapped_row(anchor.source_start, byte) {
+                return Some(row);
+            }
+            // A displayed row may combine glyphs from several Markdown lines.
+            if anchor.selection && let Some(row) = self.lines.iter().position(|line| {
+                matches!(&line.copy, layout::CopyLine::Text { bytes, .. } if bytes.contains(&byte))
+                    && line.content.iter().any(|glyph| {
+                        glyph.source() == anchor.source_start
+                            && glyph.copy_range().is_some_and(|r| r.contains(&byte))
+                    })
+            }) {
+                return Some(row);
+            }
         }
         if !anchor.quote.is_empty() {
             let needle: String = anchor
@@ -173,16 +211,6 @@ impl App {
         Some(layout::closest(&self.lines, anchor.source_start))
     }
 
-    pub(super) fn active_reviews_on_visual_row(&self, visual_row: usize) -> Vec<&ReviewComment> {
-        self.reviews
-            .iter()
-            .filter(|c| {
-                c.status != CommentStatus::Resolved
-                    && self.anchor_visual_row(&c.anchor) == Some(visual_row)
-            })
-            .collect()
-    }
-
     /// Shared block frame for a narrow inline comment card, delegating to `layout::section_body_frame`
     /// so indent, width, and vertical blank spacing match code blocks, cards, and diagrams.
     pub(super) fn narrow_inline_frame(&self, visual_row: usize) -> layout::BlockFrame {
@@ -205,7 +233,7 @@ impl App {
         anchor: &CommentAnchor,
         comment_open: bool,
     ) -> (usize, usize) {
-        if let Some((_, rail_w)) = self.review_rail_rect_with_comment(comment_open) {
+        if let Some((_, rail_w)) = self.review_layout_with_comment(comment_open).rail {
             let inner_w = rail_w.saturating_sub(4).max(12);
             let max_h = self.body_height().saturating_sub(5).clamp(2, 10);
             (inner_w, max_h)
@@ -234,53 +262,14 @@ impl App {
     }
 
     /// Compact auto-growing visible body rows for the editing card (starts at 2 rows, grows with text).
-    pub(super) fn comment_editor_visible_rows(&self, modal: &CommentModal, inner_w: usize) -> usize {
+    pub(super) fn comment_editor_visible_rows(
+        &self,
+        modal: &CommentModal,
+        inner_w: usize,
+    ) -> usize {
         let (_, max_h) = self.comment_editor_dims_for(&modal.anchor, true);
         let (wrapped, _, _) = modal.editor.visual_lines(inner_w);
         wrapped.len().max(2).min(max_h)
-    }
-
-    pub(super) fn inline_extra_rows_after(&self, visual_row: usize) -> usize {
-        if self.review_rail_rect().is_some() || self.view != View::Document {
-            return 0;
-        }
-        let mut extra = 0usize;
-        let frame = self.narrow_inline_frame(visual_row);
-        let inner_w = frame.width.saturating_sub(4).max(12);
-        let mut cards = 0usize;
-        let editing_id = if let Some(Overlay::Comment(modal)) = &self.overlay {
-            if self.anchor_visual_row(&modal.anchor) == Some(visual_row) {
-                let body_h = self.comment_editor_visible_rows(modal, inner_w);
-                let hint_h = usize::from(!self.comment_hint_dismissed);
-                extra += frame.space_above + 1 + body_h + hint_h + 1;
-                cards += 1;
-            }
-            modal.editing_id.as_deref()
-        } else {
-            None
-        };
-        if self.reviews_expanded {
-            for comment in self.active_reviews_on_visual_row(visual_row) {
-                if editing_id == Some(comment.id.as_str()) {
-                    continue;
-                }
-                let body_rows = readonly_card_rows(comment, inner_w).len();
-                extra += frame.space_above + 1 + body_rows + 1;
-                cards += 1;
-            }
-        }
-        if cards > 0 {
-            extra += frame.space_below;
-        }
-        extra
-    }
-
-    pub(super) fn inline_extra_rows_in(&self, start: usize, end_exclusive: usize) -> usize {
-        let mut total = 0;
-        for row in start..end_exclusive.min(self.lines.len()) {
-            total += self.inline_extra_rows_after(row);
-        }
-        total
     }
 
     pub(super) fn open_comment_at_cursor(&mut self) {
@@ -292,10 +281,18 @@ impl App {
         if let Some(existing) = self
             .reviews
             .iter()
-            .find(|c| {
-                c.status != CommentStatus::Resolved
-                    && (self.anchor_visual_row(&c.anchor) == Some(cur_row)
-                        || c.anchor.source_start == source)
+            .filter(|c| c.status != CommentStatus::Resolved)
+            .filter(|c| {
+                self.anchor_visual_row(&c.anchor) == Some(cur_row)
+                    || c.anchor.source_start == source
+            })
+            .min_by_key(|c| {
+                let distance = c
+                    .anchor
+                    .byte_range
+                    .zip(self.glyph_at_cursor().and_then(Glyph::copy_range))
+                    .map_or(usize::MAX, |((start, _), byte)| start.abs_diff(byte.start));
+                (self.anchor_visual_row(&c.anchor) != Some(cur_row), distance)
             })
             .cloned()
         {
@@ -334,8 +331,20 @@ impl App {
         } else {
             selection.anchor.col.min(selection.end.col)
         };
-        let byte_range = glyph_byte_at(&self.lines[lo_row], lo_col);
-        let anchor = build_anchor(&self.doc, *start.start(), *end.end(), quote, byte_range);
+        let line = &self.lines[lo_row];
+        let byte_range = glyph_byte_at(line, if selection.linewise { 0 } else { lo_col });
+        let mut anchor = build_anchor(&self.doc, *start.start(), *end.end(), quote, byte_range);
+        if let layout::CopyLine::Text { text, .. } = &line.copy
+            && let Some((start, _)) = byte_range
+        {
+            anchor.bind_selection(text, start);
+            if let Some(glyph) = line.content.iter().find(|glyph| {
+                glyph.source() > 0 && glyph.copy_range().is_some_and(|r| r.contains(&start))
+            }) {
+                anchor.source_start = glyph.source();
+                anchor.source_end = anchor.source_end.max(anchor.source_start);
+            }
+        }
         self.open_comment_modal(None, anchor, String::new(), CommentKind::Comment);
     }
 
@@ -346,43 +355,30 @@ impl App {
         body: String,
         kind: CommentKind,
     ) {
-        let before_reserve = self.review_rail_reserve();
+        let before_layout = self.review_layout();
         let editor = CommentEditor::new(body, kind, self.config.comment_editor_mode);
         self.overlay = Some(Overlay::Comment(CommentModal {
             editing_id,
-            anchor: anchor.clone(),
+            anchor,
             editor,
         }));
-        if self.review_rail_reserve() != before_reserve {
+        if self.review_layout() != before_layout {
             self.relayout();
         }
-        // In narrow pane, ensure there is vertical room right below the annotated row for the inline editor.
-        if self.review_rail_rect().is_none()
-            && let Some(row) = self.anchor_visual_row(&anchor)
-        {
-            let needed = 7;
-            let body_h = self.body_height();
-            if row < self.top {
-                self.top = row;
-            } else if row.saturating_sub(self.top) + needed > body_h {
-                self.top = (row + needed)
-                    .saturating_sub(body_h)
-                    .min(row)
-                    .min(self.max_top());
-            }
-        }
+        self.ensure_visible();
     }
 
-    fn finish_comment_modal(&mut self, before_reserve: usize) {
-        if self.review_rail_reserve() != before_reserve {
+    fn finish_comment_modal(&mut self, before_layout: ReviewLayout) {
+        if self.review_layout() != before_layout {
             self.relayout();
         }
+        self.ensure_visible();
     }
 
     pub(super) fn comment_modal_key(&mut self, mut modal: CommentModal, key: &str) -> Action {
         // `handle_key` has already taken `self.overlay` before dispatching here, so query
-        // the pre-key reserve and editor dimensions with `comment_open = true`.
-        let before_reserve = self.review_rail_reserve_with_comment(true);
+        // the pre-key geometry and editor dimensions with `comment_open = true`.
+        let before_layout = self.review_layout_with_comment(true);
         let (inner_w, max_h) = self.comment_editor_dims_for(&modal.anchor, true);
         match modal.editor.handle_key(key, inner_w, max_h) {
             EditorOutcome::Continue => {
@@ -399,17 +395,19 @@ impl App {
                 let (_, crow, _) = modal.editor.visual_lines(inner_w);
                 modal.editor.ensure_scroll(crow, vis_h);
                 self.overlay = Some(Overlay::Comment(modal));
+                self.ensure_visible();
                 Action::None
             }
             EditorOutcome::DismissHint => {
                 self.comment_hint_dismissed = true;
                 self.positions.dismiss_comment_hint();
                 self.overlay = Some(Overlay::Comment(modal));
+                self.ensure_visible();
                 Action::None
             }
             EditorOutcome::Cancel => {
                 self.status.clear();
-                self.finish_comment_modal(before_reserve);
+                self.finish_comment_modal(before_layout);
                 Action::None
             }
             EditorOutcome::OpenExternalEditor => {
@@ -424,10 +422,10 @@ impl App {
                 if body.is_empty() {
                     if let Some(id) = modal.editing_id {
                         self.reviews.retain(|c| c.id != id);
-                        self.persist_reviews();
                         self.status = "Comment deleted".into();
+                        self.persist_reviews();
                     }
-                    self.finish_comment_modal(before_reserve);
+                    self.finish_comment_modal(before_layout);
                     return Action::None;
                 }
                 if let Some(id) = modal.editing_id {
@@ -453,14 +451,21 @@ impl App {
                     });
                     self.status = "Comment saved".into();
                 }
-                self.persist_reviews();
-                self.finish_comment_modal(before_reserve);
+                if self.path.is_none() {
+                    self.status = "Session only: gY to export".into();
+                } else {
+                    self.persist_reviews();
+                }
+                self.finish_comment_modal(before_layout);
                 Action::None
             }
         }
     }
 
     pub(super) fn paste_into_overlay(&mut self, pasted: &str) {
+        if self.draft_hidden() {
+            return;
+        }
         let (inner_w, inner_h) = self.comment_editor_dims();
         if let Some(Overlay::Comment(modal)) = &mut self.overlay {
             modal.editor.paste(pasted);
@@ -469,6 +474,7 @@ impl App {
             if modal.editor.limit_hit {
                 self.status = "5000 char limit reached".into();
             }
+            self.ensure_visible();
         }
     }
 
@@ -481,6 +487,7 @@ impl App {
             if modal.editor.limit_hit {
                 self.status = "Truncated to 5000 char limit".into();
             }
+            self.ensure_visible();
         }
     }
 
@@ -503,7 +510,12 @@ impl App {
             .collect();
         indices.sort_by_key(|&i| {
             let c = &self.reviews[i];
-            (c.anchor.source_start, c.anchor.source_end, c.created_at)
+            (
+                c.anchor.source_start,
+                c.anchor.byte_range.map_or(0, |r| r.0),
+                c.anchor.source_end,
+                c.created_at,
+            )
         });
         indices
     }
@@ -531,22 +543,28 @@ impl App {
             }
             "Enter" => {
                 if let Some(&idx) = indices.get(picker.choice) {
-                    let line = self.reviews[idx].anchor.source_start;
-                    self.jump_to_source(line, true);
+                    if !self.reviews_expanded && self.reviews[idx].status != CommentStatus::Resolved
+                    {
+                        self.reviews_expanded = true;
+                        if self.review_rail_rect().is_some() {
+                            self.relayout();
+                        }
+                    }
+                    self.focus_review(idx);
                     return Action::None;
                 }
             }
             "e" => {
                 if let Some(&idx) = indices.get(picker.choice) {
                     let c = self.reviews[idx].clone();
-                    self.jump_to_source(c.anchor.source_start, true);
+                    self.focus_review(idx);
                     self.open_comment_modal(Some(c.id), c.anchor, c.body, c.kind);
                     return Action::None;
                 }
             }
             "x" => {
                 if let Some(&idx) = indices.get(picker.choice) {
-                    let before_reserve = self.review_rail_reserve();
+                    let before_layout = self.review_layout();
                     let c = &mut self.reviews[idx];
                     c.status = if c.status == CommentStatus::Resolved {
                         CommentStatus::Open
@@ -555,13 +573,13 @@ impl App {
                     };
                     c.updated_at = now_ms();
                     self.persist_reviews();
-                    if self.review_rail_reserve() != before_reserve {
+                    if self.review_layout() != before_layout {
                         self.relayout();
                     }
                 }
             }
             "X" => {
-                let before_reserve = self.review_rail_reserve();
+                let before_layout = self.review_layout();
                 let mut changed = 0usize;
                 let ts = now_ms();
                 for c in &mut self.reviews {
@@ -572,20 +590,20 @@ impl App {
                     }
                 }
                 if changed > 0 {
-                    self.persist_reviews();
                     self.status = format!("Resolved {changed} outdated");
-                    if self.review_rail_reserve() != before_reserve {
+                    self.persist_reviews();
+                    if self.review_layout() != before_layout {
                         self.relayout();
                     }
                 }
             }
             "d" => {
                 if let Some(&idx) = indices.get(picker.choice) {
-                    let before_reserve = self.review_rail_reserve();
+                    let before_layout = self.review_layout();
                     self.reviews.remove(idx);
-                    self.persist_reviews();
                     self.status = "Comment deleted".into();
-                    if self.review_rail_reserve() != before_reserve {
+                    self.persist_reviews();
+                    if self.review_layout() != before_layout {
                         self.relayout();
                     }
                 }
@@ -595,40 +613,70 @@ impl App {
             }
             _ => {}
         }
+        if matches!(key, "x" | "X" | "d") {
+            self.ensure_visible();
+        }
         let next_len = self.review_picker_indices(picker.filter).len();
         picker.choice = picker.choice.min(next_len.saturating_sub(1));
         self.overlay = Some(Overlay::Reviews(picker));
         Action::None
     }
 
+    fn focus_review(&mut self, idx: usize) {
+        self.jump_to_source(self.reviews[idx].anchor.source_start, true);
+        let anchor = &self.reviews[idx].anchor;
+        let Some(row) = self.anchor_visual_row(anchor) else {
+            return;
+        };
+        if let Some((byte, _)) = anchor.byte_range {
+            let mut col = 0;
+            for glyph in &self.lines[row].content {
+                if glyph.copy_range().is_some_and(|r| r.contains(&byte)) {
+                    self.viewport_state.curswant = Some(col);
+                    break;
+                }
+                col += glyph.width();
+            }
+        }
+        self.move_to(row);
+    }
+
     pub(super) fn jump_review(&mut self, forward: bool) {
-        let mut lines: Vec<usize> = self
-            .reviews
-            .iter()
-            .filter(|c| c.status != CommentStatus::Resolved)
-            .map(|c| c.anchor.source_start)
-            .collect();
-        lines.sort_unstable();
-        lines.dedup();
-        if lines.is_empty() {
+        let indices = self.review_picker_indices(ReviewFilter::Active);
+        if indices.is_empty() {
             self.status = "No open comments".into();
             return;
         }
-        let current = self.source_line();
-        let target = if forward {
-            lines
-                .iter()
-                .copied()
-                .find(|&l| l > current)
-                .unwrap_or(lines[0])
-        } else {
-            lines
-                .iter()
-                .copied()
-                .rfind(|&l| l < current)
-                .unwrap_or(*lines.last().unwrap())
+        let glyph = self.glyph_at_cursor();
+        let current = (
+            glyph
+                .map(Glyph::source)
+                .filter(|&source| source > 0)
+                .unwrap_or_else(|| self.source_line()),
+            glyph.and_then(Glyph::copy_range).map_or(0, |r| r.start),
+        );
+        let position = |idx: usize| {
+            let anchor = &self.reviews[idx].anchor;
+            (
+                anchor.source_start,
+                anchor.byte_range.map_or(0, |(start, _)| start),
+            )
         };
-        self.jump_to_source(target, true);
+        let ordered = indices;
+        let target = if forward {
+            ordered
+                .iter()
+                .copied()
+                .find(|&i| position(i) > current)
+                .unwrap_or(ordered[0])
+        } else {
+            ordered
+                .iter()
+                .copied()
+                .rfind(|&i| position(i) < current)
+                .unwrap_or(ordered[ordered.len() - 1])
+        };
+        self.focus_review(target);
     }
 
     pub(super) fn export_reviews_copy(&mut self) -> Action {
@@ -704,3 +752,6 @@ fn selection_source_range(
     }
     (min_src..=min_src, max_src..=max_src)
 }
+
+#[cfg(test)]
+mod geometry_tests;

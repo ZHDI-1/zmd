@@ -1,226 +1,78 @@
 use std::{
-    borrow::Cow,
     fmt::Write,
-    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
 };
 
-use crossterm::style::Color;
+mod paint;
+use paint::{Ink, Paint, sgr_color};
+#[cfg(test)]
+use {crossterm::style::Color, crate::terminal::ColorMode, paint::url};
+use unicode_segmentation::UnicodeSegmentation;
 
+use super::viewport::{ContentOrigin, DisplayList, DocCol, InlineAttachment};
 use super::{App, Overlay, PromptKind, View};
 use crate::{
     icons::{ChromeKind, IconSet},
     layout::{LargeHeading, Line},
-    navigation::{self, Destination},
-    terminal::{self, ColorMode, Row, position},
-    text::{self, Span, Style, Target},
+    navigation,
+    terminal::{self, Row, position},
+    text::{self, Style, Target},
     theme::{Role, Surface},
 };
 
-pub(super) const HELP_LEN: usize = 39;
+// Each group title occupies one display row even when shortcuts stack.
+const HELP: &[(&str, &str)] = &[
+    ("", "Navigation"),
+    ("j / k", "Move one visual line"),
+    ("h / l", "Move by character (auto-pan)"),
+    ("0 / ^ / $ / g_", "Line start, non-blank, or end"),
+    ("{ / }", "Previous or next block"),
+    ("zh / zl", "Pan wide block left / right"),
+    ("Ctrl-d / Ctrl-u", "Move half a page"),
+    ("Ctrl-f / Ctrl-b / Space", "Move a full page"),
+    ("gg / G", "Go to start or end"),
+    ("H / M / L", "Go to a viewport row"),
+    ("Ctrl-e / Ctrl-y", "Scroll the viewport"),
+    ("zt / zz / zb", "Place cursor at top/mid/bottom"),
+    ("zZ", "Center block, top-align tall ones"),
+    ("t / T  r", "Outline, sidebar, files"),
+    ("Left / Right in t", "Cycle outline heading levels"),
+    ("]] / [[  ]h / [h", "Jump between headings"),
+    ("ma / 'a", "Set or jump to a mark"),
+    ("Ctrl-o / Ctrl-i", "History (Alt-i also forward)"),
+    ("", "Folding"),
+    ("Tab / za", "Toggle the current fold"),
+    ("zc / zo  zC / zO", "Close or open a fold"),
+    ("zM / zR  zm / zr  1-6", "Fold all, more or less, or by level"),
+    ("", "Search & Links"),
+    ("/ / ?", "Find forward or backward"),
+    ("n / N", "Next or previous match"),
+    (r"re: / \v  * / #", "Regex or find the word"),
+    ("raw:", "Search source text"),
+    ("f / Enter / K", "Hint, open or preview links"),
+    ("]l / [l", "Focus next or previous link"),
+    ("gf / gx / gl / gy", "Follow, open outside, pick, yank"),
+    ("gb / gs", "Find backlinks or toggle spoiler"),
+    ("", "Copy & View"),
+    ("v / V  o", "Visual select and swap anchor"),
+    ("w W b B e E ge", "Word / WORD motions (in v / y)"),
+    ("iw aw iW ip i\" i(", "Text objects (in v / y)"),
+    ("f F t T ; , %", "Find in v / y or match bracket"),
+    ("yy y{motion} / yt / yc", "Yank line, motion, TSV or CSV"),
+    ("gc / Y", "Copy code/figure or section"),
+    ("Enter / T", "Zoom table, diagram, math / cards"),
+    ("R / W  #", "Raw code, wrap, line numbers"),
+    ("A / zi / zp", "Width, Org guides, spacing"),
+    ("zS / zB / zf", "Table separators, border, focus"),
+    ("gD / K in diagram", "Edge details / read full label"),
+    ("C / s / e", "Theme, source, editor"),
+    ("c / gr / gR", "Comment, review list, expand"),
+    ("gY / [c / ]c", "Copy open, previous/next comment"),
+    ("gU", "Updates, changelog & install manual"),
+    ("F1 / Esc / q", "Keys, close, quit"),
+];
 
-fn help_items(icons: &IconSet) -> [(Cow<'static, str>, &'static str); HELP_LEN] {
-    [
-        (
-            Cow::Owned(format!(
-                "j / k  {} / {}",
-                icons.typo.arrow_up, icons.typo.arrow_down
-            )),
-            "Move one visual line",
-        ),
-        (Cow::Borrowed("h / l"), "Move by character (auto-pan)"),
-        (Cow::Borrowed("zh / zl"), "Pan wide block left / right"),
-        (Cow::Borrowed("Ctrl-d / Ctrl-u"), "Move half a page"),
-        (
-            Cow::Borrowed("Ctrl-f / Ctrl-b / Space"),
-            "Move a full page",
-        ),
-        (Cow::Borrowed("gg / G"), "Go to start or end"),
-        (Cow::Borrowed("H / M / L"), "Go to a viewport row"),
-        (Cow::Borrowed("Ctrl-e / Ctrl-y"), "Scroll the viewport"),
-        (
-            Cow::Borrowed("zt / zz / zb"),
-            "Place cursor at top/mid/bottom",
-        ),
-        (Cow::Borrowed("Tab / za"), "Toggle the current fold"),
-        (Cow::Borrowed("zc / zo  zC / zO"), "Close or open a fold"),
-        (
-            Cow::Owned(format!("zM / zR  zm / zr  1{}6", icons.typo.en_dash)),
-            "Fold all, more or less, or by level",
-        ),
-        (Cow::Borrowed("t / T  r"), "Outline, sidebar, files"),
-        (Cow::Borrowed("]] / [[  ]h / [h"), "Jump between headings"),
-        (Cow::Borrowed("ma / 'a"), "Set or jump to a mark"),
-        (
-            Cow::Borrowed("Ctrl-o / Ctrl-i"),
-            "History (Alt-i also forward)",
-        ),
-        (Cow::Borrowed("/ / ?"), "Find forward or backward"),
-        (Cow::Borrowed("n / N"), "Next or previous match"),
-        (Cow::Borrowed("re: / \\v  * / #"), "Regex or find the word"),
-        (
-            Cow::Borrowed("f / Enter / K"),
-            "Hint, open or preview links",
-        ),
-        (
-            Cow::Borrowed("v / V  o"),
-            "Visual select and swap anchor",
-        ),
-        (
-            Cow::Borrowed("w W b B e E ge"),
-            "Word / WORD motions (in v / y)",
-        ),
-        (
-            Cow::Borrowed("iw aw iW ip i\" i("),
-            "Text objects (in v / y)",
-        ),
-        (
-            Cow::Borrowed("f F t T ; , %"),
-            "Character find in v / y, or match bracket",
-        ),
-        (
-            Cow::Borrowed("yy y{motion} / yt / yc"),
-            "Yank line, motion, TSV or CSV",
-        ),
-        (Cow::Borrowed("gc / Y"), "Copy code/figure or section"),
-        (Cow::Borrowed("Enter / T"), "Zoom table or show cards"),
-        (Cow::Borrowed("R / W  #"), "Raw code, wrap, line numbers"),
-        (Cow::Borrowed("A / zi / zp"), "Width, Org guides, spacing"),
-        (
-            Cow::Borrowed("zS / zB / zf"),
-            "Table separators, border, focus",
-        ),
-        (Cow::Borrowed("C / s / e"), "Theme, source, editor"),
-        (Cow::Borrowed("F1 / Esc / q"), "Keys, close, quit"),
-        (
-            Cow::Borrowed("0 / ^ / $ / g_"),
-            "Line start, non-blank, or end",
-        ),
-        (Cow::Borrowed("{ / }"), "Previous or next block"),
-        (Cow::Borrowed("]l / [l"), "Focus next or previous link"),
-        (
-            Cow::Borrowed("gf / gx / gl / gy"),
-            "Follow path, open outside, pick, or yank link",
-        ),
-        (
-            Cow::Borrowed("gb / gs"),
-            "Find backlinks or toggle spoiler",
-        ),
-        (Cow::Borrowed("raw:"), "Search source text"),
-        (
-            Cow::Borrowed("c / gr / gY / ]c"),
-            "Comment, review list, copy open, jump",
-        ),
-    ]
-}
-
-fn sgr_color(out: &mut String, color: Color, background: bool, mode: ColorMode) {
-    if mode == ColorMode::None {
-        return;
-    }
-    let code = match color {
-        Color::Reset => {
-            if background {
-                49
-            } else {
-                39
-            }
-        }
-        Color::Black => 30,
-        Color::DarkGrey => 90,
-        Color::Red => 91,
-        Color::DarkRed => 31,
-        Color::Green => 92,
-        Color::DarkGreen => 32,
-        Color::Yellow => 93,
-        Color::DarkYellow => 33,
-        Color::Blue => 94,
-        Color::DarkBlue => 34,
-        Color::Magenta => 95,
-        Color::DarkMagenta => 35,
-        Color::Cyan => 96,
-        Color::DarkCyan => 36,
-        Color::White => 97,
-        Color::Grey => 37,
-        Color::Rgb { r, g, b } => {
-            let channel = if background { 48 } else { 38 };
-            if mode == ColorMode::Ansi256 {
-                let index = crate::theme::xterm_index(r, g, b);
-                let _ = write!(out, ";{channel};5;{index}");
-            } else {
-                let _ = write!(out, ";{channel};2;{r};{g};{b}");
-            }
-            return;
-        }
-        Color::AnsiValue(code) => {
-            let _ = write!(out, ";{};5;{code}", if background { 48 } else { 38 });
-            return;
-        }
-    };
-    let _ = write!(
-        out,
-        ";{}",
-        if background && color != Color::Reset {
-            code + 10
-        } else {
-            code
-        }
-    );
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Ink {
-    colors: (Color, Color),
-    style: Style,
-    mode: ColorMode,
-    reverse: bool,
-}
-
-impl Ink {
-    fn new(app: &App, style: Style, surface: Option<Surface>, focused: bool) -> Self {
-        let mode = app.capabilities.color;
-        if mode == ColorMode::None {
-            return Self {
-                colors: (Color::Reset, Color::Reset),
-                style,
-                mode,
-                reverse: matches!(surface, Some(Surface::Selected | Surface::Found)),
-            };
-        }
-        let bg = surface.map_or(app.palette.bg, |surface| app.palette.surface(surface));
-        let fg = app.palette.foreground(style.role, surface, focused);
-        Self {
-            colors: (fg, bg),
-            style,
-            mode,
-            reverse: false,
-        }
-    }
-
-    fn write(self, out: &mut String) {
-        out.push_str(if self.reverse {
-            "\x1b[0m\x1b[7"
-        } else {
-            "\x1b[0"
-        });
-        for (on, code) in [
-            (self.style.bold, '1'),
-            (self.style.italic, '3'),
-            (self.style.underline, '4'),
-            (self.style.strike, '9'),
-        ] {
-            if on {
-                out.push(';');
-                out.push(code);
-            }
-        }
-        sgr_color(out, self.colors.0, false, self.mode);
-        sgr_color(out, self.colors.1, true, self.mode);
-        out.push('m');
-    }
-}
-
-fn label(
+pub(super) fn label(
     out: &mut String,
     app: &App,
     start: (usize, usize),
@@ -237,126 +89,13 @@ fn label(
     let clipped = text::clip(&value, width);
     let ink = Ink::new(app, Style::role(role), surface, true);
     ink.write(out);
-    let fill = ink.colors.1 != Color::Reset || ink.reverse;
+    let fill = ink.needs_fill();
     if surface.is_some() && !fill {
         let _ = write!(out, "\x1b[{width}X");
     }
     out.push_str(clipped);
     if surface.is_some() && fill {
         out.push_str(&" ".repeat(width - text::width(clipped)));
-    }
-}
-
-fn url(app: &App, target: &Target) -> Option<String> {
-    const MAX_OSC8_URI: usize = 2083;
-    if !app.config.osc8 || matches!(target, Target::Footnote(_)) {
-        return None;
-    }
-    let dest = app.resolve_target(target);
-    if let Destination::External(url) = dest {
-        if url.len() > MAX_OSC8_URI {
-            return None;
-        }
-        let uri = terminal::uri_escape(&url);
-        return (uri.len() <= MAX_OSC8_URI).then_some(uri);
-    }
-    if terminal::over_ssh() {
-        return None;
-    }
-    let (path, fragment) = match &dest {
-        Destination::File(path) | Destination::Directory(path) => (path.as_path(), None),
-        Destination::Source(path, range) => (
-            path.as_path(),
-            range.as_ref().map(super::links::line_fragment),
-        ),
-        Destination::Editor(path, _) => (
-            path.as_path(),
-            navigation::editor_target_range(target.label(), path)
-                .as_ref()
-                .map(super::links::line_fragment),
-        ),
-        Destination::Document(path, fragment) => (path.as_path(), fragment.clone()),
-        Destination::Anchor(fragment) => (app.path.as_deref()?, Some(fragment.clone())),
-        _ => return None,
-    };
-    if !path.exists() {
-        return None;
-    }
-    let mut uri = terminal::file_uri(path);
-    if let Some(fragment) = fragment {
-        uri.push('#');
-        uri.push_str(&terminal::uri_escape(
-            &fragment.replace('%', "%25").replace('#', "%23"),
-        ));
-    }
-    (uri.len() <= MAX_OSC8_URI).then_some(uri)
-}
-
-struct Paint<'a> {
-    app: &'a App,
-    output: &'a mut String,
-    ink: Option<Ink>,
-    semantic: Option<(Style, Option<Surface>)>,
-    target: Option<(&'a Target, Option<usize>)>,
-    block: Option<usize>,
-    hyperlink: bool,
-    focused: bool,
-}
-
-impl<'a> Paint<'a> {
-    fn new(app: &'a App, output: &'a mut String, focused: bool, line: &Line) -> Self {
-        Self {
-            app,
-            output,
-            ink: None,
-            semantic: None,
-            target: None,
-            block: line.block,
-            hyperlink: false,
-            focused,
-        }
-    }
-
-    fn style(&mut self, style: Style, surface: Option<Surface>) {
-        if self.semantic == Some((style, surface)) {
-            return;
-        }
-        self.semantic = Some((style, surface));
-        let ink = Ink::new(self.app, style, surface, self.focused);
-        if self.ink != Some(ink) {
-            ink.write(self.output);
-            self.ink = Some(ink);
-        }
-    }
-
-    fn target(&mut self, target: Option<(&'a Target, Option<usize>)>) {
-        if self.target == target {
-            return;
-        }
-        if self.hyperlink {
-            self.output.push_str("\x1b]8;;\x1b\\");
-        }
-        self.target = target;
-        let uri = target.and_then(|(target, id)| {
-            let uri = url(self.app, target)?;
-            let mut hash = DefaultHasher::new();
-            (self.block, id, target.label()).hash(&mut hash);
-            Some((hash.finish() as u32, uri))
-        });
-        self.hyperlink = uri.is_some();
-        if let Some((id, uri)) = uri {
-            let _ = write!(self.output, "\x1b]8;id=z{id:08x};{uri}\x1b\\");
-        }
-    }
-
-    fn finish(mut self, surface: Option<Surface>, remaining: usize) {
-        self.target(None);
-        if self.app.capabilities.color != ColorMode::None
-            && surface.is_some_and(|surface| self.app.palette.surface(surface) != Color::Reset)
-        {
-            self.style(Style::default(), surface);
-            self.output.push_str(&" ".repeat(remaining));
-        }
     }
 }
 
@@ -400,7 +139,6 @@ fn label_styled(
     }
     out.push_str(&position(start.0, start.1));
     let mut used = 0;
-    let mut last_bg = app.palette.bg;
     for &(raw, style) in spans {
         if used >= width {
             break;
@@ -408,12 +146,11 @@ fn label_styled(
         let cleaned = text::safe(raw).replace(['\n', '\t'], " ");
         let clipped = text::clip(&cleaned, width - used);
         let ink = Ink::new(app, style, surface, true);
-        last_bg = ink.colors.1;
         ink.write(out);
         out.push_str(clipped);
         used += text::width(clipped);
     }
-    if used < width && surface.is_some() && last_bg != Color::Reset {
+    if used < width && surface.is_some() {
         let ink = Ink::new(app, Style::default(), surface, true);
         ink.write(out);
         out.push_str(&" ".repeat(width - used));
@@ -439,7 +176,9 @@ fn marker(app: &App, y: usize, x: usize, selected: bool, row: &mut Row) {
     }
 }
 
-struct BodyRow {
+struct BodyRow<'a> {
+    highlights: &'a [Range<usize>],
+    review: Option<(crate::review::CommentStatus, usize)>,
     index: usize,
     y: usize,
     bottom: usize,
@@ -447,8 +186,16 @@ struct BodyRow {
     horizontal: usize,
 }
 
-fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
+fn line(
+    app: &App,
+    line: &Line,
+    place: BodyRow,
+    row: &mut Row,
+    trace: &super::trace::Focus<'_>,
+) -> usize {
     let BodyRow {
+        highlights,
+        review,
         index,
         y,
         bottom,
@@ -457,10 +204,10 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
     } = place;
     let x = horizontal + line.x;
     let surface = line.surface;
-    let focus = !app.focus || line.section == app.active_line().section;
+    let focus = !app.viewport_state.focus || line.section == app.active_line().section;
     let pan = line
         .block
-        .and_then(|id| app.pan.get(&id).copied())
+        .and_then(|id| app.viewport_state.pan.get(&id).copied())
         .unwrap_or(0);
     let selected_range = app
         .selection()
@@ -490,7 +237,9 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         };
         (horizontal + col).min(horizontal + pane.saturating_sub(1))
     } else {
-        (x + prefix_width + app.cursor.col.saturating_sub(pan))
+        ContentOrigin::new(line, horizontal, pan)
+            .screen(DocCol(app.cursor.col))
+            .0
             .min(horizontal + pane.saturating_sub(1))
     };
     let footnote_hover = matches!(
@@ -530,32 +279,24 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         row.pair = Some(y - 1);
     }
     marker(app, y, marker_x, app.cursor.row == index, row);
-    if !app.reviews.is_empty() {
-        let on_row = app.active_reviews_on_visual_row(index);
-        if !on_row.is_empty() {
-            let has_outdated = on_row
-                .iter()
-                .any(|c| c.status == crate::review::CommentStatus::Outdated);
-            let col = if marker_x >= horizontal + 3 {
-                Some(marker_x - 3)
-            } else if marker_x >= horizontal + 2 {
-                Some(marker_x - 2)
-            } else {
-                None
+    if let Some((status, count)) = review {
+        let has_outdated = status == crate::review::CommentStatus::Outdated;
+        let col = if marker_x >= horizontal + 3 {
+            Some(marker_x - 3)
+        } else if marker_x >= horizontal + 2 {
+            Some(marker_x - 2)
+        } else {
+            None
+        };
+        if let Some(cx) = col {
+            let icon = match count {
+                1 if has_outdated => app.icons.review.outdated.as_ref(),
+                1 => app.icons.review.comment.as_ref(),
+                2..=9 => &"0123456789"[count..=count],
+                _ => "+",
             };
-            if let Some(cx) = col {
-                let icon = if has_outdated {
-                    app.icons.review.outdated.as_ref()
-                } else {
-                    app.icons.review.comment.as_ref()
-                };
-                let role = if has_outdated {
-                    Role::Callout(3)
-                } else {
-                    Role::Link
-                };
-                label(&mut row.base, app, (cx, y), 1, icon, role, None);
-            }
+            let role = if has_outdated { Role::Callout(3) } else { Role::Link };
+            label(&mut row.base, app, (cx, y), 1, icon, role, None);
         }
     }
     if available == 0 {
@@ -578,6 +319,25 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         return cursor;
     }
     let content_start = used;
+    let trace_highlights = trace.highlights(line);
+    // Reserve the last visible cell only for clipped code. Suppress the
+    // decoration where it would obscure a selected or cursor-bearing glyph.
+    let show_overflow = !app.config.code_wrap
+        && !marks.iter().any(|m| m.contains(&(pan + available.saturating_sub(used + 1))))
+        && matches!(
+            surface,
+            Some(Surface::Code | Surface::Insert | Surface::Delete | Surface::LineHighlight)
+        )
+        && matches!(line.copy, crate::layout::CopyLine::Text { .. })
+        && available > used + 1
+        && selected_range.is_none()
+        && (app.cursor.row != index
+            || cursor + app.glyph_at_cursor().map_or(1, |g| g.width()) < x + available)
+        && line.content.iter().try_fold(0usize, |col, glyph| {
+            let end = col + glyph.width();
+            (end <= pan + available - used).then_some(end)
+        }).is_none();
+    let content_limit = available - usize::from(show_overflow);
     let mut col = 0;
     for g in &line.content {
         let start = col;
@@ -586,26 +346,28 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
             if col <= pan {
                 continue;
             }
-            let amount = (col - pan).min(available.saturating_sub(used));
+            let amount = (col - pan).min(content_limit.saturating_sub(used));
             paint.style(Style::default(), surface);
             paint.output.push_str(&" ".repeat(amount));
             used += amount;
             continue;
         }
-        if used + g.width() > available {
+        if used + g.width() > content_limit {
             break;
         }
         let overlaps = |range: &Range<usize>| start < range.end && col > range.start;
         let masked = g
             .spoiler()
-            .is_some_and(|id| !app.revealed_spoilers.contains(&id));
+            .is_some_and(|id| !app.document.revealed_spoilers.contains(&id));
         let cell_surface = if selected_range.as_ref().is_some_and(overlaps) {
             Some(Surface::Selected)
         } else if marks.iter().any(overlaps) {
             Some(Surface::Found)
         } else if masked {
             Some(Surface::Spoiler)
-        } else if g.style.highlight {
+        } else if g.style.highlight || (!highlights.is_empty() && g.copy_range().is_some_and(|r| {
+            highlights.iter().any(|range| r.start < range.end && r.end > range.start)
+        })) {
             Some(Surface::Highlight)
         } else if surface.is_none() && g.style.role == Role::Code {
             Some(Surface::InlineCode)
@@ -619,12 +381,23 @@ fn line(app: &App, line: &Line, place: BodyRow, row: &mut Row) -> usize {
         });
         let style = if masked {
             Style::role(Role::Muted)
+        } else if let Some(ink) = &trace_highlights
+            && cell_surface == surface
+        {
+            ink.style(start, g.style)
         } else {
             g.style
         };
         paint.style(style, cell_surface);
         text::push_row_text(paint.output, &g.text);
         used += g.width();
+    }
+    if show_overflow {
+        paint.target(None);
+        paint.style(Style::role(Role::Link), surface);
+        paint.output.push_str(&" ".repeat(content_limit - used));
+        text::push_row_text(paint.output, &app.icons.code_overflow);
+        used = available;
     }
     paint.finish(surface, if width > 0 { available - used } else { 0 });
     if line.cursor_x.is_some() {
@@ -651,7 +424,6 @@ fn ellipsis(value: &str, width: usize, mark: &str) -> String {
 }
 
 fn last_cells(value: &str, width: usize, mark: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
     if text::width(value) <= width {
         return value.to_owned();
     }
@@ -731,6 +503,7 @@ fn header(app: &App, row: &mut Row) {
     let chain: Vec<&str> = match app.view {
         View::Zoom(id) => match app.doc.blocks.get(id).map(|b| &b.kind) {
             Some(crate::document::Kind::Diagram { .. }) => vec!["Diagram zoom"],
+            Some(crate::document::Kind::Math { .. }) => vec!["Math zoom"],
             _ => vec!["Table zoom"],
         },
         View::Footnote => footnote_crumb.as_deref().into_iter().collect(),
@@ -801,7 +574,7 @@ fn header(app: &App, row: &mut Row) {
 
 fn search_footer(app: &App, input: &str, back: bool) -> (String, String, usize) {
     let ell = app.icons.typo.ellipsis.as_ref();
-    let info = if app.pending_reload.is_some() && app.width >= 26 {
+    let info = if app.document.pending_reload.is_some() && app.width >= 26 {
         "Reload pending ".into()
     } else if !app.status.is_empty() && app.width >= 26 {
         format!("{} ", ellipsis(&app.status, app.width / 2 - 2, ell))
@@ -827,6 +600,9 @@ fn context_hint(app: &App) -> String {
         Some(Kind::Table(_)) => "Enter Zoom".into(),
         Some(Kind::Code { .. }) => format!("R Raw {dot} za Fold"),
         Some(Kind::Diagram { .. }) => format!("Enter Zoom {dot} s Source {dot} za Fold"),
+        Some(Kind::Math { .. }) if app.config.kitty_math => {
+            format!("Enter Zoom {dot} s Source {dot} za Fold")
+        }
         Some(Kind::Math { .. }) => format!("s Source {dot} za Fold"),
         _ => String::new(),
     }
@@ -865,6 +641,16 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             (title.into(), "".into(), help, true)
         }
         (Some(Overlay::Help(_)), _, _) => (" KEYS ".into(), "".into(), popup_escape.into(), true),
+        (Some(Overlay::Update(state)), _, _) => {
+            let lang = app.update.lang;
+            let badge = if state.whats_new {
+                lang.pick(" WHAT'S NEW ", " 更新日志 ")
+            } else {
+                lang.pick(" UPDATE ", " 检查更新 ")
+            };
+            let close = lang.pick("Esc Close ", "Esc 关闭 ");
+            (badge.into(), "".into(), close.into(), true)
+        }
         (Some(Overlay::Preview { .. }), _, _) => {
             (" PREVIEW ".into(), "".into(), popup_escape.into(), true)
         }
@@ -876,7 +662,7 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             };
             (name.into(), "".into(), "y Copy  Esc Cancel ".into(), true)
         }
-        _ if app.operator.is_some() => (
+        _ if app.input.operator.is_some() => (
             " YANK ".into(),
             format!(
                 "motion or text object (yy, ye, yw, yiw{})",
@@ -886,9 +672,10 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             true,
         ),
         (_, _, View::Zoom(id)) => {
-            let position = app.pan.get(&id).copied().unwrap_or(0) + 1;
+            let position = app.viewport_state.pan.get(&id).copied().unwrap_or(0) + 1;
             let label = match app.doc.blocks.get(id).map(|b| &b.kind) {
                 Some(crate::document::Kind::Diagram { .. }) => " DIAGRAM ",
+                Some(crate::document::Kind::Math { .. }) => " MATH ",
                 _ => " TABLE ",
             };
             (
@@ -911,20 +698,32 @@ fn footer(app: &App, row: &mut Row, y: usize) {
             true,
         ),
         _ => {
-            let mode = if app.focus { " FOCUS " } else { "" };
+            let mode = if app.viewport_state.focus { " FOCUS " } else { "" };
             let dot = app.icons.typo.mid_dot.as_ref();
-            let right = if app.width >= 54 {
-                format!("/ Find {dot} t Outline {dot} F1 Keys ")
-            } else if app.width >= 28 {
-                format!("/ Find {dot} F1 Keys ")
-            } else {
-                "F1 Keys ".into()
+            let update_ver = app
+                .update
+                .has_visible_badge()
+                .then(|| app.update.remote_update_version())
+                .flatten();
+            let right = match update_ver {
+                Some(ver) if app.width >= 76 => {
+                    let icon = app.icons.chrome(ChromeKind::Update);
+                    let lbl = app.update.lang.pick("Update", "更新");
+                    format!("{icon} v{ver} {dot} gU {lbl} {dot} / Find {dot} t Outline {dot} F1 Keys ")
+                }
+                Some(ver) if app.width >= 54 => {
+                    let icon = app.icons.chrome(ChromeKind::Update);
+                    format!("{icon} v{ver} gU {dot} / Find {dot} F1 Keys ")
+                }
+                _ if app.width >= 54 => format!("/ Find {dot} t Outline {dot} F1 Keys "),
+                _ if app.width >= 28 => format!("/ Find {dot} F1 Keys "),
+                _ => "F1 Keys ".into(),
             };
             let detail = detail_text();
-            (mode.into(), detail, right, app.focus)
+            (mode.into(), detail, right, app.viewport_state.focus)
         }
     };
-    if app.pending_reload.is_some()
+    if app.document.pending_reload.is_some()
         && !matches!(&app.overlay, Some(Overlay::Prompt(prompt)) if matches!(prompt.kind, PromptKind::Search(_)))
     {
         detail = "Reload pending".into();
@@ -972,9 +771,40 @@ fn footer(app: &App, row: &mut Row, y: usize) {
         key_style.bold = true;
         let muted = Style::role(Role::Muted);
         let sep = Style::role(Role::Rule);
+        let mut update_style = Style::role(Role::Callout(2));
+        update_style.bold = true;
         let mid_sep = format!(" {} ", app.icons.typo.mid_dot);
-        let spans: Vec<(&str, Style)> = if right.contains("Outline") {
-            vec![
+        let update_badge;
+        let update_lbl;
+        let mut spans: Vec<(&str, Style)> = Vec::new();
+        if let Some(ver) = app
+            .update
+            .has_visible_badge()
+            .then(|| app.update.remote_update_version())
+            .flatten()
+        {
+            let icon = app.icons.chrome(ChromeKind::Update);
+            if app.width >= 76 {
+                update_badge = format!("{icon} v{ver}");
+                update_lbl = format!(" {}", app.update.lang.pick("Update", "更新"));
+                spans.extend([
+                    (update_badge.as_str(), update_style),
+                    (mid_sep.as_str(), sep),
+                    ("gU", key_style),
+                    (update_lbl.as_str(), muted),
+                    (mid_sep.as_str(), sep),
+                ]);
+            } else if app.width >= 54 {
+                update_badge = format!("{icon} v{ver} ");
+                spans.extend([
+                    (update_badge.as_str(), update_style),
+                    ("gU", key_style),
+                    (mid_sep.as_str(), sep),
+                ]);
+            }
+        }
+        if right.contains("Outline") {
+            spans.extend([
                 ("/", key_style),
                 (" Find", muted),
                 (&mid_sep, sep),
@@ -983,18 +813,18 @@ fn footer(app: &App, row: &mut Row, y: usize) {
                 (&mid_sep, sep),
                 ("F1", key_style),
                 (" Keys ", muted),
-            ]
+            ]);
         } else if right.contains("Find") {
-            vec![
+            spans.extend([
                 ("/", key_style),
                 (" Find", muted),
                 (&mid_sep, sep),
                 ("F1", key_style),
                 (" Keys ", muted),
-            ]
+            ]);
         } else {
-            vec![("F1", key_style), (" Keys ", muted)]
-        };
+            spans.extend([("F1", key_style), (" Keys ", muted)]);
+        }
         label_styled(
             &mut row.base,
             app,
@@ -1044,8 +874,8 @@ fn sidebar(app: &App, rows: &mut [Row], body: Range<usize>) {
                 (0, y),
                 width - 1,
                 &ellipsis(&title, width - 2, ell),
-                Role::Muted,
-                Some(Surface::Chrome),
+                Role::Link,
+                Some(Surface::Header),
             );
         } else if let Some(id) = sidebar_section(app, y) {
             let section = &app.doc.sections[id];
@@ -1125,7 +955,7 @@ fn scrollbar(app: &App, rows: &mut [Row], body: Range<usize>) {
     let start = if extent <= visible {
         0
     } else {
-        app.top * (visible - grip) / (extent - visible)
+        app.top.min(extent - visible) * (visible - grip) / (extent - visible)
     };
     for (i, y) in body.enumerate() {
         let (glyph, role) = if app.query.scrollbar_marks.get(i) == Some(&true) {
@@ -1149,18 +979,58 @@ fn scrollbar(app: &App, rows: &mut [Row], body: Range<usize>) {
 
 pub(super) fn preview_rows(app: &App, body: &str) -> Vec<String> {
     let limit = app.width.saturating_sub(4).min(74).saturating_sub(6).max(1);
-    body.split('\n')
-        .flat_map(|line| {
-            let glyphs = text::glyphs(&[Span::new(line)], false);
-            if glyphs.is_empty() {
-                return vec![String::new()];
+    text::wrap_plain(body, limit, text::WrapMode::Words, None)
+}
+
+struct PopupItem {
+    value: String,
+    role: Role,
+    selected: bool,
+    meta: String,
+}
+
+impl PopupItem {
+    fn new(value: impl Into<String>, role: Role) -> Self {
+        Self { value: value.into(), role, selected: false, meta: String::new() }
+    }
+}
+
+// The search algorithm scores Unicode scalars after punctuation and case
+// folding. Paint entire grapheme clusters so combining marks stay attached.
+fn filter_spans<'a>(
+    original: &str,
+    value: &'a str,
+    query: &str,
+    base: Style,
+    spans: &mut Vec<(&'a str, Style)>,
+) {
+    let mut hits = Vec::new();
+    if query.is_empty() || navigation::fuzzy_matches(query, original, |i| hits.push(i)).is_none()
+        || hits.is_empty()
+    {
+        spans.push((value, base));
+        return;
+    }
+    let mut accent = Style::role(Role::Link);
+    accent.bold = true;
+    accent.underline = true;
+    let mut hits = hits.into_iter().peekable();
+    let (mut scalar, mut start, mut active) = (0, 0, false);
+    for (at, cluster) in value.grapheme_indices(true) {
+        scalar += cluster.chars().flat_map(char::to_lowercase).count();
+        let mut hit = false;
+        while hits.next_if(|&i| i < scalar).is_some() {
+            hit = true;
+        }
+        if hit != active {
+            if at > start {
+                spans.push((&value[start..at], if active { accent } else { base }));
             }
-            text::wrap(&glyphs, limit)
-                .into_iter()
-                .map(|part| glyphs[part].iter().map(|g| g.text.as_str()).collect())
-                .collect()
-        })
-        .collect()
+            start = at;
+            active = hit;
+        }
+    }
+    spans.push((&value[start..], if active { accent } else { base }));
 }
 
 struct Popup<'a> {
@@ -1176,14 +1046,15 @@ fn popup(
     app: &App,
     rows: &mut [Row],
     menu: Popup<'_>,
-    items: &[(String, Role, bool)],
+    items: &[PopupItem],
     offset: usize,
 ) -> Option<(usize, usize)> {
     let width = app.width.saturating_sub(4).min(menu.width);
     let margin = width.saturating_sub(2);
     let has_filter = menu.filter.is_some();
     let (divider, frame, capacity) = popup_geometry(width, app.height, has_filter)?;
-    let visible = items.len().min(capacity).max(1);
+    let visible = items.len().min(capacity);
+    let offset = offset.min(items.len() - visible);
     let height = visible + frame;
     let x = (app.width - width) / 2;
     let y = if menu.bottom {
@@ -1233,7 +1104,8 @@ fn popup(
         );
         let inner = (x + 1, screen);
         if screen == y {
-            let detail_text = if !menu.detail.is_empty() && margin >= text::width(&menu.detail) + 20
+            let detail_text = if !menu.detail.is_empty()
+                && margin >= text::width(&menu.detail) + text::width(menu.title).max(12) + 8
             {
                 format!(" {} {}", menu.detail, bx.horizontal)
             } else {
@@ -1308,31 +1180,43 @@ fn popup(
             );
             filter_cursor = Some((inner.0 + text::width(&field), screen));
         } else {
-            let (value, role, selected) = items
-                .get(screen - body + offset)
-                .map_or(("", Role::Muted, false), |(label, role, selected)| {
-                    (label.as_str(), *role, *selected)
-                });
+            let item = &items[screen - body + offset];
+            let selected = item.selected;
             let surface = if selected { Surface::Selected } else { surface };
             let rail = if selected {
                 format!("{} ", app.icons.selected_rail)
             } else {
                 "  ".into()
             };
-            let rail_w = text::width(&rail);
-            let value = padded(value, margin.saturating_sub(rail_w + 1));
+            let budget = margin.saturating_sub(text::width(&rail) + 1);
+            let meta_width = text::width(&item.meta);
+            let show_meta = meta_width > 0 && budget >= meta_width + 16;
+            let reserved = if show_meta { meta_width + 2 } else { 0 };
+            let value = padded(&item.value, budget.saturating_sub(reserved));
             let mut rail_style = Style::role(Role::Link);
             rail_style.bold = selected;
-            let mut item_style = Style::role(role);
-            item_style.bold = selected;
-            label_styled(
-                &mut row.base,
-                app,
-                inner,
-                margin,
-                &[(&rail, rail_style), (&value, item_style)],
-                Some(surface),
-            );
+            let mut item_style = Style::role(item.role);
+            item_style.bold = selected || (menu.filter.is_none() && item.role == Role::Heading(2));
+            let mut spans = vec![(rail.as_str(), rail_style)];
+            let query = menu.filter.filter(|_| meta_width > 0).unwrap_or_default();
+            // Match the full label so visible hits survive a clipped suffix.
+            // The ellipsis is decoration and never a match.
+            let shown = if value == item.value {
+                value.as_str()
+            } else {
+                value.strip_suffix(ell).unwrap_or(&value)
+            };
+            filter_spans(&item.value, shown, query, item_style, &mut spans);
+            if shown.len() < value.len() {
+                spans.push((ell, item_style));
+            }
+            let tail;
+            if show_meta {
+                let gap = budget.saturating_sub(text::width(&value) + meta_width);
+                tail = format!("{}{}", " ".repeat(gap), item.meta);
+                spans.push((&tail, muted_style));
+            }
+            label_styled(&mut row.base, app, inner, margin, &spans, Some(surface));
         }
     }
     filter_cursor
@@ -1351,48 +1235,57 @@ pub(super) fn overlay_fits(width: usize, height: usize, kind: super::OverlayKind
         OverlayKind::Prompt(PromptKind::Search(_)) | OverlayKind::Hint => width >= 2 && height > 2,
         OverlayKind::Prompt(_) => popup_geometry(width.saturating_sub(4), height, true).is_some(),
         OverlayKind::Comment => width >= 24 && height >= 8,
-        OverlayKind::Reviews | OverlayKind::Preview | OverlayKind::Help => {
+        OverlayKind::Reviews | OverlayKind::Preview | OverlayKind::Help | OverlayKind::Update => {
             popup_geometry(width.saturating_sub(4), height, false).is_some()
         }
     }
 }
 
-fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
-    let quick = [16, 17, 9, 12, 21, 25, 31];
-    let all = help_items(&app.icons);
-    let source: Vec<(&str, &str)> = if compact {
-        quick
-            .into_iter()
-            .map(|i| (all[i].0.as_ref(), all[i].1))
-            .collect()
-    } else {
-        all.iter().map(|(keys, action)| (keys.as_ref(), *action)).collect()
-    };
-    let usable = app.width.saturating_sub(10).min(72);
-    let stack = usable < 35;
-    let keys_width = source
-        .iter()
-        .map(|(keys, _)| text::width(keys))
-        .max()
-        .unwrap_or(0)
-        + 2;
-    let items: Vec<_> = source
-        .into_iter()
-        .flat_map(|(keys, action)| {
-            if stack {
-                vec![
-                    (keys.to_owned(), Role::Link, false),
-                    (format!("  {action}"), Role::Text, false),
-                ]
-            } else {
-                let row = format!(
-                    "{keys}{}{action}",
-                    " ".repeat(keys_width.saturating_sub(text::width(keys)))
-                );
-                vec![(row, Role::Text, false)]
+fn help_rows(app: &App, compact: bool) -> Vec<PopupItem> {
+    let shortcuts = HELP.iter().copied().filter(|&(keys, _)| {
+        !compact || matches!(
+            keys,
+            "/ / ?" | "n / N" | "Tab / za" | "t / T  r" | "w W b B e E ge"
+                | "gc / Y" | "F1 / Esc / q"
+        )
+    });
+    let key_width = shortcuts.clone().map(|(keys, _)| text::width(keys)).max().unwrap_or(0) + 2;
+    let stack = app.width.saturating_sub(9) < key_width + 24;
+    let mut rows = Vec::new();
+    for (keys, action) in shortcuts {
+        let formatted;
+        let keys: &str = match keys {
+            "j / k" => {
+                formatted = format!("j / k  {} / {}", app.icons.typo.arrow_down, app.icons.typo.arrow_up);
+                &formatted
             }
-        })
-        .collect();
+            "zM / zR  zm / zr  1-6" => {
+                formatted = format!("zM / zR  zm / zr  1{}6", app.icons.typo.en_dash);
+                &formatted
+            }
+            _ => keys,
+        };
+        if keys.is_empty() {
+            rows.push(PopupItem::new(action, Role::Heading(2)));
+        } else if stack {
+            rows.push(PopupItem::new(keys, Role::Link));
+            rows.push(PopupItem::new(format!("  {action}"), Role::Text));
+        } else {
+            let gap = " ".repeat(key_width.saturating_sub(text::width(keys)));
+            rows.push(PopupItem::new(format!("{keys}{gap}{action}"), Role::Text));
+        }
+    }
+    rows
+}
+
+pub(super) fn help_max_offset(app: &App) -> usize {
+    let capacity = popup_geometry(app.width.saturating_sub(4), app.height, false)
+        .map_or(0, |(_, _, count)| count);
+    help_rows(app, false).len().saturating_sub(capacity)
+}
+
+fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
+    let items = help_rows(app, compact);
     let quick_title = format!(
         "Quick keys {} type for backward search",
         app.icons.typo.mid_dot
@@ -1421,7 +1314,216 @@ fn help(app: &App, rows: &mut [Row], offset: usize, compact: bool) {
             width: 78,
         },
         &items,
-        offset * (1 + usize::from(stack)),
+        offset,
+    );
+}
+
+fn update_rows(app: &App, state: &super::UpdateOverlay) -> Vec<PopupItem> {
+    use crate::{locale::Lang, update};
+
+    let lang = app.update.lang;
+    let width = app.width.saturating_sub(4).min(78);
+    let budget = width.saturating_sub(5).max(12);
+    let dot = app.icons.typo.mid_dot.as_ref();
+    let arrow = app.icons.links.fallback.as_ref();
+    let bullet = if app.icons.style == crate::config::Icons::Ascii {
+        "-"
+    } else {
+        "•"
+    };
+    let check_mark = if app.icons.style == crate::config::Icons::Ascii {
+        "OK"
+    } else {
+        "✓"
+    };
+    let mut rows = Vec::new();
+
+    if let Some(latest) = app.update.remote_update_version() {
+        let hint = app.update.install.upgrade_hint(lang);
+        let label = lang.pick("Upgrade  ", "升级命令  ");
+        rows.push(PopupItem::new(format!("{label}{hint}"), Role::Link));
+        if app.update.state.dismissed_version.as_deref() == Some(latest) {
+            rows.push(PopupItem::new(
+                match lang {
+                    Lang::En => format!("Notice   Dismissed for v{latest} (press r to recheck)"),
+                    Lang::Zh => format!("提醒状态  已忽略 v{latest}（按 r 重新检查）"),
+                },
+                Role::Muted,
+            ));
+        }
+    }
+
+    if let Some((ok, msg)) = &state.manual_feedback {
+        let role = if *ok { Role::Callout(2) } else { Role::Callout(0) };
+        let prefix = if *ok { format!("{check_mark} ") } else { String::new() };
+        for line in text::wrap_plain(&format!("{prefix}{msg}"), budget, text::WrapMode::Words, None)
+        {
+            rows.push(PopupItem::new(line, role));
+        }
+    } else {
+        let (manual_line, manual_role) = match &state.manual_status {
+            update::ManualStatus::UpToDate(dir) => {
+                let short = update::abbreviate_home(dir);
+                (
+                    match lang {
+                        Lang::En => format!("Manual   {check_mark} Installed ({short})"),
+                        Lang::Zh => format!("本地手册  {check_mark} 已安装中英文手册（{short}）"),
+                    },
+                    Role::Callout(2),
+                )
+            }
+            update::ManualStatus::Outdated(dir) => {
+                let short = update::abbreviate_home(dir);
+                (
+                    match lang {
+                        Lang::En => format!("Manual   Outdated {dot} press m {arrow} {short}"),
+                        Lang::Zh => format!("本地手册  需要更新 {dot} 按 m 一键更新 {arrow} {short}"),
+                    },
+                    Role::Callout(4),
+                )
+            }
+            update::ManualStatus::NotInstalled(dir) => {
+                let short = update::abbreviate_home(dir);
+                (
+                    match lang {
+                        Lang::En => format!("Manual   Not installed {dot} press m {arrow} {short}"),
+                        Lang::Zh => format!("本地手册  未安装 {dot} 按 m 一键安装 {arrow} {short}"),
+                    },
+                    Role::Callout(4),
+                )
+            }
+            update::ManualStatus::Unavailable => (
+                match lang {
+                    Lang::En => "Manual   Run zmd --install-man <DIR>".into(),
+                    Lang::Zh => "本地手册  运行 zmd --install-man <目录> 安装".into(),
+                },
+                Role::Muted,
+            ),
+        };
+        for line in text::wrap_plain(&manual_line, budget, text::WrapMode::Words, None) {
+            rows.push(PopupItem::new(line, manual_role));
+        }
+    }
+
+    if let Some(err) = &app.update.last_error {
+        let msg = match lang {
+            Lang::En => format!("Check failed: {err}"),
+            Lang::Zh => format!("检查更新失败: {err}"),
+        };
+        for line in text::wrap_plain(&msg, budget, text::WrapMode::Words, None) {
+            rows.push(PopupItem::new(line, Role::Callout(0)));
+        }
+    }
+
+    let entries = app.update.changelog_entries();
+    let bullet_budget = budget.saturating_sub(4).max(8);
+    for entry in entries {
+        rows.push(PopupItem::new("", Role::Muted));
+        let tag = if update::is_newer(&entry.version, update::CURRENT_VERSION) {
+            lang.pick(" (new)", "（新版本）")
+        } else if entry.version == update::CURRENT_VERSION {
+            lang.pick(" (installed)", "（当前版本）")
+        } else {
+            ""
+        };
+        let mut heading = PopupItem::new(format!("v{}{tag}", entry.version), Role::Heading(2));
+        if let Some(date) = entry.date {
+            heading.meta = date;
+        }
+        rows.push(heading);
+        for item in entry.bullets {
+            let wrapped = text::wrap_plain(&item, bullet_budget, text::WrapMode::Words, None);
+            for (i, seg) in wrapped.into_iter().enumerate() {
+                let prefix = if i == 0 {
+                    format!("  {bullet} ")
+                } else {
+                    "    ".into()
+                };
+                rows.push(PopupItem::new(format!("{prefix}{seg}"), Role::Text));
+            }
+        }
+    }
+    rows
+}
+
+pub(super) fn update_max_offset(app: &App, state: &super::UpdateOverlay) -> usize {
+    let capacity = popup_geometry(app.width.saturating_sub(4), app.height, false)
+        .map_or(0, |(_, _, count)| count);
+    update_rows(app, state).len().saturating_sub(capacity)
+}
+
+fn update_popup(app: &App, rows: &mut [Row], state: &super::UpdateOverlay) {
+    use crate::{locale::Lang, update};
+
+    let lang = app.update.lang;
+    let dot = app.icons.typo.mid_dot.as_ref();
+    let arrow = app.icons.links.fallback.as_ref();
+    let items = update_rows(app, state);
+    let remote = app.update.remote_update_version();
+    let raw_title = if let Some(latest) = remote {
+        match lang {
+            Lang::En => format!("Update available {dot} v{} {arrow} v{latest}", update::CURRENT_VERSION),
+            Lang::Zh => format!("发现新版本 {dot} v{} {arrow} v{latest}", update::CURRENT_VERSION),
+        }
+    } else if state.whats_new {
+        match lang {
+            Lang::En => format!("What's new in v{}", update::CURRENT_VERSION),
+            Lang::Zh => format!("欢迎更新至 v{}", update::CURRENT_VERSION),
+        }
+    } else {
+        match lang {
+            Lang::En => format!("Changelog {dot} v{}", update::CURRENT_VERSION),
+            Lang::Zh => format!("更新日志 {dot} v{}", update::CURRENT_VERSION),
+        }
+    };
+    let title = app.icons.format_title(ChromeKind::Update, &raw_title);
+    let detail = if app.update.checking {
+        lang.pick("checking...", "正在检查...").to_string()
+    } else {
+        app.update.install.label(lang).to_string()
+    };
+    let popup_w = app.width.saturating_sub(4).min(78);
+    let compact_footer = popup_w < 58;
+    let keys = if remote.is_some() {
+        match (lang, compact_footer) {
+            (Lang::En, false) => format!(
+                "j/k Scroll {dot} y Copy {dot} m Install man {dot} r Check {dot} d Dismiss {dot} Esc Close"
+            ),
+            (Lang::En, true) => {
+                format!("j/k {dot} y Copy {dot} m Man {dot} d Dismiss {dot} Esc Close")
+            }
+            (Lang::Zh, false) => format!(
+                "j/k 滚动 {dot} y 复制命令 {dot} m 装手册 {dot} r 检查 {dot} d 忽略 {dot} Esc 关闭"
+            ),
+            (Lang::Zh, true) => {
+                format!("j/k {dot} y 复制 {dot} m 手册 {dot} d 忽略 {dot} Esc 关闭")
+            }
+        }
+    } else {
+        match (lang, compact_footer) {
+            (Lang::En, false) => {
+                format!("j/k Scroll {dot} m Install man {dot} r Check {dot} Esc Close")
+            }
+            (Lang::En, true) => format!("j/k Scroll {dot} m Man {dot} r Check {dot} Esc Close"),
+            (Lang::Zh, false) => {
+                format!("j/k 滚动 {dot} m 安装手册 {dot} r 检查更新 {dot} Esc 关闭")
+            }
+            (Lang::Zh, true) => format!("j/k 滚动 {dot} m 手册 {dot} r 检查 {dot} Esc 关闭"),
+        }
+    };
+    popup(
+        app,
+        rows,
+        Popup {
+            title: &title,
+            detail,
+            filter: None,
+            keys: &keys,
+            bottom: false,
+            width: 78,
+        },
+        &items,
+        state.offset,
     );
 }
 
@@ -1452,17 +1554,22 @@ fn picker(
     app: &App,
     rows: &mut [Row],
     prompt: &super::Prompt,
-    mut items: Vec<(String, Role, bool)>,
+    mut items: Vec<PopupItem>,
 ) -> (usize, usize) {
     let count = items.len();
     let title = picker_title(app, prompt.kind);
+    let title = if prompt.toc_level == 0 {
+        title
+    } else {
+        format!("H{}  {title}", prompt.toc_level)
+    };
     if items.is_empty() {
         let empty = if prompt.scan_note.is_some() {
             "No matches in scanned files"
         } else {
             "No matches"
         };
-        items.push((empty.into(), Role::Muted, false));
+        items.push(PopupItem::new(empty, Role::Muted));
     }
     let mut detail = format!("{count} {}", if count == 1 { "match" } else { "matches" });
     if let Some(note) = &prompt.scan_note {
@@ -1471,15 +1578,20 @@ fn picker(
         detail.push(' ');
         detail.push_str(note);
     }
-    let height = app.height.saturating_sub(5).max(1);
+    let height = popup_geometry(app.width.saturating_sub(4), app.height, true)
+        .map_or(1, |(_, _, capacity)| capacity);
     let offset = prompt
         .choice
         .saturating_sub(height / 2)
         .min(items.len().saturating_sub(height));
-    let keys = format!(
-        "{}/{} Move  Enter Open  Esc Close",
-        app.icons.typo.arrow_up, app.icons.typo.arrow_down
-    );
+    let keys = if prompt.kind == PromptKind::Toc {
+        "Left/Right Level  Enter Open  Esc Close".to_owned()
+    } else {
+        format!(
+            "{}/{} Move  Enter Open  Esc Close",
+            app.icons.typo.arrow_up, app.icons.typo.arrow_down
+        )
+    };
     popup(
         app,
         rows,
@@ -1507,6 +1619,7 @@ fn paint_readonly_review_card(
     width: usize,
     max_y: usize,
     comment: &crate::review::ReviewComment,
+    body_rows: &[String],
 ) -> usize {
     if y >= max_y || width < 8 {
         return 0;
@@ -1515,7 +1628,6 @@ fn paint_readonly_review_card(
     let rail = app.icons.rails.review.as_ref();
     let ell = app.icons.typo.ellipsis.as_ref();
     let inner_w = width.saturating_sub(4).max(1);
-    let body_rows = super::review::readonly_card_rows(comment, inner_w);
     // 1 header + body_rows + 1 bottom padding row
     let total_h = (1 + body_rows.len() + 1).min(max_y - y);
 
@@ -1747,69 +1859,49 @@ fn paint_wide_review_rail(
     }
     let visible_end = app.top + end.saturating_sub(start);
 
-    enum RailItem<'a> {
-        Edit(&'a super::review::CommentModal),
-        Read(&'a crate::review::ReviewComment),
-    }
-
-    let mut items: Vec<(usize, RailItem<'_>)> = Vec::new();
-    let mut editing_id: Option<&str> = None;
+    // The editor owns its full height. Fit passive cards into the remaining
+    // intervals, so an earlier long comment cannot obscure a live draft.
+    let mut edit_cursor = None;
+    let mut editing_id = None;
+    let mut reserved = end..end;
     if let Some(Overlay::Comment(modal)) = &app.overlay {
         editing_id = modal.editing_id.as_deref();
-        let vrow = app
-            .anchor_visual_row(&modal.anchor)
-            .unwrap_or(app.cursor.row);
-        let desired_y = if vrow >= app.top && vrow < visible_end {
-            start + (vrow - app.top)
-        } else {
-            start
-        };
-        items.push((desired_y, RailItem::Edit(modal)));
+        let anchor = app.anchor_visual_row(&modal.anchor).unwrap_or(app.cursor.row);
+        let desired = start + anchor.saturating_sub(app.top);
+        let body = app.comment_editor_visible_rows(modal, rail_w.saturating_sub(4).max(1));
+        let need = (body + 2 + usize::from(!app.comment_hint_dismissed)).min(end - start);
+        let y = desired.min(end - need);
+        let (used, cur) = paint_editing_review_card(app, rows, rail_x, y, rail_w, end, modal);
+        reserved = y..(y + used + 1).min(end);
+        edit_cursor = Some(cur);
     }
     if app.reviews_expanded {
-        for comment in &app.reviews {
-            if comment.status == crate::review::CommentStatus::Resolved {
-                continue;
+        let mut cards = app.reviews.iter().filter_map(|comment| {
+            if comment.status == crate::review::CommentStatus::Resolved
+                || editing_id == Some(comment.id.as_str()) {
+                return None;
             }
-            if editing_id == Some(comment.id.as_str()) {
-                continue;
-            }
-            if let Some(vrow) = app.anchor_visual_row(&comment.anchor)
-                && vrow >= app.top
-                && vrow < visible_end
-            {
-                items.push((start + (vrow - app.top), RailItem::Read(comment)));
-            }
-        }
-    }
-    items.sort_by_key(|(y, item)| (*y, matches!(item, RailItem::Read(_))));
-
-    let mut next_free_y = start;
-    let mut edit_cursor = None;
-    for (desired_y, item) in items {
-        let y = desired_y.max(next_free_y);
-        if y >= end {
-            break;
-        }
-        match item {
-            RailItem::Edit(modal) => {
-                let inner_w = rail_w.saturating_sub(4).max(1);
-                let vis_h = app.comment_editor_visible_rows(modal, inner_w);
-                let hint_h = usize::from(!app.comment_hint_dismissed);
-                let need = (1 + vis_h + hint_h + 1).min(end - start);
-                let ey = if y + need > end {
-                    end.saturating_sub(need).max(next_free_y)
+            let anchor = app.anchor_visual_row(&comment.anchor)?;
+            (app.top..visible_end).contains(&anchor).then(|| (start + (anchor - app.top), comment))
+        }).collect::<Vec<_>>();
+        cards.sort_by_key(|(y, _)| *y);
+        let mut next = start;
+        for (desired, comment) in cards {
+            let mut y = desired.max(next);
+            let mut limit = end;
+            if !reserved.is_empty() {
+                if y + 2 < reserved.start {
+                    limit = reserved.start - 1;
                 } else {
-                    y
-                };
-                let (used, cur) = paint_editing_review_card(app, rows, rail_x, ey, rail_w, end, modal);
-                edit_cursor = Some(cur);
-                next_free_y = (ey + used + 1).min(end);
+                    y = y.max(reserved.end);
+                }
             }
-            RailItem::Read(comment) => {
-                let used = paint_readonly_review_card(app, rows, rail_x, y, rail_w, end, comment);
-                next_free_y = (y + used + 1).min(end);
-            }
+            if y >= end { break; }
+            let body = super::review::readonly_card_rows(
+                comment, rail_w.saturating_sub(4).max(1), &app.icons.typo.ellipsis,
+            );
+            let used = paint_readonly_review_card(app, rows, rail_x, y, rail_w, limit, comment, &body);
+            next = y + used + 1;
         }
     }
     edit_cursor
@@ -1822,7 +1914,7 @@ fn review_picker(
 ) -> (usize, usize) {
     let indices = app.review_picker_indices(picker.filter);
     let dot = app.icons.typo.mid_dot.as_ref();
-    let mut items: Vec<(String, Role, bool)> = indices
+    let mut items: Vec<_> = indices
         .iter()
         .enumerate()
         .map(|(i, &idx)| {
@@ -1847,15 +1939,14 @@ fn review_picker(
                 .map(|l| format!(" [{l}]"))
                 .unwrap_or_default();
             let preview = c.body.lines().next().unwrap_or("");
-            (
-                format!("{status_mark} {loc}{kind_part} {dot} {preview}"),
-                role,
-                i == picker.choice,
-            )
+            PopupItem {
+                selected: i == picker.choice,
+                ..PopupItem::new(format!("{status_mark} {loc}{kind_part} {dot} {preview}"), role)
+            }
         })
         .collect();
     if items.is_empty() {
-        items.push(("No comments".into(), Role::Muted, false));
+        items.push(PopupItem::new("No comments", Role::Muted));
     }
     let title = format!("{} Reviews", app.icons.review.comment);
     let detail = format!("{} {}", indices.len(), picker.filter.label());
@@ -1882,7 +1973,12 @@ fn review_picker(
     .unwrap_or((1.min(app.width - 1), app.height - 1))
 }
 
-fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usize) {
+fn overlays(
+    app: &App,
+    rows: &mut [Row],
+    cursor: (usize, usize),
+    display: &DisplayList,
+) -> (usize, usize) {
     match &app.overlay {
         Some(Overlay::Prompt(prompt)) => match prompt.kind {
             PromptKind::Search(back) => {
@@ -1894,20 +1990,19 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
             }
             PromptKind::Toc => {
                 let items: Vec<_> = app
-                    .toc_items(&prompt.input)
+                    .toc_items(prompt)
                     .into_iter()
                     .enumerate()
                     .map(|(i, id)| {
                         let section = &app.doc.sections[id];
-                        let title = &app.doc.folds[section.fold].title;
-                        (
-                            format!(
-                                "{}{title}",
-                                "  ".repeat(usize::from(section.level.saturating_sub(1)))
-                            ),
-                            Role::Heading(section.level),
-                            i == prompt.choice,
-                        )
+                        let fold = &app.doc.folds[section.fold];
+                        let indent = "  ".repeat(usize::from(section.level.saturating_sub(1)));
+                        PopupItem {
+                            value: format!("{indent}{}", fold.title),
+                            role: Role::Heading(section.level),
+                            selected: i == prompt.choice,
+                            meta: format!("H{}  L{}", section.level, fold.lines.start()),
+                        }
                     })
                     .collect();
                 picker(app, rows, prompt, items)
@@ -1917,7 +2012,21 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
                     .filtered()
                     .into_iter()
                     .enumerate()
-                    .map(|(i, entry)| (entry.label.clone(), Role::Text, i == prompt.choice))
+                    .map(|(i, entry)| {
+                        use super::links::Pick;
+                        let meta = match &entry.target {
+                            Pick::Link { source, .. } => format!("L{source}"),
+                            Pick::Backlink(link) => format!("L{}", link.line_number),
+                            Pick::Path(path, _) if navigation::markdown_path(path) => "Markdown".into(),
+                            Pick::Path(_, _) => "File".into(),
+                        };
+                        PopupItem {
+                            value: entry.label.clone(),
+                            role: Role::Text,
+                            selected: i == prompt.choice,
+                            meta,
+                        }
+                    })
                     .collect();
                 picker(app, rows, prompt, items)
             }
@@ -1931,18 +2040,18 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
                 .chain(copies.iter().map(|(row, col, _)| (row, col)))
                 .enumerate()
             {
-                let y =
-                    row.saturating_sub(app.top) + usize::from(!matches!(app.view, View::Raw(_)));
-                if let Some(output) = rows.get_mut(y) {
+                if let Some(y) = display.screen_y(row)
+                    && let Some(output) = rows.get_mut(y)
+                {
                     let line = &app.lines[row];
                     let pan = line
                         .block
-                        .and_then(|id| app.pan.get(&id).copied())
+                        .and_then(|id| app.viewport_state.pan.get(&id).copied())
                         .unwrap_or(0);
-                    let start = app.sidebar_width()
-                        + line.x
-                        + line.prefix.iter().map(|g| g.width()).sum::<usize>();
-                    let x = (start + col.saturating_sub(pan)).min(app.width.saturating_sub(2));
+                    let x = ContentOrigin::new(line, app.sidebar_width(), pan)
+                        .screen(DocCol(col))
+                        .0
+                        .min(app.width.saturating_sub(2));
                     let letter = char::from(b'a' + (i % 26) as u8);
                     label(
                         &mut output.base,
@@ -1964,7 +2073,7 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
         }) => {
             let contents: Vec<_> = preview_rows(app, body)
                 .into_iter()
-                .map(|value| (value, Role::Text, false))
+                .map(|value| PopupItem::new(value, Role::Text))
                 .collect();
             let offset = (*offset).min(
                 contents
@@ -1991,6 +2100,10 @@ fn overlays(app: &App, rows: &mut [Row], cursor: (usize, usize)) -> (usize, usiz
             help(app, rows, *offset, false);
             cursor
         }
+        Some(Overlay::Update(state)) => {
+            update_popup(app, rows, state);
+            cursor
+        }
         None => cursor,
     }
 }
@@ -2006,141 +2119,63 @@ pub(super) fn frame(app: &App) -> (Vec<Row>, (usize, usize)) {
         };
         app.height
     ];
+    if app.draft_hidden() {
+        label(&mut rows[0].base, app, (0, 0), app.width, "Resize to edit draft", Role::Muted, None);
+        return (rows, (0, 0));
+    }
     let raw = matches!(app.view, View::Raw(_));
-    let start = usize::from(!raw && app.height > 1);
-    let raw_footer = raw
-        && (app.pending_reload.is_some()
-            || matches!(app.overlay, Some(Overlay::Prompt(ref prompt)) if matches!(prompt.kind, PromptKind::Search(_))));
-    let end = if (raw && !raw_footer) || app.height <= 2 {
-        app.height
-    } else {
-        app.height - 1
-    };
-    let pane = if raw {
-        app.width
-    } else {
-        app.width_for_document()
-    };
-    let horizontal = app.sidebar_width();
-    let bottom = (app.top + end.saturating_sub(start)).min(app.lines.len());
-    let mut cursor = (0, start.min(app.height - 1));
+    let viewport = app.frame_viewport();
+    let display = viewport.project(app.top);
+    let start = viewport.pane.body.start;
+    let end = viewport.pane.body.end;
+    let pane = viewport.pane.width;
+    let horizontal = viewport.pane.left;
+    let mut cursor = (0, start);
     if !raw && app.height > 1 {
         header(app, &mut rows[0]);
     }
     let mut edit_cursor = None;
-    let narrow_inline = !raw
-        && app.review_rail_width() == 0
-        && (app.reviews_expanded || matches!(app.overlay, Some(Overlay::Comment(_))));
-
-    if narrow_inline {
-        let editing_anchor = match &app.overlay {
-            Some(Overlay::Comment(modal)) => Some((
-                app.anchor_visual_row(&modal.anchor).unwrap_or(app.cursor.row),
-                modal,
-            )),
-            _ => None,
-        };
-        let mut y = start;
-        let mut index = app.top;
-        while y < end && index < app.lines.len() {
-            let x = line(
-                app,
-                &app.lines[index],
-                BodyRow {
-                    index,
-                    y,
-                    bottom,
-                    pane,
-                    horizontal,
-                },
-                &mut rows[y],
-            );
-            if app.cursor.row == index {
-                cursor = (x, y);
-            }
-            y += 1;
-
-            let frame = app.narrow_inline_frame(index);
-            let card_x = horizontal + frame.x;
-            let card_w = frame.width;
-            let mut painted_any = false;
-
-            // Push subsequent prose down for active narrow editing card
-            if let Some((arow, modal)) = editing_anchor
-                && arow == index
-                && y + frame.space_above < end
-            {
-                y += frame.space_above;
-                let (used, cur) =
-                    paint_editing_review_card(app, &mut rows, card_x, y, card_w, end, modal);
-                edit_cursor = Some(cur);
-                y = (y + used).min(end);
-                painted_any = true;
-            }
-
-            // Push subsequent prose down for narrow expanded read-only cards
-            if app.reviews_expanded {
-                let edit_id = editing_anchor.and_then(|(_, m)| m.editing_id.as_deref());
-                for comment in app.active_reviews_on_visual_row(index) {
-                    if y + frame.space_above >= end {
-                        break;
-                    }
-                    if edit_id == Some(comment.id.as_str()) {
-                        continue;
-                    }
-                    y += frame.space_above;
-                    let used =
-                        paint_readonly_review_card(app, &mut rows, card_x, y, card_w, end, comment);
-                    y = (y + used).min(end);
-                    painted_any = true;
+    let trace = super::trace::Focus::new(app);
+    for visible in &display.rows {
+        let index = visible.row.0;
+        let y = visible.y.0;
+        let x = line(
+            app,
+            &app.lines[index],
+            BodyRow {
+                review: viewport.marker(visible.row),
+                highlights: viewport.highlights(&app.lines[index]),
+                index,
+                y,
+                bottom: display.bottom(),
+                pane,
+                horizontal,
+            },
+            &mut rows[y],
+            &trace,
+        );
+        if app.cursor.row == index {
+            cursor = (x, y);
+        }
+        for (at, frame, card) in viewport.cards_after(visible) {
+            let x = horizontal + frame.x;
+            match card {
+                InlineAttachment::Editor { modal, .. } => {
+                    let (_, cur) = paint_editing_review_card(
+                        app, &mut rows, x, at.0, frame.width, end, modal,
+                    );
+                    edit_cursor = Some(cur);
                 }
-            }
-
-            if painted_any {
-                y = (y + frame.space_below).min(end);
-            }
-            index += 1;
-        }
-        // Fallback if editing anchor scrolled above viewport
-        if edit_cursor.is_none()
-            && let Some((_, modal)) = editing_anchor
-        {
-            let frame = app.narrow_inline_frame(app.cursor.row);
-            let (_, cur) = paint_editing_review_card(
-                app,
-                &mut rows,
-                horizontal + frame.x,
-                start,
-                frame.width,
-                end,
-                modal,
-            );
-            edit_cursor = Some(cur);
-        }
-    } else {
-        for (y, row) in rows.iter_mut().enumerate().take(end).skip(start) {
-            let index = app.top + y - start;
-            if let Some(active) = app.lines.get(index) {
-                let x = line(
-                    app,
-                    active,
-                    BodyRow {
-                        index,
-                        y,
-                        bottom,
-                        pane,
-                        horizontal,
-                    },
-                    row,
-                );
-                if app.cursor.row == index {
-                    cursor = (x, y);
+                InlineAttachment::Review { comment, .. } => {
+                    paint_readonly_review_card(
+                        app, &mut rows, x, at.0, frame.width, end, comment, card.body(frame.width),
+                    );
                 }
             }
         }
-        if !raw && app.review_rail_rect().is_some() {
-            edit_cursor = paint_wide_review_rail(app, &mut rows, start, end);
-        }
+    }
+    if !raw && app.review_rail_rect().is_some() {
+        edit_cursor = paint_wide_review_rail(app, &mut rows, start, end);
     }
     if let Some(cur) = edit_cursor {
         cursor = cur;
@@ -2163,14 +2198,12 @@ pub(super) fn frame(app: &App) -> (Vec<Row>, (usize, usize)) {
         }
         sidebar(app, &mut rows, start..end);
         scrollbar(app, &mut rows, start..end);
-        if app.height > 2 {
-            footer(app, &mut rows[end], end);
-        }
     }
-    if raw_footer && app.height > 2 {
-        footer(app, &mut rows[end], end);
+    if let Some(y) = viewport.pane.footer {
+        footer(app, &mut rows[y], y);
     }
-    let cursor = overlays(app, &mut rows, cursor);
+    super::trace::paint(app, &mut rows, display.bottom(), cursor.1, &trace);
+    let cursor = overlays(app, &mut rows, cursor, &display);
     (
         rows,
         (cursor.0.min(app.width - 1), cursor.1.min(app.height - 1)),
@@ -2215,6 +2248,62 @@ mod tests {
         let ascii = IconSet::ascii();
         assert_eq!(breadcrumb(&chain, 14, &ascii), "~ > Controls");
         assert_eq!(breadcrumb(&["阅读索引"], 6, &ascii), "阅读~");
+    }
+
+    #[test]
+    fn picker_marks_whole_graphemes_and_keeps_metadata_out_of_matches() {
+        let mut spans = Vec::new();
+        filter_spans("İbＣe\u{301}xyz", "İbＣe\u{301}x", "i c e z", Style::default(), &mut spans);
+        let hits: String = spans.iter().filter(|(_, style)| style.underline)
+            .map(|(text, _)| *text).collect();
+        assert_eq!(hits, "İＣe\u{301}");
+
+        let mut app = reader("# Main\n\n## Runtime source\n".into(), Default::default(), (65, 15));
+        for key in ["t", "r", "s"] {
+            app.key(key);
+        }
+        let screen = |app: &App| frame(app).0.into_iter().map(|row| row.base).collect::<String>();
+        assert!(screen(&app).contains("H2  L3"));
+        app.resize(24, 12);
+        assert!(!screen(&app).contains("H2  L3"));
+        app.key("x");
+        assert!(screen(&app).contains("No matches"));
+    }
+
+    #[test]
+    fn help_reaches_last_action_at_both_widths_without_scrolling_past_it() {
+        let quick = reader("# Title".into(), Default::default(), (55, 19));
+        assert!(help_rows(&quick, true).iter().all(|row| text::width(&row.value) <= 46));
+        for width in [40, 80] {
+            let mut app = reader("# Title".into(), Default::default(), (width, 14));
+            let rows = help_rows(&app, false);
+            let groups: Vec<_> = rows.iter().filter(|item| item.role == Role::Heading(2))
+                .map(|item| item.value.as_str()).collect();
+            assert_eq!(groups, ["Navigation", "Folding", "Search & Links", "Copy & View"]);
+            app.key("F1");
+            for _ in 0..rows.len() {
+                app.key("j");
+            }
+            assert!(matches!(app.overlay, Some(Overlay::Help(i)) if i == rows.len() - 10));
+            assert!(frame(&app).0.iter().any(|row| row.base.contains("Keys, close, quit")));
+        }
+    }
+
+    #[test]
+    fn code_overflow_is_paint_only_and_disappears_at_the_end() {
+        let mut app = reader(format!("~~~\n{}\n~~~\n", "abcd".repeat(32)), Default::default(), (42, 12));
+        let row = app.lines.iter().position(|line| line.content_width() >= 128).unwrap();
+        app.cursor.row = row;
+        let mark = app.icons.code_overflow.to_string();
+        let shown = |app: &App| frame(app).0.iter().any(|r| r.base.contains(mark.as_str()));
+        assert!(shown(&app));
+        assert!(!app.lines[row].plain(0, 160).contains(mark.as_str()));
+        app.key("$");
+        assert!(!shown(&app));
+        app.key("0");
+        assert!(shown(&app));
+        app.key("W");
+        assert!(!shown(&app));
     }
 
     #[test]
@@ -2519,5 +2608,74 @@ mod tests {
         let help_text: String = rows.iter().map(|r| r.base.as_str()).collect();
         assert!(help_text.contains("auto-pan"), "help must describe h/l auto-pan");
         assert!(help_text.contains("zh / zl"), "help must list zh / zl");
+    }
+
+    #[test]
+    fn update_popup_and_badge_support_en_zh_ascii_and_actions() {
+        use crate::{locale::Lang, update};
+
+        let mut app = reader("# Demo\n\nBody text.\n".into(), Default::default(), (96, 22));
+        app.update.suppressed = false;
+        app.update.lang = Lang::En;
+        app.update.install = update::InstallMethod::CargoRegistry;
+        app.update.state.remote_latest = Some("9.9.9".into());
+
+        // Bottom bar displays update notice on wide panes and omits gracefully on narrow panes.
+        let (wide_rows, _) = frame(&app);
+        let footer = &wide_rows.last().unwrap().base;
+        assert!(footer.contains("v9.9.9") && footer.contains("gU"));
+        app.resize(40, 18);
+        let (narrow_rows, _) = frame(&app);
+        assert!(!narrow_rows.last().unwrap().base.contains("v9.9.9"));
+
+        // Open gU popup, verify upgrade command, copy action, scrolling, and Chinese locale.
+        app.resize(96, 22);
+        app.key("g");
+        app.key("U");
+        let (en_rows, _) = frame(&app);
+        let en_text: String = en_rows.iter().map(|r| r.base.as_str()).collect();
+        assert!(en_text.contains("Update available"));
+        assert!(en_text.contains("cargo install zmd --locked"));
+        assert!(en_text.contains("Manual"));
+        let copy = app.key("y");
+        assert_eq!(copy, crate::app::Action::Copy("cargo install zmd --locked".into()));
+        app.key("j");
+        app.key("k");
+
+        app.update.lang = Lang::Zh;
+        let (zh_rows, _) = frame(&app);
+        let zh_text: String = zh_rows.iter().map(|r| r.base.as_str()).collect();
+        assert!(zh_text.contains("发现新版本"));
+        assert!(zh_text.contains("升级命令"));
+        assert!(zh_text.contains("本地手册"));
+
+        // Dismiss clears badge and closes popup.
+        app.key("d");
+        assert!(app.overlay.is_none());
+        assert!(!app.update.has_visible_badge());
+
+        // ASCII icon mode keeps the update popup strictly 7-bit ASCII (English locale).
+        let mut ascii_cfg = crate::config::Config::default();
+        ascii_cfg.icons = crate::config::Icons::Ascii;
+        let mut ascii = App::new(
+            "# Demo\n".into(),
+            None,
+            None,
+            ascii_cfg,
+            Default::default(),
+            (80, 20),
+            crate::navigation::Positions::new(None),
+        );
+        ascii.update.lang = Lang::En;
+        ascii.key("g");
+        ascii.key("U");
+        let (ascii_rows, _) = frame(&ascii);
+        for (i, row) in ascii_rows.iter().enumerate() {
+            assert!(
+                row.base.is_ascii(),
+                "ASCII update popup row {i} had non-ASCII: {:?}",
+                row.base.chars().filter(|c| !c.is_ascii()).collect::<Vec<_>>()
+            );
+        }
     }
 }

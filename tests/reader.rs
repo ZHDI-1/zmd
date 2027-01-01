@@ -20,6 +20,7 @@ fn layout(doc: &Document, folds: &FoldState, config: &Config, width: usize) -> V
         doc,
         folds,
         LayoutOptions {
+            breakout_right: None,
             config,
             icons: None,
             width,
@@ -770,6 +771,75 @@ fn links_and_path_state_round_trip() {
     );
     let editor = navigation::editor_command("code", &PathBuf::from("space name.md"), 42).unwrap();
     assert_eq!(editor.get_args().last().unwrap(), "space name.md:42");
+}
+
+#[test]
+fn outline_filters_exact_levels_without_losing_query_or_stealing_digits() {
+    let mut app = reader(
+        "# Top\n\n## One\n\n### Item 1\n\n## Item 2\n\n###### Item 6\n",
+        80,
+        20,
+    );
+    key(
+        &mut app,
+        &["t", "I", "t", "e", "m", "Right", "Right", "Enter"],
+    );
+    assert_eq!(app.source_line(), 7);
+    key(&mut app, &["Ctrl-o"]);
+    assert_eq!(app.source_line(), 1);
+    key(&mut app, &["t", "Left", "Enter"]);
+    assert_eq!(app.source_line(), 9);
+    key(&mut app, &["t", "Left", "Left", "Enter"]);
+    assert_eq!(app.source_line(), 9, "an empty level must not jump");
+    key(&mut app, &["t", "1", "Enter"]);
+    assert_eq!(app.source_line(), 5, "reopening resets the level");
+    let cursor = app.cursor;
+    key(&mut app, &["t", "Left", "Right", "Down", "Esc"]);
+    assert_eq!(app.cursor, cursor);
+    key(&mut app, &["t", "Right", "Right", "Down", "Enter"]);
+    assert_eq!(app.source_line(), 7, "Down uses the same filtered order");
+}
+
+#[test]
+fn center_whole_block_keeps_cursor_and_aligns_oversize_blocks_to_header() {
+    let filler = "Context paragraph.\n\n".repeat(20);
+    for block in [
+        "```rust\nfn main() {}\nlet a = 1;\n```",
+        "| Key | Value |\n| --- | --- |\n| One | Two |",
+        "```mermaid\nsequenceDiagram\nA->>B: message\n```",
+    ] {
+        let source = format!("{filler}{block}\n\n{filler}");
+        let mut app = reader(&source, 96, 28);
+        let start = app
+            .lines
+            .iter()
+            .position(|line| {
+                line.block.is_some_and(|id| {
+                    matches!(
+                        app.doc.blocks[id].kind,
+                        Kind::Code { .. } | Kind::Diagram { .. } | Kind::Table(_)
+                    )
+                })
+            })
+            .unwrap();
+        let id = app.lines[start].block;
+        let rows = app.lines[start..]
+            .iter()
+            .take_while(|line| line.block == id)
+            .count();
+        assert!((2..26).contains(&rows));
+        app.cursor.row = start + rows - 1;
+        let cursor = app.cursor;
+        key(&mut app, &["z", "Z"]);
+        assert_eq!(app.cursor, cursor);
+        assert_eq!(app.top, start - (26 - rows) / 2);
+        key(&mut app, &["z", "t"]);
+        assert_eq!(app.top, cursor.row, "zt still targets the cursor");
+        app.resize(96, 3);
+        app.cursor.row = start + rows - 1;
+        key(&mut app, &["z", "Z"]);
+        assert_eq!((app.top, app.cursor.row), (start, start));
+    }
 }
 
 #[test]
@@ -2869,6 +2939,28 @@ fn codex_round2_regressions_cursor_pan_footnotes_folds_and_media_overrides() {
             .any(|line| line_text(line).contains("PIC Chart")),
         "media_image override must update existing rendered image on relayout"
     );
+}
+
+#[test]
+fn review_picker_reopens_the_selected_occurrence_after_reflow_and_markdown_edits() {
+    let mut app = reader("first occurrence and second occurrence\n", 80, 24);
+    key(&mut app, &["w", "w", "w", "w", "v", "e", "c", "A", "Ctrl-s"]);
+    assert_eq!(app.reviews[0].anchor.byte_range, Some((28, 38)));
+    let edited = "new first occurrence and second **occurrence**\n";
+    assert!(app.reload(edited.to_owned()));
+    assert_eq!(app.reviews[0].anchor.byte_range, Some((32, 42)));
+    assert_eq!(app.reviews[0].anchor.source_start, 1);
+    app.resize(30, 24);
+    key(&mut app, &["g", "g", "g", "r", "Enter"]);
+    assert!(app.reviews_expanded);
+    assert!(app.cursor.row > 0);
+    assert!(line_text(&app.lines[app.cursor.row]).contains("occurrence"));
+    key(&mut app, &["g", "g", "0", "w", "w", "v", "e", "c", "B", "Ctrl-s"]);
+    assert_eq!(app.reviews.len(), 2);
+    key(&mut app, &["]", "c"]);
+    assert!(app.cursor.row > 0);
+    key(&mut app, &["[", "c"]);
+    assert_eq!(app.cursor.row, 0);
 }
 
 #[test]

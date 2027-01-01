@@ -124,6 +124,12 @@ impl CommentEditor {
         let truncated: String = clean.chars().take(MAX_COMMENT_CHARS).collect();
         self.limit_hit = clean.chars().count() > MAX_COMMENT_CHARS;
         self.text = truncated;
+        // A replacement has no relationship to the previous selection or pending motion.
+        self.visual_anchor = None;
+        self.pending = None;
+        self.count = None;
+        self.vim_mode = VimMode::Insert;
+        self.scroll_top = 0;
         self.cursor = self.text.len();
         self.preferred_col = None;
         self.dirty = true;
@@ -160,6 +166,7 @@ impl CommentEditor {
         }
         if key == "BackTab" {
             self.kind = self.kind.cycle();
+            self.dirty = true;
             self.confirm_discard = false;
             return EditorOutcome::Continue;
         }
@@ -167,6 +174,7 @@ impl CommentEditor {
             && rest.len() == 1
             && let Some(kind) = CommentKind::from_digit(rest.chars().next().unwrap())
         {
+            self.dirty |= self.kind != kind;
             self.kind = kind;
             self.confirm_discard = false;
             return EditorOutcome::Continue;
@@ -1832,6 +1840,35 @@ mod tests {
             last = ed.handle_key(key, 40, 8);
         }
         last
+    }
+
+    #[test]
+    fn external_replacement_discards_stale_vim_selection() {
+        for key in ["v", "V"] {
+            let mut ed = CommentEditor::new("abcdef".into(), CommentKind::Comment, CommentEditorMode::Vim);
+            press(&mut ed, &["Esc", key, "Ctrl-g"]);
+            ed.replace_from_external("x".into());
+            press(&mut ed, &["d"]);
+            assert_eq!(ed.text, "xd");
+            assert!(ed.visual_anchor.is_none());
+        }
+    }
+
+    #[test]
+    fn kind_only_edits_require_confirmation_and_multiline_paste_is_one_undo_step() {
+        for mode in [CommentEditorMode::Emacs, CommentEditorMode::Vim] {
+            let mut ed = CommentEditor::new("draft".into(), CommentKind::Comment, mode);
+            ed.paste(" one\r\n二");
+            assert_eq!(ed.text, "draft one\n二");
+            ed.undo();
+            assert_eq!(ed.text, "draft");
+            ed.redo();
+            assert_eq!(ed.text, "draft one\n二");
+        }
+        let mut ed = CommentEditor::new("draft".into(), CommentKind::Comment, CommentEditorMode::Emacs);
+        assert_eq!(press(&mut ed, &["Alt-2", "Esc"]), EditorOutcome::Continue);
+        assert!(ed.confirm_discard);
+        assert_eq!(press(&mut ed, &["Esc"]), EditorOutcome::Cancel);
     }
 
     #[test]

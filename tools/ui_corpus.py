@@ -212,6 +212,10 @@ def generate(root: Path, count: int):
         "# Wide metrics / 分片指标\n\n" + metrics(random.Random(40), 8, 8) + "\n",
         encoding="utf-8",
     )
+    (curated / "review-breakout.md").write_text(
+        "Review this block\n\n```text\n" + "X" * 160 + "\n```\n",
+        encoding="utf-8",
+    )
     (curated / "empty.md").write_text("", encoding="utf-8")
     stress = curated / "100k-lines.md"
     with stress.open("w", encoding="utf-8") as output:

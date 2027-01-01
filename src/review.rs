@@ -1,12 +1,16 @@
 use std::{
     fmt::Write as _,
+    ops::Range,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::document::{Anchor, Document, HeadingKey};
+use crate::{
+    document::{Anchor, Document, HeadingKey, Kind},
+    text,
+};
 
 pub const MAX_COMMENT_CHARS: usize = 5_000;
 pub const WARN_COMMENT_CHARS: usize = 4_500;
@@ -79,6 +83,9 @@ pub struct CommentAnchor {
     pub source_end: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_range: Option<(usize, usize)>,
+    /// Visual selections refer to logical prose bytes, not raw Markdown offsets.
+    #[serde(default)]
+    pub selection: bool,
     pub quote: String,
     #[serde(default)]
     pub prefix_ctx: String,
@@ -137,9 +144,12 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn tail_chars(text: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let start = chars.len().saturating_sub(max_chars);
-    chars[start..].iter().collect()
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(max_chars)
+        .map_or(0, |(i, ch)| i + ch.len_utf8());
+    text[start..].to_owned()
 }
 
 pub fn build_anchor(
@@ -166,10 +176,29 @@ pub fn build_anchor(
         source_start,
         source_end,
         byte_range,
+        selection: false,
         quote,
         prefix_ctx,
         suffix_ctx,
         quote_hash,
+    }
+}
+
+impl CommentAnchor {
+    /// Capture the selected occurrence before Markdown punctuation and soft
+    /// wrapping change the relationship between source bytes and copy bytes.
+    pub(crate) fn bind_selection(&mut self, logical: &str, first_byte: usize) {
+        self.selection = true;
+        let Some(tail) = logical.get(first_byte..) else {
+            return;
+        };
+        let start = logical.len() - tail.trim_start().len();
+        if !self.quote.is_empty() && logical[start..].starts_with(&self.quote) {
+            let end = start + self.quote.len();
+            self.byte_range = Some((start, end));
+            self.prefix_ctx = tail_chars(&logical[..start], CONTEXT_CHARS);
+            self.suffix_ctx = truncate_chars(&logical[end..], CONTEXT_CHARS);
+        }
     }
 }
 
@@ -216,11 +245,11 @@ fn normalize_ws(text: &str) -> String {
 /// - Level 2: exact quote anywhere in the document (disambiguated by context)
 /// - Level 3: fallback to `Document::resolve(&Anchor)` and mark as `Outdated`
 pub fn relocate_comments(doc: &Document, comments: &mut [ReviewComment]) {
-    let lines: Vec<&str> = doc.source.lines().collect();
-    if lines.is_empty() {
+    if doc.source.is_empty() {
         for comment in comments {
             if comment.status != CommentStatus::Resolved {
                 comment.status = CommentStatus::Outdated;
+                comment.anchor.byte_range = None;
             }
         }
         return;
@@ -230,13 +259,23 @@ pub fn relocate_comments(doc: &Document, comments: &mut [ReviewComment]) {
         if comment.status == CommentStatus::Resolved {
             continue;
         }
-        if comment.anchor.quote.is_empty() {
-            let resolved = doc.resolve(&Anchor {
+        let fallback = || {
+            let mut target = Anchor {
                 heading: comment.anchor.section.clone(),
                 source: comment.anchor.source_start,
-                relative: 0,
-                context: String::new(),
-            });
+                ..Anchor::default()
+            };
+            if let Some(section) = doc
+                .folds
+                .iter()
+                .find(|f| Some(&f.key) == target.heading.as_ref())
+            {
+                target.relative = target.source.saturating_sub(*section.lines.start());
+            }
+            doc.resolve(&target)
+        };
+        if comment.anchor.quote.is_empty() {
+            let resolved = fallback();
             comment.anchor.source_start = resolved;
             comment.anchor.source_end = resolved;
             continue;
@@ -250,29 +289,13 @@ pub fn relocate_comments(doc: &Document, comments: &mut [ReviewComment]) {
                 .map(|fold| (*fold.lines.start(), *fold.lines.end()))
         });
         let found = sec_range
-            .and_then(|(s, e)| {
-                find_quote_in_lines(
-                    &lines,
-                    s,
-                    e,
-                    &comment.anchor.quote,
-                    &comment.anchor.prefix_ctx,
-                    &comment.anchor.suffix_ctx,
-                )
-            })
-            // Level 2: search entire document
-            .or_else(|| {
-                find_quote_in_lines(
-                    &lines,
-                    1,
-                    lines.len(),
-                    &comment.anchor.quote,
-                    &comment.anchor.prefix_ctx,
-                    &comment.anchor.suffix_ctx,
-                )
-            });
+            .and_then(|(s, e)| find_quote(doc, s, e, &comment.anchor))
+            .or_else(|| find_quote(doc, 1, doc.line_count(), &comment.anchor));
 
-        if let Some((start, end)) = found {
+        if let Some((start, end, bytes)) = found {
+            if comment.anchor.selection {
+                comment.anchor.byte_range = bytes;
+            }
             comment.anchor.source_start = start;
             comment.anchor.source_end = end;
             let section_id = section_for_line(doc, start);
@@ -285,12 +308,7 @@ pub fn relocate_comments(doc: &Document, comments: &mut [ReviewComment]) {
             }
         } else {
             // Level 3: quote disappeared or changed -> fallback anchor + mark Outdated
-            let resolved = doc.resolve(&Anchor {
-                heading: comment.anchor.section.clone(),
-                source: comment.anchor.source_start,
-                relative: 0,
-                context: String::new(),
-            });
+            let resolved = fallback();
             comment.anchor.source_start = resolved;
             comment.anchor.source_end = resolved;
             comment.anchor.byte_range = None;
@@ -299,73 +317,99 @@ pub fn relocate_comments(doc: &Document, comments: &mut [ReviewComment]) {
     }
 }
 
-fn find_quote_in_lines(
-    lines: &[&str],
-    start_line: usize,
-    end_line: usize,
-    quote: &str,
-    prefix_ctx: &str,
-    suffix_ctx: &str,
-) -> Option<(usize, usize)> {
-    let start_idx = start_line.saturating_sub(1).min(lines.len());
-    let end_idx = end_line.min(lines.len());
-    if start_idx >= end_idx {
-        return None;
-    }
-
-    let mut joined = String::new();
-    let mut line_starts = Vec::with_capacity(end_idx - start_idx);
-    for (offset, line) in lines[start_idx..end_idx].iter().enumerate() {
-        if offset > 0 {
-            joined.push('\n');
+/// Whitespace can expand to any number of physical lines. Match in the
+/// original string so both ends point to real bytes, even on a soft break.
+fn best_match(text: &str, anchor: &CommentAnchor) -> Option<(usize, Range<usize>)> {
+    let mut words = anchor.quote.split_whitespace();
+    let first = words.next()?;
+    let mut best = None;
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(first) {
+        let start = offset + relative;
+        // Advance one character, not one word, to retain overlapping hits.
+        offset = start + first.chars().next()?.len_utf8();
+        let mut tail = &text[start + first.len()..];
+        if !words.clone().all(|word| {
+            let trimmed = tail.trim_start();
+            if trimmed.len() == tail.len() {
+                return false;
+            }
+            let Some(rest) = trimmed.strip_prefix(word) else {
+                return false;
+            };
+            tail = rest;
+            true
+        }) {
+            continue;
         }
-        line_starts.push(joined.len());
-        joined.push_str(line);
-    }
-
-    // Try exact match first
-    let mut best: Option<(usize, usize, usize)> = None; // (score, start_line, end_line)
-    let mut search_from = 0;
-    while let Some(rel) = joined[search_from..].find(quote) {
-        let pos = search_from + rel;
-        let end_pos = pos + quote.len();
-        let score = context_score(&joined[..pos], &joined[end_pos..], prefix_ctx, suffix_ctx);
-        let s_line = start_idx + 1 + line_for_byte(&line_starts, pos);
-        let e_line = start_idx + 1 + line_for_byte(&line_starts, end_pos.saturating_sub(1));
-        if best.is_none_or(|(best_score, _, _)| score > best_score) {
-            best = Some((score, s_line, e_line));
-        }
-        search_from = pos + quote.chars().next().map_or(1, char::len_utf8);
-        if search_from >= joined.len() {
-            break;
+        let score = context_score(&text[..start], tail, &anchor.prefix_ctx, &anchor.suffix_ctx);
+        if best.as_ref().is_none_or(|(prev, _)| score > *prev) {
+            best = Some((score, start..text.len() - tail.len()));
         }
     }
-    if let Some((_, s, e)) = best {
-        return Some((s, e));
-    }
-
-    // Fallback: whitespace-normalized match for wrapped paragraphs
-    let norm_quote = normalize_ws(quote);
-    if norm_quote.is_empty() {
-        return None;
-    }
-    let quote_lines = quote.lines().count().max(1);
-    let window = (quote_lines + 2).min(end_idx - start_idx);
-    for i in start_idx..end_idx {
-        let win_end = (i + window).min(end_idx);
-        let slice = lines[i..win_end].join(" ");
-        if normalize_ws(&slice).contains(&norm_quote) {
-            return Some((i + 1, (i + quote_lines).min(end_idx)));
-        }
-    }
-    None
+    best
 }
 
-fn line_for_byte(line_starts: &[usize], byte: usize) -> usize {
-    match line_starts.binary_search(&byte) {
-        Ok(idx) => idx,
-        Err(idx) => idx.saturating_sub(1),
+type QuoteLocation = (usize, usize, Option<(usize, usize)>);
+
+fn find_quote(
+    doc: &Document,
+    start: usize,
+    end: usize,
+    anchor: &CommentAnchor,
+) -> Option<QuoteLocation> {
+    // Visual prose copies omit markup, link destinations and decorative glyphs.
+    // Use the same logical text as CopyLine::Text, including for folded blocks.
+    if anchor.selection {
+        let mut best = None;
+        for block in &doc.blocks {
+            let Kind::Prose(spans) = &block.kind else {
+                continue;
+            };
+            if block.source > end
+                || (block.source < start && !spans.iter().any(|s| s.source >= start))
+            {
+                continue;
+            }
+            let logical = text::safe(&text::plain(spans));
+            let Some((score, bytes)) = best_match(&logical, anchor) else {
+                continue;
+            };
+            if best.as_ref().is_some_and(|(prev, _)| score <= *prev) {
+                continue;
+            }
+            let source_at = |byte: usize| {
+                let mut next = 0;
+                for span in spans.iter().filter(|s| !s.decoration) {
+                    next += text::safe(&span.text).len();
+                    if byte < next {
+                        return if span.source == 0 {
+                            block.source
+                        } else {
+                            span.source
+                        };
+                    }
+                }
+                block.source
+            };
+            let first = source_at(bytes.start);
+            let last = source_at(bytes.end - 1).max(first);
+            if first >= start && last <= end {
+                best = Some((score, (first, last, Some((bytes.start, bytes.end)))));
+                if score == anchor.prefix_ctx.chars().count() + anchor.suffix_ctx.chars().count() {
+                    break;
+                }
+            }
+        }
+        if let Some((_, location)) = best {
+            return Some(location);
+        }
     }
+    let source = doc.source_range(start, end);
+    let (_, hit) = best_match(source, anchor)?;
+    let first = start + source[..hit.start].matches('\n').count();
+    let last = first + source[hit].matches('\n').count();
+    Some((first, last, None))
 }
 
 fn context_score(before: &str, after: &str, prefix_ctx: &str, suffix_ctx: &str) -> usize {
@@ -486,6 +530,48 @@ mod tests {
         // If reverted, automatically recovers back to Open
         relocate_comments(&doc2, &mut comments);
         assert_eq!(comments[0].status, CommentStatus::Open);
+    }
+
+    #[test]
+    fn normalized_quotes_report_actual_start_and_end_lines() {
+        let doc =
+            Document::parse("# Intro\n\nlead\n\n   中间\t  alpha\nbeta\ngamma\ndelta\n".into());
+        let anchor = build_anchor(&doc, 5, 8, "中间 alpha beta gamma delta".into(), None);
+        assert_eq!(
+            find_quote(&doc, 1, doc.line_count(), &anchor),
+            Some((5, 8, None))
+        );
+        assert_eq!(find_quote(&doc, 1, 7, &anchor), None);
+    }
+
+    #[test]
+    fn selection_matches_semantic_text_across_markup_and_recovers_after_revert() {
+        let doc = Document::parse("Open **one** [ticket](url) first.\n".into());
+        let mut anchor = build_anchor(&doc, 1, 1, "one ticket".into(), None);
+        anchor.bind_selection("Open one ticket first.", 5);
+        let mut comment = ReviewComment {
+            id: "1".into(),
+            kind: CommentKind::Comment,
+            status: CommentStatus::Open,
+            anchor,
+            body: "Fix.".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let changed = Document::parse("Replacement.\n".into());
+        relocate_comments(&changed, std::slice::from_mut(&mut comment));
+        assert_eq!(comment.status, CommentStatus::Outdated);
+        assert_eq!(comment.anchor.byte_range, None);
+        relocate_comments(&doc, std::slice::from_mut(&mut comment));
+        assert_eq!(comment.status, CommentStatus::Open);
+        assert_eq!(comment.anchor.byte_range, Some((5, 15)));
+        let mut old = serde_json::to_value(&comment.anchor).unwrap();
+        old.as_object_mut().unwrap().remove("selection");
+        assert!(
+            !serde_json::from_value::<CommentAnchor>(old)
+                .unwrap()
+                .selection
+        );
     }
 
     #[test]

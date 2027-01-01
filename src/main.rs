@@ -12,12 +12,14 @@ use clap::{CommandFactory, Parser};
 use zmd::{
     app::{self, App},
     config::{
-        Alignment, CardStyle, CodeLinks, Config, HeadingMarkers, Icons, ListSpacing, Osc66,
-        RuleStyle, TableBorder, TableStyle, Theme,
+        Alignment, CardStyle, CheckUpdates, CodeLinks, Config, HeadingMarkers, Icons, ListSpacing,
+        MathGlyphs, Osc66, RuleStyle, TableBorder, TableStyle, Theme,
     },
+    locale::Lang,
     navigation::{self, Destination, Positions},
     terminal::{self, Terminal},
     text::Target,
+    update,
 };
 
 #[derive(Parser)]
@@ -27,6 +29,22 @@ use zmd::{
     long_about = "Read Markdown in the terminal with Vim navigation, native terminal selection, CJK typography, and pure-text diagrams. Pass a file, a directory, or - for stdin."
 )]
 struct Args {
+    /// Print the zmd(1) manual in roff format (locale-aware EN/ZH) for man -l -.
+    #[arg(long, exclusive = true)]
+    man: bool,
+
+    /// Install both English and Chinese zmd(1) manuals to DIR (default: ~/.local/share/man).
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "", exclusive = true)]
+    install_man: Option<PathBuf>,
+
+    /// Print the embedded changelog (locale-aware EN/ZH) and exit.
+    #[arg(long, exclusive = true)]
+    changelog: bool,
+
+    /// Check crates.io for a newer release, show install method and changelog, and exit.
+    #[arg(long, exclusive = true)]
+    check_update: bool,
+
     /// Markdown or source files, or directories. Use - to read standard input.
     paths: Vec<PathBuf>,
 
@@ -57,6 +75,14 @@ struct Args {
     /// Leave the mouse available for native selection.
     #[arg(long)]
     no_mouse: bool,
+
+    /// Reduce styled mathematical alphabets to portable letters in formulas.
+    #[arg(long, value_enum)]
+    math_glyphs: Option<MathGlyphs>,
+
+    /// Enable Enter on display math for a local Kitty preview (optional Python MathText).
+    #[arg(long)]
+    kitty_math: bool,
 
     /// Override the terminal text sizing capability probe.
     #[arg(long, value_enum)]
@@ -110,6 +136,10 @@ struct Args {
     #[arg(long)]
     no_watch: bool,
 
+    /// Disable background update checks and post-update changelog popups for this session.
+    #[arg(long)]
+    no_update_check: bool,
+
     /// Disable clean stepped indentation under headings.
     #[arg(long)]
     no_section_indent: bool,
@@ -120,6 +150,47 @@ struct Args {
 }
 
 fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error>> {
+    let lang = Lang::detect();
+    if args.man {
+        return match io::stdout().lock().write_all(update::manual_bytes(lang)) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = args.install_man.as_deref() {
+        let target = (!dir.as_os_str().is_empty()).then_some(dir);
+        let installed = update::install_manuals(target)?;
+        let msg = match lang {
+            Lang::En => format!(
+                "Installed English and Chinese zmd(1) manuals:\n  {}\n  {}\nRun `man zmd` to read.\n",
+                installed.en_path.display(),
+                installed.zh_path.display(),
+            ),
+            Lang::Zh => format!(
+                "已安装中英文 zmd(1) 手册:\n  {}\n  {}\n运行 `man zmd` 即可查看。\n",
+                installed.en_path.display(),
+                installed.zh_path.display(),
+            ),
+        };
+        return match io::stdout().lock().write_all(msg.as_bytes()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    if args.changelog {
+        let body = update::embedded_changelog(lang);
+        return match io::stdout().lock().write_all(body.as_bytes()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    if args.check_update {
+        let report = update::run_cli_check_update(lang)?;
+        return match io::stdout().lock().write_all(report.as_bytes()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
     let mut config = Config::load(args.config.as_deref())?;
     if let Some(theme) = args.theme {
         config.theme = theme;
@@ -151,6 +222,10 @@ fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error
     if let Some(list_spacing) = args.list_spacing {
         config.list_spacing = list_spacing;
     }
+    if let Some(glyphs) = args.math_glyphs {
+        config.math_glyphs = glyphs;
+    }
+    config.kitty_math |= args.kitty_math;
     if let Some(osc66) = args.osc66 {
         config.osc66 = osc66;
     }
@@ -162,6 +237,9 @@ fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error
     }
     if args.no_watch {
         config.live_reload = false;
+    }
+    if args.no_update_check {
+        config.check_updates = CheckUpdates::Off;
     }
     if args.no_section_indent {
         config.section_indent = false;
@@ -262,6 +340,7 @@ fn run(args: Args, start: Option<Start>) -> Result<(), Box<dyn std::error::Error
         (width.into(), height.into()),
         Positions::default(),
     );
+    app.init_updates(args.no_update_check);
     if let Some(theme) = args.theme {
         app.override_theme(theme);
     }
@@ -415,6 +494,26 @@ fn main() -> ExitCode {
             let error = zmd::text::safe(&error.to_string()).replace(['\n', '\r', '\t'], " ");
             eprintln!("zmd: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_lists_all_cli_options_and_choices() {
+        let manual = include_str!("../man/zmd.1").replace("\\-", "-");
+        let mut command = Args::command();
+        command.build();
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            let option = format!("--{long}");
+            assert!(manual.lines().any(|line| line.starts_with(".B ") && line.split_whitespace().any(|word| word.trim_end_matches(',') == option)), "missing {option}");
+            for value in arg.get_possible_values() {
+                assert!(manual.contains(value.get_name()), "{option} {}", value.get_name());
+            }
         }
     }
 }
