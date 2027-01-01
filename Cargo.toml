@@ -1,6 +1,6 @@
 [package]
 name = "zmd"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.88"
 description = "Pure-text terminal Markdown reader for Vim, SSH and tmux"
